@@ -33,7 +33,7 @@ internal class RemoteViewModel(
     private val attachmentDrafts = RemoteAttachmentDrafts(attachmentStore, viewModelScope, mutableState) { owner, error ->
         if (state.value.owner == owner) trace("attachment_failed", error)
     }
-    fun addAttachments(owner: String, uris: List<android.net.Uri>) = attachmentDrafts.add(owner, uris)
+    fun addAttachments(owner: String, uris: List<android.net.Uri>): kotlinx.coroutines.Job? = attachmentDrafts.add(owner, uris)
     fun removeAttachment(owner: String, id: String) = attachmentDrafts.remove(owner, id)
     fun retryAttachment(owner: String, id: String) = attachmentDrafts.retry(owner, id)
     val state = mutableState.asStateFlow()
@@ -57,13 +57,13 @@ internal class RemoteViewModel(
     private val historyMutation = kotlinx.coroutines.sync.Mutex()
     private fun payloadOwner(owner: String): String = state.value.takeIf { it.owner == owner }?.payloadOwner
         ?: throw CancellationException()
-    fun cachedMessage(owner: String, id: String) = state.value.messageGroups.firstOrNull { it.stub.id == id }
-        ?.let { hydration.cachedMessage(payloadOwner(owner), it) }
-    fun observeMessage(owner: String, id: String) = hydration.observeMessage(payloadOwner(owner), id)
-    suspend fun loadToolImage(owner: String, id: String, revision: String) =
-        hydration.loadToolImage(payloadOwner(owner), id, revision)
-    suspend fun searchMessages(owner: String, ids: List<String>) = try {
-        hydration.loadMessages(payloadOwner(owner), ids)
+    fun cachedMessage(payloadOwner: String, id: String) = state.value.messageGroups.firstOrNull { it.stub.id == id }
+        ?.let { hydration.cachedMessage(payloadOwner, it) }
+    fun observeMessage(payloadOwner: String, id: String) = hydration.observeMessage(payloadOwner, id)
+    suspend fun loadToolImage(payloadOwner: String, id: String, revision: String) =
+        hydration.loadToolImage(payloadOwner, id, revision)
+    suspend fun searchMessages(payloadOwner: String, ids: List<String>) = try {
+        hydration.loadMessages(payloadOwner, ids)
     } catch (cancelled: CancellationException) { throw cancelled }
     catch (error: Exception) { trace("payload_failed", error); emptyList() }
     private val scrollRequests = ScrollRequestCoordinator()
@@ -388,7 +388,6 @@ internal class RemoteViewModel(
                             loading = false, failure = null,
                         )
                         sessionCaches.put(id, state.value.selectedAdapter.id, page.sessions, page.nextCursor)
-                        startSessionStatusReads()
                     } else {
                         if (!liveSubscription) {
                             val page = client.conversation(session.id)
@@ -400,9 +399,9 @@ internal class RemoteViewModel(
                             applyPage(client, session.id, generation, page, controlReady = controlsAvailable)
                             if (generation != epoch) return@launch
                             liveSubscription = state.value.capabilities.live
-                            if (!liveSubscription) break
+                            if (!liveSubscription && !state.value.awaitingDesktopAccess(session.id)) break
                         }
-                        client.events(session.id).collect { page ->
+                        if (liveSubscription) client.events(session.id).collect { page ->
                             if (generation == epoch) {
                                 applyPage(client, session.id, generation, page)
                                 consecutiveFailures = 0
@@ -411,6 +410,7 @@ internal class RemoteViewModel(
                         }
                     }
                     updateDevice(id) { it.copy(status = RemoteDeviceStatus.CONNECTED, failure = null) }
+                    if (session == null) startSessionStatusReads()
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {
                     if (generation == epoch) {
@@ -667,6 +667,7 @@ internal class RemoteViewModel(
     fun setServiceTierEnabled(enabled: Boolean) = settingsMutation.setServiceTierEnabled(enabled)
     fun setServiceTier(tier: String?) = settingsMutation.setServiceTier(tier)
 
+    fun answer(owner: String, reply: RemoteQuestionReply) = controls.answer(owner, reply)
     fun stop() {
         val snapshot = state.value
         val session = snapshot.session ?: return

@@ -48,7 +48,8 @@ data class OpenAiReasoning(
     val effort: String? = null,
     val summary: String? = null,
     @SerialName("max_tokens") val maxTokens: Int? = null,
-    val enabled: Boolean? = null
+    val enabled: Boolean? = null,
+    val experimental: JsonObject? = null,
 )
 
 @Serializable
@@ -105,6 +106,7 @@ data class OpenAiResponseTool(
     val name: String? = null,
     val description: String? = null,
     val parameters: ToolParameters? = null,
+    val strict: Boolean? = null,
     /** Members of a `namespace` tool group. */
     val tools: List<OpenAiResponseTool>? = null,
 )

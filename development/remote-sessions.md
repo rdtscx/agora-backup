@@ -131,6 +131,9 @@ shared device read/cache/stream/upload limits never multiply with configured sou
 Unsupported create/settings/send/Stop/manage controls stay hidden or disabled by explicit capability;
 history remains readable and drafts editable. Read-only sources subscribe only when their explicit
 live capability permits native observation; read-only history alone never starts a live subscription.
+A visible active Codex Desktop session missing live control refreshes the latest history snapshot
+on the existing three-second loop until terminal evidence or a fresh grant arrives. A status
+hint cannot dispatch a draft, subscribe to events or authorize a second writer.
 A successful initial detail read may supply a fresh, identity-validated session grant for idle Send
 or settings even when `live:false`. Preserve that snapshot's runtime for those explicitly granted
 controls; model metadata, catalog grants and a missing detail grant cannot establish control.
@@ -282,6 +285,8 @@ source/native scope. Outgoing transitions cannot overwrite the current page's re
 Local drawer rows already use the eager ViewModel snapshot and retained drawer composition;
 no second local cache or scroll owner is introduced.
 
+Every Codex Desktop session has a More menu. Info shows the selectable title, working directory and
+session ID from the listed row, including for read-only sessions. Only granted actions appear.
 Sessions keeps row detail/More menus and read-only navigation available while rename, archive
 or another native mutation is pending. Busy admission belongs to the conflicting mutation,
 not the menu trigger or unrelated read-only controls. Opening a menu never submits a mutation.
@@ -658,8 +663,18 @@ a row only after confirmed native success; failures use Snackbar and never hide 
 Permanent deletion, local record deletion and stopping a writer are prohibited. Cancel stale list reads before a mutation;
 late results cannot alter another selected device and repeated pending clicks do not resend.
 
+## Codex progress and questions
+
+The admitted active owner may supply a structured plan and thread goal on runtime snapshots.
+Show Todo and Goal as separate adjacent pills above the composer. Keep them read-only,
+scoped to the verified thread, and absent when unsupported. Treat async native agent
+questions like other Ask User cards, with answers bound to the exact active turn.
+
 ## Raw attachments and delivery gate (2026-09-12)
-Remote picks photos and files with the shared attachment menu and preview row. It
+Remote picks photos and files with the shared attachment menu and preview row.
+IME image commits and clipboard paste use the same draft import.
+Retain IME read grants
+until the draft copy finishes. Remote
 never offers video, extracts documents, converts images, or uploads when New Chat
 opens. Private draft copies preserve the source bytes. Sending first uploads
 bounded 256 KiB chunks, confirms size and SHA-256 on the selected target, then

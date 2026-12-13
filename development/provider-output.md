@@ -84,6 +84,41 @@ restricted choices. Offering `ultrafast` for a model does not establish account 
 warns that permission may be required. Chat Completions omits this Responses-only field. The
 ordinary Provider owns request serialization; UI visibility must not create a second request path.
 
+### Persistent reasoning
+
+ChatGPT Account preserves the original ID and payload of each inline Responses
+`web_search_call` on continuation. ID-less legacy searches remain display-only.
+Never synthesize a hosted ID or dispatch a hosted search as a local function.
+
+ChatGPT Account alone sends normalized Fast as `service_tier=priority`, matching
+[Codex](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/config_types.rs).
+Keep the stored selection and UI label Fast. Disabled tiers remain absent. This alias fix
+does not grant plan access or silently retry with another tier.
+
+GPT-6.3 Astra on built-in OpenAI Responses and ChatGPT Account offers Persistent alongside the
+fixed thinking settings. Resolve this mode only when the endpoint supports Responses. Preserve the
+user's selection across model switches. Never place it in the fixed effort list, service tier,
+Chat Completions or generic compatible endpoints. Codex Remote uses the host catalog verbatim,
+including a native `persistent` effort only when it is advertised.
+
+Use [OpenAI's beta contract](https://developers.openai.com/api/docs/guides/persistent-reasoning).
+Every persistent request supplies `reasoning.experimental.persistent.deadline` set to `24h` and
+a hosted `clock` with fixed effort omitted. Keep `store` false and request encrypted reasoning.
+Preserve clock pairs, timing items and phased messages in order on stateless tool continuations.
+A timing item needs no local tool result. Never automatically renew a deadline. The deadline
+does not extend app lifecycle, transport timeouts or local execution budgets.
+
+### Responses tool arguments
+
+OpenAI and ChatGPT Account share one strict schema projection for closed, typed tools. Require every
+declared key, close objects recursively, and include null in the type of each optional value.
+Group mutually exclusive parameter sets in a required property with disjoint nested `anyOf`
+branches. A single `ask_user` question uses a one-element `questions` array. The execution parser
+still accepts historical single-question calls. Keep original output items for continuation.
+Only the execution copy flattens a selected branch and drops declared optional nulls.
+Pass external schemas and open maps unchanged with explicit `strict: false`. Hosted tools and
+namespace wrappers carry no function strictness flag.
+
 Every OpenAI-compatible Chat request forwards captured non-null `temperature`, `max_tokens`,
 `top_p`, `frequency_penalty`, and `presence_penalty`, except the documented current Claude models
 below, which omit sampling parameters. Thinking resolution is shared by UI and every request
