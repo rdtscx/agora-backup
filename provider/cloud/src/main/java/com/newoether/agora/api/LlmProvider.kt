@@ -72,6 +72,7 @@ data class OpenAiResponsesRequest(
     @SerialName("max_output_tokens") val maxOutputTokens: Int? = null,
     @SerialName("top_p") val topP: Float? = null,
     @SerialName("prompt_cache_key") val promptCacheKey: String? = null,
+    @SerialName("prompt_cache_options") val promptCacheOptions: JsonObject? = null,
     /** ChatGPT-plan transport only: stateless requests, replayed reasoning, system prompt. */
     val store: Boolean? = null,
     val include: List<String>? = null,
@@ -158,6 +159,8 @@ data class OpenAiResponseEnvelope(
     val error: OpenAiError? = null,
     @SerialName("incomplete_details") val incompleteDetails: OpenAiResponseIncompleteDetails? = null,
     val usage: OpenAiResponseUsage? = null,
+    @SerialName("service_tier") val serviceTier: String? = null,
+    @SerialName("prompt_cache_retention") val promptCacheRetention: String? = null,
 )
 
 @Serializable
@@ -176,6 +179,7 @@ data class OpenAiResponseUsage(
 @Serializable
 data class OpenAiResponseInputTokenDetails(
     @SerialName("cached_tokens") val cachedTokens: Int? = null,
+    @SerialName("cache_write_tokens") val cacheWriteTokens: Int? = null,
 )
 
 @Serializable
@@ -191,7 +195,7 @@ internal fun OpenAiResponseUsage.toTokenUsage(): TokenUsage {
         totalTokenCount = (totalTokens ?: listOfNotNull(input, output).sum()).coerceAtLeast(0),
         inputTokenCount = input,
         cachedInputTokenCount = cached,
-        cacheWriteInputTokenCount = cacheWriteTokens?.coerceAtLeast(0),
+        cacheWriteInputTokenCount = (inputTokensDetails?.cacheWriteTokens ?: cacheWriteTokens)?.coerceAtLeast(0),
         uncachedInputTokenCount = if (input != null && cached != null) {
             (input - cached).coerceAtLeast(0)
         } else null,

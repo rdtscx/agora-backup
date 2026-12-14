@@ -63,11 +63,15 @@ internal const val CHATGPT_TOOL_NAMESPACE = "agora"
 
 /** Applies the ChatGPT-plan constraints to a request built by the shared Responses builder. */
 internal fun chatGptResponsesRequest(request: OpenAiResponsesRequest): OpenAiResponsesRequest {
+    val useDeveloperPrefix = usesInstructionSuffix(request.model)
     val instructions = mutableListOf<String>()
     val input = request.input.mapNotNull { item ->
         val type = item.string("type")
         when {
             type == "message" && item.string("role") == "system" -> {
+                if (useDeveloperPrefix) {
+                    return@mapNotNull JsonObject(item - "id" + ("role" to JsonPrimitive("developer")))
+                }
                 instructions += (item["content"] as? JsonArray).orEmpty()
                     .mapNotNull { (it as? JsonObject)?.string("text") }
                     .joinToString("\n")

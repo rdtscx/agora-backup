@@ -384,7 +384,10 @@ decoded image without resizing. Reuse ToolImageStore streaming validation/atomic
 and the existing root media preview. Image files live only in the private disposable Remote
 cache (128MiB/64files, two concurrent image reads). Inline answer images use server-parsed
 message/revision/index references and the original Markdown transformer with authenticated
-private files; retain original Markdown text for copy/search and reuse root image preview.
+private files. Retain original Markdown text for copy/search and reuse root image preview.
+For angle-wrapped image paths such as `![view](<E:/模型/01.png>)`, the annotation
+pass projects a direct GFM autolink destination as a link destination. Resolve it through
+the same message-owned image map. Ordinary links and code do not create image slots.
 Inline images reserve the original generated-image300dp square viewport before download,
 with8dp corners and centered Crop. Publish each completed image independently. The overlay
 uses the original motion-aware28dp/3dp circular indicator and200ms opacity crossfade on
@@ -669,6 +672,12 @@ The admitted active owner may supply a structured plan and thread goal on runtim
 Show Todo and Goal as separate adjacent pills above the composer. Keep them read-only,
 scoped to the verified thread, and absent when unsupported. Treat async native agent
 questions like other Ask User cards, with answers bound to the exact active turn.
+Use the main chat interaction host, floating tools row and Todo sheet. Fade the chosen
+Send or Skip label into a spinner until the request settles. Decode complete Codex
+question replies only after joining fragments, and retain malformed records verbatim.
+Native imageGeneration activities use the generated image card. Resolve their output
+through the same owner and revision checks as other tool images, never a path from text.
+Render Claude PowerShell commands as PowerShell code, keeping output separate.
 
 ## Raw attachments and delivery gate (2026-09-12)
 Remote picks photos and files with the shared attachment menu and preview row.
