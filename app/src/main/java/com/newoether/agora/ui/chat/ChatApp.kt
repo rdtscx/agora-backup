@@ -256,6 +256,8 @@ fun ChatApp(
         density = density,
     )
     val listState = scrollCoordinator.listState
+    val navigation = remember(currentConversationId) { MessageNavigation() }
+    val showRail by viewModel.settings.messageNavigation.collectAsState()
     ScreenshotInitialScrollEffect(initialScrollToTop, currentConversationId, loadedMessagesConversationId, listState)
     val absoluteBottomScrollPhase = scrollCoordinator.absoluteBottomScrollPhase
     val isNearAbsoluteBottom = scrollCoordinator.isNearAbsoluteBottom
@@ -439,6 +441,7 @@ fun ChatApp(
                         viewModel = viewModel,
                         dialogState = dialogState,
                         conversationInteraction = conversationInteraction,
+                        onNavigationClick = { navigation.indexOpen = true },
                         conversations = displayConversations,
                         totalTokens = contextUsage.estimatedTokenCount,
                         contextTokenBudget = contextUsage.tokenBudget,
@@ -515,12 +518,12 @@ fun ChatApp(
                                 isSwitching = isSwitching,
                                 streamingMessage = generationSnapshot.streamingMessage?.forDisplay(customProviders),
                                 streamingAutoFollowEnabled =
-                                    streamingFollowAvailability.enabled && stickToBottom,
+                                    streamingFollowAvailability.enabled && stickToBottom && !navigation.seeking,
                                 streamingAutoFollowPaused =
                                     streamingFollowAvailability.paused,
                                 streamingTailWithinAttachThreshold =
                                     isWithinAbsoluteBottomAttachThreshold,
-                                programmaticScrollActive =
+                                programmaticScrollActive = navigation.seeking ||
                                     animatedScrollRequest?.conversationId ==
                                         currentConversationId,
                                 streamingTailController = streamingTailController,
@@ -584,6 +587,7 @@ fun ChatApp(
                                 onSearchMatchDistance =
                                     conversationInteraction::recordSearchMatchDistance,
                                 onSearchTurnsChanged = conversationInteraction::recordSearchTurns,
+                                navigation = navigation,
                                 selectionMode = shareSelectionActive,
                                 selectedMessageIds = selectedShareMessageIds,
                                 onToggleMessageSelection = { messageId ->
@@ -628,20 +632,16 @@ fun ChatApp(
                     val regenerationScrollActive =
                         regenerationTransition?.conversationId == currentConversationId &&
                             regenerationTransition?.scrollFinished == false
-                    val showButton by rememberAbsoluteBottomButtonVisible(
-                        conversationId = currentConversationId,
-                        loadedMessagesConversationId = loadedMessagesConversationId,
-                        isNewChatMode = isNewChatMode,
-                        isSwitching = isSwitching,
-                        shareSelectionActive = shareSelectionActive,
-                        isNearAbsoluteBottom = isNearAbsoluteBottom,
-                        absoluteBottomScrollPhase = absoluteBottomScrollPhase,
-                        listState = listState,
-                        streamingTailController = streamingTailController,
-                        regenerationScrollActive = regenerationScrollActive,
-                        imeBottomAnchorActive = imeBottomAnchorState.active,
+                    val showButton by scrollCoordinator.bottomButtonVisible(
+                        currentConversationId, loadedMessagesConversationId, isNewChatMode,
+                        isSwitching, shareSelectionActive, regenerationScrollActive,
                     )
-                    ChatBottomScrollButton(showButton, bottomBarHeight + interactionBarHeight) {
+                    MessageNavigator(
+                        navigation, scrollCoordinator, showRail,
+                        isSwitching || isNewChatMode || shareSelectionActive || conversationSearchActive,
+                        bottomBarHeight + interactionBarHeight, messageHydration.observeMessage,
+                    )
+                    ChatBottomScrollButton(showButton && !navigation.visible, bottomBarHeight + interactionBarHeight) {
                         scrollCoordinator.requestAbsoluteBottomScroll()
                     }
 

@@ -14,6 +14,7 @@
     <string name="code_execution">コード実行</string>
     <string name="google_search">Google 検索</string>
     <string name="deepseek_search">DeepSeek 検索</string>
+    <string name="deepseek_search_requires_thinking">先に思考をオンにしてください</string>
     <string name="openai_search">OpenAI 検索</string>
     <string name="thinking">思考</string>
     <string name="web_search">ウェブ検索</string>
@@ -273,10 +274,4 @@
     <string name="conversation_read_page">ページ: メッセージ %1$d-%2$d</string>
     <string name="conversation_read_more">さらにメッセージを表示するには、より大きいオフセットを使用してください。</string>
 
-    <string name="message_cache_hit">キャッシュヒット率：%1$s</string>
-    <string name="message_uncached_input">未キャッシュ入力：%1$d</string>
-    <string name="message_cache_retention">キャッシュ保持期間：%1$s</string>
-    <string name="message_tier_requested">要求したサービス階層：%1$s</string>
-    <string name="message_tier_actual">実際のサービス階層：%1$s</string>
-    <string name="message_tier_mixed">混在</string>
 </resources>

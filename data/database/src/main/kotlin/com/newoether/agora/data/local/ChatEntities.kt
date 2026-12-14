@@ -129,6 +129,7 @@ data class ChatEntity(
     @ColumnInfo(defaultValue = "0") val isPinned: Boolean = false,
     /** Latest conversation-wide Todo list; null means no list. */
     val todoJson: String? = null,
+    val goalJson: String? = null,
     /** Parent ownership is separate from message ancestry; subagents never inherit history. */
     val parentConversationId: String? = null,
     /** Stable creation time; ordinary content and status updates preserve it. */
@@ -294,6 +295,8 @@ data class MessageEntity(
     val consumedAtPass: Int? = null,
     /** [com.newoether.agora.model.MessageSource] JSON; non-null only for automatic user input. */
     val sourceJson: String? = null,
+    /** Frozen Compact plan or a sparse update on its subsequent user boundary. */
+    val planSnapshotJson: String? = null,
 ) : java.io.Serializable {
     companion object {
         const val UNASSIGNED_RUN_SEQUENCE = -1L

@@ -14,6 +14,7 @@
     <string name="code_execution">Execução de código</string>
     <string name="google_search">Pesquisa Google</string>
     <string name="deepseek_search">Pesquisa DeepSeek</string>
+    <string name="deepseek_search_requires_thinking">Ative o raciocínio primeiro</string>
     <string name="openai_search">Pesquisa OpenAI</string>
     <string name="thinking">Raciocínio</string>
     <string name="web_search">Pesquisa na web</string>
@@ -273,10 +274,4 @@
     <string name="conversation_read_page">Página: mensagens %1$d-%2$d</string>
     <string name="conversation_read_more">Use um deslocamento maior para ver mais mensagens.</string>
 
-    <string name="message_cache_hit">Taxa de acerto do cache: %1$s</string>
-    <string name="message_uncached_input">Entrada sem cache: %1$d</string>
-    <string name="message_cache_retention">Retenção do cache: %1$s</string>
-    <string name="message_tier_requested">Nível solicitado: %1$s</string>
-    <string name="message_tier_actual">Nível efetivo: %1$s</string>
-    <string name="message_tier_mixed">Vários</string>
 </resources>

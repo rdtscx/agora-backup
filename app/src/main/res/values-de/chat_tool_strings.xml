@@ -14,6 +14,7 @@
     <string name="code_execution">Codeausführung</string>
     <string name="google_search">Google-Suche</string>
     <string name="deepseek_search">DeepSeek-Suche</string>
+    <string name="deepseek_search_requires_thinking">Zuerst Denken aktivieren</string>
     <string name="openai_search">OpenAI-Suche</string>
     <string name="thinking">Nachdenken</string>
     <string name="web_search">Websuche</string>
@@ -273,10 +274,4 @@
     <string name="conversation_read_page">Seite: Nachrichten %1$d-%2$d</string>
     <string name="conversation_read_more">Verwende einen höheren Versatz, um mehr Nachrichten zu sehen.</string>
 
-    <string name="message_cache_hit">Cache-Trefferquote: %1$s</string>
-    <string name="message_uncached_input">Nicht zwischengespeicherte Eingabe: %1$d</string>
-    <string name="message_cache_retention">Cache-Dauer: %1$s</string>
-    <string name="message_tier_requested">Angeforderte Stufe: %1$s</string>
-    <string name="message_tier_actual">Tatsächliche Stufe: %1$s</string>
-    <string name="message_tier_mixed">Gemischt</string>
 </resources>

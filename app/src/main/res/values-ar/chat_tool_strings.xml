@@ -14,6 +14,7 @@
     <string name="code_execution">تنفيذ التعليمات البرمجية</string>
     <string name="google_search">بحث Google</string>
     <string name="deepseek_search">بحث DeepSeek</string>
+    <string name="deepseek_search_requires_thinking">فعّل التفكير أولاً</string>
     <string name="openai_search">بحث OpenAI</string>
     <string name="thinking">التفكير</string>
     <string name="web_search">بحث الويب</string>
@@ -273,10 +274,4 @@
     <string name="conversation_read_page">الصفحة: الرسائل %1$d-%2$d</string>
     <string name="conversation_read_more">استخدم إزاحة أكبر لعرض المزيد من الرسائل.</string>
 
-    <string name="message_cache_hit">نسبة إصابات ذاكرة التخزين المؤقت: %1$s</string>
-    <string name="message_uncached_input">الإدخال غير المخزّن مؤقتًا: %1$d</string>
-    <string name="message_cache_retention">مدة الاحتفاظ بذاكرة التخزين المؤقت: %1$s</string>
-    <string name="message_tier_requested">مستوى الخدمة المطلوب: %1$s</string>
-    <string name="message_tier_actual">مستوى الخدمة الفعلي: %1$s</string>
-    <string name="message_tier_mixed">قيم متعددة</string>
 </resources>
