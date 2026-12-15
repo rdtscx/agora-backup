@@ -346,6 +346,14 @@ internal fun RemoteConversation(
                 MessageNavigator(
                     navigation, scroll, showRail, !active || switching || interaction.searchActive,
                     barHeight + with(density) { toolsHeight.toDp() }, observe,
+                    // Classify interrupted replies from admitted nodes without fetching remote history.
+                    terminalAnswerIds = if (navigation.indexOpen) remember(state.messageGroups) {
+                        state.messageGroups.filter { group ->
+                            group.stub.status == MessageStatus.ERROR && group.nodes.any {
+                                !it.error && it.activity == null && (it.hasContent ?: (it.textLength > 0))
+                            }
+                        }.mapTo(mutableSetOf()) { it.stub.id }
+                    } else null,
                 )
                 ChatBottomScrollButton(
                     showBottomButton && !navigation.visible,
@@ -375,7 +383,12 @@ internal fun RemoteConversation(
                 }
             }
         }
-        val voice = rememberComposerVoice(owner, enabled = active && !submitting) { field.insertTranscript(it) }
+        val voiceCanSend = active && !stopping && !state.controlling && !state.controlPending &&
+            !state.settingsPending && !submitting && state.canSend
+        val voice = rememberComposerVoice(owner, active && !submitting, field, attachments, voiceCanSend) {
+            vm.editDraft(owner, field.text.toString())
+            if (vm.state.value.owner == owner) vm.send()
+        }
         if (toolsOwner != null) {
             RemoteConversationTools(
                 state, vm, Modifier.align(Alignment.BottomCenter).padding(bottom = barHeight),
@@ -560,11 +573,10 @@ internal fun RemoteConversation(
                         }) {
                         val showStop = running && !stopping && field.text.isBlank() && attachments.isEmpty()
                         if (voice?.active == true) ComposerSendButton(
-                            isActionable = voice.phase == ComposerVoicePhase.RECORDING && active && !stopping &&
-                                !state.controlling && !state.controlPending && !state.settingsPending && !submitting && state.canSend,
+                            isActionable = voice.phase == ComposerVoicePhase.RECORDING && voiceCanSend,
                             isBusy = voice.sendPending || submitting,
                         ) {
-                            voice.finishAndSend { vm.editDraft(owner, field.text.toString()); vm.send() }
+                            voice.finishAndSend()
                         } else
                         ComposerSendButton(isActionable = active && !stopping && !state.controlling && !state.controlPending && (showStop || !state.settingsPending) && !submitting &&
                             (if (showStop) state.canStop else state.canSend && (field.text.isNotBlank() || attachments.isNotEmpty())),

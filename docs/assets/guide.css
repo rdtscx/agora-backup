@@ -1,15 +1,11 @@
-@font-face {
-  font-family: Outfit;
-  src: url("Outfit-VF.ttf") format("truetype");
-  font-weight: 100 900;
-  font-display: swap;
-}
 :root {
-  --md-text-font: Outfit, system-ui, sans-serif;
-  --md-code-font: ui-monospace, Consolas, monospace;
+  --md-text-font: "Mi Outfit", system-ui, sans-serif;
+  --md-code-font: ui-monospace, Consolas, "Mi Outfit", monospace;
 }
 [data-md-color-scheme="default"] {
   color-scheme: light;
+  --icon: #000;
+  --icon-on-primary: #fff;
   --surface: #f2f5ef;
   --row: #fff;
   --raised: #e9ede6;
@@ -25,6 +21,8 @@
 }
 [data-md-color-scheme="slate"] {
   color-scheme: dark;
+  --icon: #fff;
+  --icon-on-primary: #000;
   --surface: #101410;
   --row: #1d211d;
   --raised: #282e28;
@@ -66,10 +64,29 @@ body[data-md-color-primary="custom"] {
 .md-header__button.md-logo img {width: 1.6rem; height: 1.6rem}
 .md-header .md-header__title {margin-inline-start: .25rem; font-size: 1.15rem}
 .md-header__topic:first-child {font-weight: 550; letter-spacing: -.025em}
-.md-header__button:not(.md-logo) {border-radius: 50%; color: var(--muted)}
+.md-header__button:not(.md-logo) {border-radius: 50%}
+/* Keep glyphs independent of selected links, accent colors and text. */
+.md-header__button.md-icon svg, .md-search__icon.md-icon svg, .md-source__icon svg,
+.md-nav__icon, .md-top svg, .manual li .twemoji {color: var(--icon)}
+.manual .start .twemoji {color: var(--icon-on-primary)}
 .md-header__button:not(.md-logo):hover {background: var(--raised); opacity: 1}
 .md-select__inner {border-radius: .85rem; overflow: hidden}
-.md-select__list {max-height: 72dvh; overflow: auto}
+/* Give the scroller the same height as its clipping panel. */
+.md-select:is(:hover, :focus-within) .md-select__inner {
+  max-height: calc(100vh - 4rem);
+  max-height: calc(100dvh - 4rem);
+  max-height: round(down, 100dvh - 4rem, 1.8rem);
+}
+.md-select__list {max-height: inherit; overflow: auto; overscroll-behavior-y: contain}
+@media screen and (max-width: 59.984375em) {
+  .md-select__inner {
+    inset-inline: auto 0;
+    width: max-content;
+    max-width: calc(100vw - 4rem);
+    transform: translateY(.3rem);
+  }
+  .md-select:is(:hover, :focus-within) .md-select__inner {transform: translateY(0)}
+}
 .md-select__link:is(:hover,:focus-visible) {background: var(--selected)}
 .md-search-result__meta {background: var(--raised); color: var(--muted)}
 @media screen and (min-width: 60em) {
@@ -117,13 +134,18 @@ body[data-md-color-primary="custom"] {
 .md-main__inner:has(.manual) {margin-top: 0; max-width: 50rem}
 .md-content__inner:has(> .manual)::before {display: none}
 .md-content__inner:has(> .manual) {margin: 0 auto; max-width: 36rem; padding: 1.55rem 1rem}
+.manual {overflow-wrap: anywhere; hyphens: auto}
 .manual .headerlink {display: none}
 .md-typeset .manual h1 {font-size: clamp(2.15rem,5vw,3.35rem); line-height: 1.1; letter-spacing: -.035em; font-weight: 520; margin: 0; padding-inline: .1rem}
 :lang(zh) .manual h1 {letter-spacing: -.025em}
 .manual .actions p {display: flex; gap: .2rem; margin: 1.15rem 0 .45rem}
-.md-typeset .actions a {display: flex; align-items: center; justify-content: center; min-height: 2.65rem; gap: .75rem; padding: .6rem 1.35rem; font-size: .84rem; font-weight: 550; line-height: 1.24}
+.md-typeset .actions a {display: flex; text-align: center; align-items: center; justify-content: center; min-height: 2.65rem; gap: .75rem; padding: .6rem 1.35rem; font-size: .84rem; font-weight: 550; line-height: 1.24}
 .md-typeset .actions .start {color: var(--on-primary); background: var(--primary); border-radius: 2rem .45rem .45rem 2rem}
 .md-typeset .actions .faq {color: var(--on-container); background: var(--container); border-radius: .45rem 2rem 2rem .45rem}
+[dir=rtl] .actions .start {border-radius: .45rem 2rem 2rem .45rem}
+[dir=rtl] .actions .faq {border-radius: 2rem .45rem .45rem 2rem}
+[dir=rtl] .manual .start .twemoji {transform: scaleX(-1)}
+[dir=rtl] .manual li a::after {transform: translateX(.1rem) scaleX(-1)}
 .md-typeset .actions a:is(:hover,:focus-visible) {border-radius: 2rem}
 .md-typeset .actions a:active {border-radius: .7rem; transform: scale(.975)}
 .md-typeset .manual h2 {font-size: .83rem; font-weight: 580; color: var(--primary); margin: .65rem 0 .6rem; padding: 1rem .9rem 0; letter-spacing: 0}
@@ -146,8 +168,18 @@ body[data-md-color-primary="custom"] {
 .md-typeset .manual li:last-child a {border-end-start-radius: 1.15rem; border-end-end-radius: 1.15rem}
 .md-typeset .manual .twemoji {height: 1.16rem; width: 1.16rem; flex: none}
 .md-typeset .manual .twemoji svg {width: 100%; height: 100%}
-.manual li .twemoji {color: var(--muted)}
-.manual li a::after {content: ""; flex: none; margin-left: auto; margin-right: .2rem; width: .36rem; height: .36rem; border-top: .095rem solid; border-right: .095rem solid; transform: rotate(45deg); color: var(--outline)}
+.manual li a::after {
+  content: "";
+  flex: none;
+  margin-inline-start: auto;
+  /* Preserve the original text width while rendering the full-size glyph. */
+  width: .56rem;
+  transform: translateX(-.1rem);
+  height: 1.16rem;
+  background: var(--icon);
+  -webkit-mask: var(--md-nav-icon--next) center / 1.16rem no-repeat;
+  mask: var(--md-nav-icon--next) center / 1.16rem no-repeat;
+}
 @media (hover: hover) {
   .md-typeset .manual ul li a:hover {border-radius: 1.25rem; background: var(--selected)}
 }
