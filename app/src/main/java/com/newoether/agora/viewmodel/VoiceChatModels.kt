@@ -9,7 +9,7 @@ import com.newoether.agora.data.SpeechEngineType
 import com.newoether.agora.data.SpeechRecognitionConfig
 import com.newoether.agora.model.AttachmentStorage
 import com.newoether.agora.model.ChatMessage
-import com.newoether.agora.model.CitationPolicy
+import com.newoether.agora.speech.SpeechSources
 import com.newoether.agora.model.SelectedAttachment
 import com.newoether.agora.model.toCitationRecord
 import com.newoether.agora.speech.CloudSpeechTranscriber
@@ -77,20 +77,14 @@ internal fun synthesizeVoiceBarsFromLevel(level: Float): List<Float> {
     return weights.map { (clamped * it).coerceIn(0f, 1f) }
 }
 
-// Only an outer source wrapper matching a citation is silent. Ordinary links keep their label.
-private val sourceWrapper = Regex("""\(\[[^\]\n]+]\((https?://[^\s]+?)\)\)""", RegexOption.IGNORE_CASE)
-
-internal fun extractSpeakableMarkdown(message: ChatMessage): String {
+internal fun extractSpeakableMarkdown(message: ChatMessage, settled: Boolean, sources: SpeechSources): String {
     val answerSegments = message.segments
         ?.filter { it.type == "answer" && it.content.isNotBlank() }
         ?.joinToString("\n\n") { it.content }
     val markdown = answerSegments?.takeIf { it.isNotBlank() } ?: message.text
     if ("([" !in markdown) return markdown
     val urls = message.segments.orEmpty().mapNotNull { it.toCitationRecord()?.url }.toSet()
-    if (urls.isEmpty()) return markdown
-    return sourceWrapper.replace(markdown) { match ->
-        if (CitationPolicy.safeHttpUrl(match.groupValues[1]) in urls) "" else match.value
-    }
+    return sources.filter(markdown, urls, settled)
 }
 
 /** Citation metadata is appended after the live answer and never closes its speech stream. */
