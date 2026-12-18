@@ -122,6 +122,9 @@ class AppContainer(
 
     @Volatile
     private var processServicesStarted = false
+    internal val peerSync by lazy {
+        com.newoether.agora.sync.PeerSyncService(appContext, database, appScope)
+    }
 
     /** Starts necessary process work after the narrow conversation list has published. */
     @Synchronized
@@ -131,6 +134,9 @@ class AppContainer(
         taskManager.start()
         automationScheduler.start()
         processServicesStarted = true
+        appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (peerSync.state.value.enabled) peerSync.resume()
+        }
         appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
                 if (database.maintenanceDebtDao().hasDebt()) MaintenanceDebtWorker.schedule()
@@ -537,6 +543,7 @@ class AppContainer(
     // Built on the first browser connection, so app start never touches conversation data here.
     private val webUiSync: com.newoether.agora.webui.WebUiSync by lazy {
         com.newoether.agora.webui.WebUiSync(
+            peerSync = { peerSync },
             conversations = conversationRepository,
             registry = conversationStateRegistry,
             executionCoordinator = conversationExecutionCoordinator,
@@ -547,6 +554,7 @@ class AppContainer(
             customProviders = settingsRepository.customProviders,
             openChatSession = { scope ->
                 com.newoether.agora.webui.WebUiChatSession(
+                    peerDraft = com.newoether.agora.viewmodel.PeerNewChatScope(application as? com.newoether.agora.AgoraApplication, scope),
                     generation = chatRuntime.messageGeneration,
                     generationStop = chatRuntime.generationStop,
                     clients = chatRuntime.clients,
