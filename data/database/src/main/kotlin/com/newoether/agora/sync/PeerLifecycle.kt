@@ -12,7 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
-private const val RETENTION_MS = 30 * DAY_MS
+internal const val RETENTION_MS = 30 * DAY_MS
 private const val CHECKPOINT_MS = 3_600_000L
 
 data class PeerRecord(
@@ -50,6 +50,20 @@ class PeerLifecycle(
     }
 
     suspend fun reopening(pair: String): List<String> = sync.roots(pair, "reopening")
+
+    // Revalidate the exact confirmation snapshot. A chat arriving later stays in Trash.
+    suspend fun emptyTrash(pair: String, items: List<PeerRecord>) = database.withTransaction {
+        require(validId(pair) && items.isNotEmpty())
+        for (item in items) {
+            val row = checkNotNull(sync.state(item.root))
+            val grant = checkNotNull(sync.binding(item.root))
+            check(row.pair == pair && grant.pair == pair && row.mode == "trash")
+            check(item.conversationId != null && grant.conversationId == item.conversationId)
+            val state = PeerMetadata.decode(checkNotNull(row.wire))
+            check(!item.recovery && !item.purged && !state.purged && state.deleted == item.deleted)
+            close(row, state.copy(purged = true))
+        }
+    }
 
     suspend fun list(pair: String): List<PeerRecord> = database.withTransaction {
         require(validId(pair))
@@ -127,7 +141,7 @@ class PeerLifecycle(
     suspend fun apply(pair: String, root: String, json: String): Boolean {
         require(validId(pair) && validId(root))
         val incoming = PeerMetadata.decode(json)
-        require(incoming.root == root && incoming.deleted <= 253_402_300_799_999L - RETENTION_MS)
+        require(incoming.root == root)
         return database.withTransaction {
             val grant = sync.binding(root)
             val stored = sync.state(root)

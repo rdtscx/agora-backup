@@ -53,12 +53,13 @@ class PeerInteropTest {
                 val inventory = PeerInventory()
                 val delivery = PeerLifeDelivery()
                 val applied = inventory.receipts
-                suspend fun round(outgoing: MutableSet<String>? = null) {
+                suspend fun round(outgoing: MutableSet<String>? = null, defer: String? = null, missing: String? = null) {
                     Socket().use { raw ->
                         PeerTransport.connect(raw, profile.host, bytes(profile.desktop[2]), profile.keys).use { tls ->
                             val protocol = PeerProtocol(profile, tls.inputStream, tls.outputStream, room.incoming,
-                                cached = { room.store.exportRoot(pair, it) },
-                                canReceiveFull = { room.store.canReceiveFull(pair, it) },
+                                cached = { room.store.exportRoot(pair, it, allowPendingMedia = true) },
+                                canReceiveFull = { defer != "sharing" && room.store.canReceiveFull(pair, it) },
+                                generationActive = { defer == "busy" || room.store.generationActive(pair, it) },
                                 inventory = inventory,
                                 progress = { key, status -> if (status == "Synced") outgoing?.remove(key) },
                             )
@@ -73,12 +74,31 @@ class PeerInteropTest {
                             }, { delivery.invalidate(it) })
                             val allowed: suspend (String) -> Boolean = { room.store.isShared(pair, it) }
                             val roots = outgoing?.toList() ?: room.store.shared(pair).values
-                            val sent = protocol.sendRoots(roots, { room.store.exportRoot(pair, it) }, allowed)
-                            check(sent == (roots.size <= PeerInventory.PAGE_SIZE))
-                            check(protocol.receiveChats({ room.store.apply(pair, it) }, applied, allowed))
+                            if (missing != null) applied[missing] = nonce().hex()
+                            val sent = protocol.sendRoots(roots, { key ->
+                                val tree = room.store.exportRoot(pair, key, allowPendingMedia = true)
+                                if (key != missing || tree == null) tree
+                                else tree.copy(blobs = tree.blobs.map { it.copy(path = "") })
+                            }, allowed)
+                            check(sent == (missing == null && roots.size <= PeerInventory.PAGE_SIZE))
+                            if (missing != null) check(missing !in applied)
+                            val received = protocol.receiveChats({
+                                check(defer == null)
+                                room.store.apply(pair, it, allowPendingMedia = true)
+                            }, applied, allowed)
+                            if (missing == null) check(received == (defer == null))
                         }
                     }
                 }
+                for (reason in listOf("sharing", "busy")) {
+                    round(defer = reason)
+                    check(root !in applied)
+                    send(reason, "deferred")
+                    receive("$reason-checked")
+                }
+                round()
+                check(room.snapshot(root).messages.size == 2)
+                // Metadata precedes history on the wire. A new root can acknowledge it on the next round.
                 round()
                 check(room.snapshot(root).messages.size == 2)
                 room.append("same input", "phone branch", root)
@@ -109,11 +129,22 @@ class PeerInteropTest {
                 val rich = room.snapshot(tree)
                 check(rich.full && rich.messages.size == 4)
                 check(rich.messages.any { it.detail?.contains("toolResult") == true })
+                check(rich.messages.any { it.detail?.contains("/private/trace/demo") == true })
+                check(rich.messages.any { it.detail?.contains("Desktop fixture") == true })
                 check(File(rich.blobs.single().path).readBytes().contentEquals(expected))
                 check(!partial.exists())
                 room.reopen()
                 room.append("new input", "after first delivery", tree)
                 val media = room.mediaFixture()
+                round(missing = media)
+                send("pending-file", media)
+                receive("pending-checked")
+                room.reopen()
+                room.append("while file pending", "second turn", media)
+                round(missing = media)
+                send("pending-growth", "ok")
+                receive("pending-growth-checked")
+                room.reopen()
                 round()
                 send("files", media)
                 receive("verified")

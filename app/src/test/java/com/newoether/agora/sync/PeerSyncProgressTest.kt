@@ -10,6 +10,20 @@ import org.junit.Test
 
 class PeerSyncProgressTest {
     @Test
+    fun refusalNeverCountsAsDeliveryAndTheNextReceiptRecovers() {
+        val progress = PeerSyncProgress { 1L }
+        val stamp = ShareStamp("chat", "root", true, 1)
+        progress.observe(listOf(stamp))
+        for (status in listOf("Peer rejected", "Peer not sharing", "Generation active")) {
+            progress.report("root", status, stamp)
+            assertEquals(stamp, progress.pending(listOf("root"))["root"])
+            assertEquals(status != "Generation active", status.canRetrySync())
+            progress.report("root", "Synced", stamp)
+            assertTrue(progress.pending(listOf("root")).isEmpty())
+        }
+    }
+
+    @Test
     fun newerWorkSurvivesAnOlderAcknowledgement() {
         var clock = 0L
         val progress = PeerSyncProgress { clock }
@@ -21,6 +35,10 @@ class PeerSyncProgressTest {
         progress.report("root", "Transferring attachments", first)
         assertEquals("Transferring attachments", progress.statuses.value["local"])
         progress.observe(listOf(second))
+        for (late in listOf("Sync blocked", "Missing attachment", "Syncing", "Transferring attachments")) {
+            progress.report("root", late, first)
+            assertEquals("Some chats pending", progress.statuses.value["local"])
+        }
         progress.report("root", "Synced", first)
         assertEquals("Some chats pending", progress.statuses.value["local"])
         assertEquals(second, progress.pending(roots)["root"])
@@ -36,6 +54,26 @@ class PeerSyncProgressTest {
         progress.observe(emptyList())
         progress.report("root", "Synced", second)
         assertTrue(progress.statuses.value.isEmpty())
+    }
+
+    @Test
+    fun retryOnlyWakesAnOfflineOrFailedChat() {
+        val progress = PeerSyncProgress { 0L }
+        val stamp = ShareStamp("chat", "root", true, 1)
+        progress.observe(listOf(stamp))
+        for (state in listOf("Syncing", "Transferring attachments", "Generation active", "Synced")) {
+            progress.report("root", state, stamp)
+            progress.retry("chat")
+            assertEquals(state, progress.statuses.value["chat"])
+        }
+        progress.lifecycle(setOf("root"), emptySet())
+        progress.retry("chat")
+        progress.lifecycle(emptySet(), emptySet())
+        assertEquals("Synced", progress.statuses.value["chat"])
+        progress.lifecycle(emptySet(), setOf("root"))
+        assertEquals("Some chats pending", progress.statuses.value["chat"])
+        assertTrue("Waiting for desktop".canRetrySync())
+        assertFalse("Connecting".canRetrySync())
     }
 
     @Test

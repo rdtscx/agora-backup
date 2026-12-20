@@ -46,4 +46,12 @@
     <string name="peer_missing_attachment">Attachment unavailable</string>
     <string name="peer_history_limit">Chat exceeds sync limits</string>
     <string name="peer_invalid_history">Unsupported chat history</string>
+    <string name="peer_shared_only">Shared only</string>
+    <string name="peer_device_paused">Device sync paused</string>
+    <string name="peer_empty_trash">Empty Trash</string>
+    <string name="peer_empty_desc">Permanently delete these chats on both devices? Offline devices will update when they reconnect.</string>
+    <string name="peer_forget_local">This empties Trash on this device only. Other chats and recovered changes stay on this device.</string>
+    <string name="peer_check_sharing">Check sharing on the other device</string>
+    <string name="peer_check_remote">The other device could not apply this chat</string>
+    <string name="peer_upgrade_required">Update both devices to sync</string>
 </resources>

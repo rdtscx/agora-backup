@@ -19,6 +19,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import com.newoether.agora.R
 import com.newoether.agora.model.ChatConversation
 import com.newoether.agora.sync.PeerRecord
 import com.newoether.agora.ui.chat.activeRecord
@@ -39,6 +40,15 @@ class PeerChatContentTest {
     private val statuses = mutableStateOf(mapOf("240" to "Paused"))
     private var refreshes = 0
     private val changes = mutableListOf<Pair<String, Boolean>>()
+
+    @Test fun deviceSyncHasItsOwnGroupAfterNetwork() {
+        val network = baseSettingsGroups.single { it.titleRes == R.string.settings_group_network }
+        assertEquals(listOf("proxy", "webui"), network.items.map { it.key })
+        val devices = baseSettingsGroups.single { group -> group.items.any { it.key == "sync" } }
+        assertEquals(R.string.remote_devices, devices.titleRes)
+        assertEquals(baseSettingsGroups.indexOf(network) + 1, baseSettingsGroups.indexOf(devices))
+        assertEquals("sync", devices.items.single().key)
+    }
 
     private fun open(records: List<PeerRecord> = emptyList(), details: (PeerRecord) -> Unit = {}) {
         val chats = (0..240).map {
@@ -67,6 +77,21 @@ class PeerChatContentTest {
     }
 
     @Test
+    fun sharedFilterIncludesPausedChatsAndKeepsSearchAndSharingIntact() {
+        open(listOf(PeerRecord("root", "240", "Result 240")))
+        compose.onNodeWithText("Shared only · 2").performClick()
+        compose.onNodeWithText("Result 0").assertDoesNotExist()
+        compose.onNodeWithText("Result 2").assertIsDisplayed()
+        compose.onNodeWithText("Device sync paused").assertIsDisplayed()
+        compose.onNode(hasSetTextAction()).performTextInput("240")
+        compose.onNodeWithText("Result 2").assertDoesNotExist()
+        compose.onNodeWithText("Shared only · 2").performClick()
+        compose.onNodeWithText("Result 240").assertIsDisplayed()
+        compose.onNodeWithText("Result 0").assertDoesNotExist()
+        compose.runOnIdle { assertTrue(changes.isEmpty()) }
+    }
+
+    @Test
     fun detailsAndRecoveryNeverToggleSharing() {
         val active = PeerRecord("active", "2", "Result 2", paused = true)
         val recovery = PeerRecord("new", "local", "Recovered branch", recovery = true, preview = "My offline reply")
@@ -84,7 +109,7 @@ class PeerChatContentTest {
     }
 
     @Test
-    fun onlyTrashedRecordsCanBePurgedAndOnlyPendingTombstonesAreListed() {
+    fun onlyRestorableChatsAppearInTrashEvenWhenPurgeIsPending() {
         val active = PeerRecord("1", "chat", "First", other = "Second")
         val deleted = active.copy(root = "2", deleted = 123L)
         val removed = active.copy(root = "3", removed = true)
@@ -99,11 +124,10 @@ class PeerChatContentTest {
         assertTrue(purged.managementActions().isEmpty())
         val unavailable = deleted.copy(conversationId = null)
         assertTrue(unavailable.managementActions().isEmpty())
-        assertTrue(listOf(deleted).hasRetainedHistory())
-        assertTrue(listOf(recovered).hasRetainedHistory())
-        assertTrue(!listOf(unavailable, purged, removed, active).hasRetainedHistory())
-        assertEquals(listOf(deleted), peerSections(rows, emptySet())[PeerSection.TRASH])
-        assertEquals(listOf(deleted, purged), peerSections(rows, setOf("4"))[PeerSection.TRASH])
+        assertEquals(listOf(deleted), peerSections(rows + unavailable)[PeerSection.TRASH])
+        open(listOf(deleted, purged))
+        compose.onNodeWithText("Empty Trash").assertIsDisplayed()
+        compose.onNodeWithText("Permanently Deleted").assertDoesNotExist()
     }
 
     @Test
@@ -134,6 +158,11 @@ class PeerChatContentTest {
         val previous = compose.runOnIdle { list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset }
         compose.runOnIdle { statuses.value = mapOf("240" to "Synced") }
         compose.onNodeWithText("Full conversation · Synced").assertIsDisplayed()
+        for ((state, label) in listOf("Some chats pending" to "Pending", "Missing attachment" to "Attachment unavailable",
+            "Transferring attachments" to "Transferring attachments", "Paused" to "Paused")) {
+            compose.runOnIdle { statuses.value = mapOf("240" to state) }
+            compose.onNodeWithText(label).assertIsDisplayed()
+        }
         compose.runOnIdle {
             assertEquals(previous, list.firstVisibleItemIndex to list.firstVisibleItemScrollOffset)
             assertEquals(2, refreshes)

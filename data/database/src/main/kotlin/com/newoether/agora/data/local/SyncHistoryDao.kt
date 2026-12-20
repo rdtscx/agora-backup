@@ -46,6 +46,8 @@ data class SyncDetail(
     val localId: String,
     val fingerprint: String,
     val wire: String,
+    // Lengths for the ordered distinct media references in wire. A missing legacy size is -1.
+    @ColumnInfo(defaultValue = "''") val mediaSizes: String = "",
 )
 
 // Facts are immutable. In particular a local branch disappearing must not let a replay insert
@@ -61,6 +63,8 @@ data class SyncFact(
     val wireId: String,
     val localId: String,
     val digest: String,
+    // Earlier verified text commitment only. A retired message must reject unrelated versions.
+    val legacyDigest: String? = null,
 )
 
 // Read only eligible fields. Thoughts, usage details and serialized provider data can be large.
@@ -82,6 +86,13 @@ data class SyncMessageRow(
     val thoughtTimeMs: Long?,
     val tokenCount: Int,
     val consumedAtPass: Int?,
+    val inputTokenCount: Int? = null,
+    val cachedInputTokenCount: Int? = null,
+    val cacheWriteInputTokenCount: Int? = null,
+    val uncachedInputTokenCount: Int? = null,
+    val outputTokenCount: Int? = null,
+    val reasoningTokenCount: Int? = null,
+    val generationDurationMs: Long? = null,
 )
 
 data class ShareStamp(val conversationId: String, val root: String, val full: Boolean, val dataChangedAt: Long)
@@ -144,11 +155,23 @@ interface SyncHistoryDao : SyncLifecycleDao {
     @Query("UPDATE sync_facts SET localId = 'retired:' || wireId WHERE root = :root AND wireId IN (:ids)")
     suspend fun detachFacts(root: String, ids: List<String>)
 
+    @Query("""UPDATE sync_facts SET localId = :localId
+        WHERE root = :root AND wireId = :wireId AND localId = 'retired:' || wireId""")
+    suspend fun rebindRevision(root: String, wireId: String, localId: String): Int
+
     @Query("DELETE FROM sync_details WHERE root = :root AND localId IN (:ids)")
     suspend fun clearDetails(root: String, ids: List<String>)
 
     @Insert
     suspend fun remember(facts: List<SyncFact>)
+
+    @Query("""
+        UPDATE sync_facts SET
+            legacyDigest = CASE WHEN digest = :digest THEN legacyDigest ELSE coalesce(legacyDigest, digest) END,
+            digest = :digest
+        WHERE root = :root AND wireId = :wireId AND kind = 'message'
+    """)
+    suspend fun upgradeTraceDigest(root: String, wireId: String, digest: String): Int
 
     @Query("SELECT count(*) FROM runs WHERE conversationId = :id")
     suspend fun runCount(id: String): Int
@@ -182,7 +205,9 @@ interface SyncHistoryDao : SyncLifecycleDao {
 
     @Query("""
         SELECT id, parentId, runId, runSequence, participant, status, timestamp, text, modelName, toolCallJson,
-               images, attachmentMeta, thoughts, thoughtTitle, thoughtTimeMs, tokenCount, consumedAtPass
+               images, attachmentMeta, thoughts, thoughtTitle, thoughtTimeMs, tokenCount, consumedAtPass,
+               inputTokenCount, cachedInputTokenCount, cacheWriteInputTokenCount, uncachedInputTokenCount,
+               outputTokenCount, reasoningTokenCount, generationDurationMs
         FROM messages WHERE conversationId = :id ORDER BY id
     """)
     suspend fun messages(id: String): List<SyncMessageRow>

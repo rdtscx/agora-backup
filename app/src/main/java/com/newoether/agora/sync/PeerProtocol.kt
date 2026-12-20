@@ -5,6 +5,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.CancellationException
 
+internal class PeerUpgradeRequired : Exception()
+
 internal class PeerProtocol(
     private val profile: PhoneProfile,
     private val input: InputStream,
@@ -14,6 +16,7 @@ internal class PeerProtocol(
     cached: suspend (String) -> SyncChat? = { null },
     private val canReceiveFull: suspend (String) -> Boolean = { false },
     private val inventory: PeerInventory = PeerInventory(),
+    private val generationActive: suspend (String) -> Boolean = { false },
 ) {
     private val media = PeerMedia(profile, input, output, staging, progress, cached)
     private val local = profile.keys.id
@@ -26,10 +29,16 @@ internal class PeerProtocol(
     private fun want(a: ByteArray, b: ByteArray) = listOf(6, listOf(a, b).sortedBy { it.hex() })
 
     fun authenticateSession() {
-        val hello = listOf(1, 2, 0, profile.owner, local, nonce(), roster)
+        val hello = listOf(1, 3, 0, profile.owner, local, nonce(), roster)
         output.packet(hello)
-        val reply = fields(input.packet(), 7)
-        expect(reply, listOf(1, 2, 1, profile.owner, remote, bytes(reply[5]), roster))
+        val reply = try {
+            fields(input.packet(), 7)
+        } catch (_: java.io.EOFException) {
+            // Legacy authenticated listeners close immediately on an unsupported hello.
+            throw PeerUpgradeRequired()
+        }
+        if (reply[1] != 3L) throw PeerUpgradeRequired()
+        expect(reply, listOf(1, 3, 1, profile.owner, remote, bytes(reply[5]), roster))
         val session = hash(domain("session", hello, reply))
         output.packet(listOf(2, profile.keys.sign(domain("proof", session, 0))))
         val proof = fields(input.packet(), 2)
@@ -52,36 +61,44 @@ internal class PeerProtocol(
                 continue
             }
             val root = chat.root.binary()
-            val payload = try {
-                chat.payload()
+            val journal = try {
+                RunJournal.capture(chat)
             } catch (_: IllegalArgumentException) {
                 progress(key, "Sync blocked")
                 complete = false
                 continue
             }
+            val payload = journal.manifest()
+            // The peer can still have its original edit ID after we lose a file.
+            // A receipt predating the loss must not skip its repair offer.
+            if (chat.blobs.any { it.path.isEmpty() }) inventory.receipts.remove(key)
             val scopeRecord = profile.record(*scope(root).toTypedArray())
             val scopeId = hash(pack(scopeRecord))
-            val edit = profile.record(3, root, scopeId, empty, if (chat.full) 2 else 1,
-                if (chat.full) pack(listOf(hash(payload), payload.size)) else payload)
+            val edit = profile.record(3, root, scopeId, empty, 3, pack(listOf(hash(payload), payload.size)))
             val id = hash(pack(edit))
             output.packet(listOf(5, 1, root, listOf(scopeId)))
-            output.packet(listOf(5, if (chat.full) 3 else 2, root, listOf(id)))
+            output.packet(listOf(5, 3, root, listOf(id)))
             var response = input.packet()
-            if (response.first() == 6L) {
+            val requested = response.first() == 6L
+            if (requested) {
                 expect(response, want(scopeId, id))
                 require(allowed(chat.root))
                 progress(key, "Syncing")
                 output.packet(listOf(7, scopeRecord))
                 output.packet(listOf(7, edit))
-                response = if (chat.full) {
-                    media.sendTree(id, payload) { allowed(key) }
-                    media.serveFiles(chat, id) { allowed(key) }
-                } else input.packet()
+                media.sendTree(id, payload) { allowed(key) }
+                response = media.serveChanges(chat, journal, id) { allowed(key) }
             }
             if (response.first() == 9L) {
-                val refused = response[1] == 2L
-                expect(response, listOf(9, if (refused) 2 else 1, id))
-                progress(key, "Sync blocked")
+                val code = response[1] as Long
+                require(code in 1L..2L || code == 3L && requested)
+                expect(response, listOf(9, code, id))
+                progress(key, when {
+                    code == 3L -> "Missing attachment"
+                    code == 2L -> "Peer not sharing"
+                    !requested -> "Generation active"
+                    else -> "Peer rejected"
+                })
                 complete = false
                 continue
             }
@@ -121,32 +138,44 @@ internal class PeerProtocol(
             expect(header, listOf(5, 1, root, listOf(scopeId)))
             val offer = fields(input.packet(), 4)
             val id = bytes(fields(offer[3], 1)[0])
-            val full = offer[1] == 3L
-            expect(offer, listOf(5, if (full) 3 else 2, root, listOf(id)))
-            if (full && !canReceiveFull(key)) {
+            expect(offer, listOf(5, 3, root, listOf(id)))
+            if (!canReceiveFull(key)) {
                 output.packet(listOf(9, 2, id))
                 progress(key, "Sync blocked")
                 complete = false
                 continue
             }
             if (applied[key] != id.hex() || !stillShared(key)) {
+                // A temporary refusal before WANT skips the tree and all blobs. No receipt is issued.
+                if (generationActive(key)) {
+                    output.packet(listOf(9, 1, id))
+                    progress(key, "Generation active")
+                    complete = false
+                    continue
+                }
                 progress(key, "Syncing")
                 output.packet(want(scopeId, id))
                 expect(transfer(scopeId), scope(root))
                 val edit = fields(transfer(id), 6)
                 val body = bytes(edit[5], -1)
-                expect(edit, listOf(3, root, scopeId, empty, if (full) 2 else 1, body))
-                val data = if (full) media.receiveTree(id, body) else body
+                expect(edit, listOf(3, root, scopeId, empty, 3, body))
+                val data = media.receiveTree(id, body)
                 try {
-                    val incoming = media.fetchFiles(parseChat(data, root, full), id)
-                    try {
-                        apply(incoming)
-                    } finally {
-                        incoming.blobs.forEach { java.io.File(it.path).delete() }
+                    if (!media.receiveChanges(root, id, data, apply)) {
+                        progress(key, "Missing attachment")
+                        output.packet(listOf(9, 3, id))
+                        complete = false
+                        continue
                     }
                 } catch (e: RuntimeException) {
                     if (e is CancellationException || (e !is IllegalArgumentException && e !is IllegalStateException)) throw e
-                    progress(key, "Sync blocked")
+                    progress(key, when ((e as? RoomSyncStore.UnsupportedHistory)?.code) {
+                        "busy" -> "Generation active"
+                        "media" -> "Missing attachment"
+                        "limit" -> "History limit"
+                        "unsupported" -> "Unsupported history"
+                        else -> "Sync blocked"
+                    })
                     output.packet(listOf(9, 1, id))
                     complete = false
                     continue

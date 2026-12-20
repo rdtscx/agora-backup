@@ -211,6 +211,9 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
                     publish(generation, PeerSyncState(true, true, if (complete) "Synced" else "Some chats pending"))
                     backoff = 2000L
                     progress.waitForChanges()
+                } catch (_: PeerUpgradeRequired) {
+                    publish(generation, PeerSyncState(true, true, "Update both devices to sync"))
+                    progress.waitForRetry(30000L)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     publish(generation, PeerSyncState(true, true, "Waiting for desktop"))
@@ -256,8 +259,9 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
                         progress.report(root, status, pending[root])
                     }
                 },
-                cached = { store.exportRoot(pair, it) },
+                cached = { store.exportRoot(pair, it, allowPendingMedia = true) },
                 canReceiveFull = { store.canReceiveFull(pair, it) },
+                generationActive = { store.generationActive(pair, it) },
                 inventory = inventory,
             )
             protocol.authenticateSession()
@@ -297,7 +301,7 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
                 lifecycle.canSyncRoot(pair, root) && store.isShared(pair, root)
             }
             val sent = protocol.sendRoots(pending.keys, { root ->
-                store.exportRoot(pair, root) { failures[root] = it }
+                store.exportRoot(pair, root, allowPendingMedia = true) { failures[root] = it }
             }, allowed) { root ->
                 val stamp = pending[root]
                 when {
@@ -312,7 +316,7 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
             val received = protocol.receiveChats({ chat ->
                 currentCoroutineContext().ensureActive()
                 check(lifecycle.canSyncRoot(pair, chat.root))
-                if (store.apply(pair, if (chat.full) chat else chat.copy(full = true))) changes.tryEmit(Unit)
+                if (store.apply(pair, chat, allowPendingMedia = true)) changes.tryEmit(Unit)
             }, inventory.receipts, allowed)
             sent && received && metadataSent && chatStatuses.value.values.all { it == "Synced" || it == "Paused" }
         }
@@ -321,7 +325,8 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
     @Synchronized
     private fun publish(generation: Long, value: PeerSyncState) {
         if (generation == version) {
-            if (value.status == "Waiting for desktop") progress.network(value.status)
+            if (value.status == "Waiting for desktop" || value.status == "Update both devices to sync")
+                progress.network(value.status)
             mutableState.value = value
         }
     }
@@ -340,8 +345,8 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
     }
 
     @Synchronized
-    fun forget() {
-        if (forgetting) return
+    fun forget(audience: String?) {
+        if (forgetting || audience != pairId) return
         setting.edit().remove("autoForPair").apply()
         autoForPair.value = null
         forgetting = true
@@ -354,7 +359,7 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
                 previous?.join()
                 grants.withLock {
                     if (old != null) {
-                        store.forget(old.pair)
+                        store.forget(old.pair, clearLocalTrash = true)
                         pruneIncoming(File(incoming, old.pair))
                     } else store.forgetLostIdentity()
                     file.delete()
@@ -416,6 +421,18 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
         }
     }
 
+    suspend fun emptyTrash(audience: String, items: List<PeerRecord>) = grants.withLock {
+        val paired = synchronized(this@PeerSyncService) {
+            check(!forgetting)
+            checkNotNull(profile).also { check(it.pair == audience) }
+        }
+        lifecycle.emptyTrash(audience, items)
+        items.forEach { delivery.invalidate(it.root) }
+        progress.request(items.first().root)
+        changes.tryEmit(Unit)
+        refreshLifecycle(paired)
+    }
+
     suspend fun share(conversationId: String, audience: String? = pairId) = updateShare(conversationId, true, audience)
     suspend fun unshare(conversationId: String, audience: String? = pairId) = updateShare(conversationId, false, audience)
 
@@ -428,7 +445,9 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
             changes.tryEmit(Unit)
         }
         synchronized(this@PeerSyncService) {
-            if (profile === paired && state.value.enabled) mutableState.value = PeerSyncState(true, true, "Some chats pending")
+            if (profile === paired && state.value.status == "Synced") {
+                mutableState.value = state.value.copy(status = "Some chats pending")
+            }
         }
     }
 }
