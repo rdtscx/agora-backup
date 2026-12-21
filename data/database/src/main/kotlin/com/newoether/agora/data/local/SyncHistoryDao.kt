@@ -96,7 +96,10 @@ data class SyncMessageRow(
     val planSnapshotJson: String? = null,
 )
 
-data class SyncRowKey(val id: String, val runId: String)
+data class SyncRowKey(
+    val id: String, val runId: String, val parentId: String?, val runSequence: Long,
+    val participant: Participant, val status: MessageStatus, val timestamp: Long,
+)
 
 data class ShareStamp(val conversationId: String, val root: String, val full: Boolean, val dataChangedAt: Long)
 
@@ -119,23 +122,37 @@ interface SyncHistoryDao : SyncLifecycleDao {
     @Query("UPDATE conversations SET todoJson=:todo, goalJson=:goal, dataChangedAt=max(dataChangedAt+1,:now) WHERE id=:id")
     suspend fun applyPlan(id: String, todo: String?, goal: String?, now: Long): Int
 
-    @Query("DELETE FROM sync_members WHERE root IN (SELECT root FROM sync_roots WHERE conversationId IS NULL)")
+    // A detached full tree keeps an owner link but no active grant. Both foreign keys
+    // disappear with the native conversation. The retired root itself remains a barrier.
+    @Query("""SELECT m.* FROM sync_members m JOIN sync_roots r USING(root)
+        WHERE r.conversationId IS NULL AND m.member=m.root AND r.full=1
+        AND (:id IS NULL OR m.conversationId=:id)""")
+    suspend fun detached(id: String? = null): List<SyncMembership>
+
+    @Query("DELETE FROM sync_members WHERE root=:root")
+    suspend fun dropFamilyBindings(root: String)
+
+    @Query("UPDATE sync_members SET root=:next,member=CASE WHEN member=:old THEN :next ELSE member END WHERE root=:old")
+    suspend fun moveMembers(old: String, next: String)
+
+    @Query("UPDATE sync_facts SET root=:next WHERE root=:old")
+    suspend fun moveFacts(old: String, next: String)
+
+    @Query("UPDATE sync_details SET root=:next WHERE root=:old")
+    suspend fun moveDetails(old: String, next: String)
+
+    @Query("DELETE FROM sync_members WHERE root IN (SELECT root FROM sync_roots WHERE conversationId IS NULL) AND root NOT IN (SELECT root FROM sync_members WHERE member=root)")
     suspend fun purgeRetiredMembers()
 
-    @Query("""
-        WITH RECURSIVE family(grantRoot, ownerId) AS (
-            SELECT root, conversationId FROM sync_roots WHERE pair = :pair AND conversationId IS NOT NULL
-            UNION
-            SELECT family.grantRoot, child.id FROM family JOIN conversations child
-                ON child.parentConversationId = family.ownerId WHERE child.origin = 'subagent'
-        )
-        SELECT c.id AS conversationId, s.root, s.full,
-            (SELECT sum(owner.dataChangedAt) FROM family JOIN conversations owner ON owner.id = family.ownerId
-             WHERE family.grantRoot = s.root) AS dataChangedAt
-        FROM sync_roots s JOIN conversations c ON c.id = s.conversationId
-        WHERE s.pair = :pair AND $VISIBLE_ALIASED_CONVERSATION ORDER BY s.root
-    """)
+    @Query(FAMILY_STAMP + "pair = :pair" + FAMILY_REVISION +
+        "s.pair = :pair AND $VISIBLE_ALIASED_CONVERSATION ORDER BY s.root")
     fun watchShares(pair: String): kotlinx.coroutines.flow.Flow<List<ShareStamp>>
+
+    @Query("SELECT * FROM sync_run_hints WHERE root=:root")
+    suspend fun hints(root: String): List<SyncRunHint>
+
+    @Upsert
+    suspend fun saveHints(hints: List<SyncRunHint>)
 
     @Query("SELECT * FROM sync_roots WHERE pair = :pair AND conversationId IS NOT NULL " +
         "AND root NOT IN (SELECT root FROM sync_lifecycle WHERE mode NOT IN ('active','paused')) ORDER BY root")
@@ -162,7 +179,7 @@ interface SyncHistoryDao : SyncLifecycleDao {
     @Upsert
     suspend fun rememberDetails(details: List<SyncDetail>)
 
-    @Query("DELETE FROM sync_details WHERE root IN (SELECT root FROM sync_roots WHERE conversationId IS NULL)")
+    @Query("DELETE FROM sync_details WHERE root IN (SELECT root FROM sync_roots WHERE conversationId IS NULL) AND root NOT IN (SELECT root FROM sync_members WHERE member=root)")
     suspend fun purgeRetiredDetails()
 
     @Query("UPDATE sync_roots SET conversationId = NULL WHERE pair = :pair AND conversationId = :id")
@@ -245,7 +262,8 @@ interface SyncHistoryDao : SyncLifecycleDao {
     """)
     suspend fun mediaRows(id: String, ids: List<String>): List<SyncMessageRow>
 
-    @Query("SELECT id, runId FROM messages WHERE conversationId = :id ORDER BY id")
+    @Query("""SELECT id, runId, parentId, runSequence, participant, status, timestamp
+        FROM messages WHERE conversationId = :id ORDER BY id""")
     suspend fun rowKeys(id: String): List<SyncRowKey>
 
     @Query("SELECT * FROM sync_details WHERE root = :root AND localId IN (:ids)")

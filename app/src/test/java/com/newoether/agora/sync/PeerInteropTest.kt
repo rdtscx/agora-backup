@@ -1,6 +1,8 @@
 package com.newoether.agora.sync
 
 import android.app.Application
+import androidx.test.core.app.ApplicationProvider
+import com.newoether.agora.data.*
 import java.io.File
 import java.net.Socket
 import java.util.Base64
@@ -23,6 +25,28 @@ import org.robolectric.annotation.SQLiteMode
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class PeerInteropTest {
     @Test
+    fun acknowledgedAppend() = runBlocking {
+        RoomRunner("offers", "1".repeat(64)).use { room ->
+            val root = room.append("hello", "中🙂".repeat(32768))
+            val checkpoint = RunCheckpoint(room.incoming, root, sent = true)
+            val first = checkNotNull(room.store.exportOffer(room.pair, root, emptySet()))
+            val journal = RunJournal.capture(first.chat, offer = first)
+            journal.confirm(checkpoint, nonce())
+            room.reopen()
+            room.append("next", "reply", root)
+            val known = checkpoint.load()
+            val offer = checkNotNull(room.store.exportOffer(room.pair, root, known.keys))
+            check(offer.omitted.size == 1 && offer.chat.messages.size == 2)
+            val delta = RunJournal.capture(offer.chat, known = known, offer = offer)
+            check(delta.encodedCount == 1)
+            val complete = RunJournal.capture(room.snapshot(root))
+            check(complete.manifest().contentEquals(delta.manifest()))
+            val missing = delta.missing().single()
+            check(hash(complete.take(missing.hash)).hex() == missing.hash)
+        }
+    }
+
+    @Test
     fun pairForkRestartAndReplay() {
         val folder = System.getenv("AGORA_SYNC_LAB_DIR")
         assumeTrue(!folder.isNullOrBlank())
@@ -34,8 +58,13 @@ class PeerInteropTest {
         }
         suspend fun receive(key: String): String = withTimeout(90000L) {
             val file = File(lab, key)
-            while (!file.isFile) delay(50)
-            file.readText()
+            var data: String? = null
+            while (data == null) {
+                // NTFS may expose a just-renamed lab marker before the writer releases its handle.
+                data = try { file.readText() } catch (_: java.io.FileNotFoundException) { null }
+                if (data == null) delay(50)
+            }
+            data
         }
         runBlocking {
             // The product scanner rejects loopback addresses. This lab never leaves the host.
@@ -49,6 +78,21 @@ class PeerInteropTest {
             val pair = profile.pair
             send("pair", pair)
             val root = receive("root")
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val libraryRoot = File(lab, "synthetic-phone")
+            val settings = SettingsManager(app)
+            val memory = MemoryManager(app)
+            val skills = SkillManager(app)
+            val library = LibraryGrants(libraryRoot, LibraryNative(app.filesDir, libraryRoot, settings, memory, skills))
+            for (category in 1..4) library.set(pair, category, true)
+            settings.systemPromptStore.save(listOf(SystemPromptEntry(title = "paired",
+                systemItems = listOf(PromptTemplateItem(type = PromptItemType.CUSTOM, value = "a\r\n中🙂\n")) +
+                    listOf("memory_catalog", "skill_catalog", "active_memory", "current_model_id").map {
+                        PromptTemplateItem(type = PromptItemType.PREDEFINED, value = it)
+                    })))
+            memory.createFile("paired.md", "x".repeat(1048576), "one")
+            memory.createFile("Z.md", "private text", "中\r\n<entry> 🙂")
+            memory.updateActiveMemory("", "replace")
             RoomRunner("peer", pair).use { room ->
                 val inventory = PeerInventory()
                 val delivery = PeerLifeDelivery()
@@ -61,9 +105,12 @@ class PeerInteropTest {
                                 canReceiveFull = { defer != "sharing" && room.store.canReceiveFull(pair, it) },
                                 generationActive = { defer == "busy" || room.store.generationActive(pair, it) },
                                 inventory = inventory,
+                                offer = if (missing != null) null else { key, known ->
+                                    room.store.exportOffer(pair, key, known)
+                                },
                                 progress = { key, status -> if (status == "Synced") outgoing?.remove(key) },
                             )
-                            protocol.authenticateSession()
+                            val transcript = protocol.authenticateSession(6)
                             val life = room.lifecycle
                             val controls = PeerLifeProtocol(profile, tls.inputStream, tls.outputStream)
                             val reopen = life.reopening(pair)
@@ -87,6 +134,7 @@ class PeerInteropTest {
                                 room.store.apply(pair, it, allowPendingMedia = true)
                             }, applied, allowed)
                             if (missing == null) check(received == (defer == null))
+                            LibraryExchange(profile, tls.inputStream, tls.outputStream, library, transcript).exchange()
                         }
                     }
                 }
@@ -103,13 +151,26 @@ class PeerInteropTest {
                 check(room.snapshot(root).messages.size == 2)
                 room.append("same input", "phone branch", root)
                 room.reopen()
+                check(skills.readFile("desktop.md") == "tool\r\n中")
+                // Damage only a synthetic acknowledged blob. The native skill and its revision stay intact.
+                val skillHash = hash("tool\r\n中".toByteArray()).hex()
+                val lost = libraryRoot.walkTopDown().single { it.name == skillHash && it.parentFile.name == "blobs" }
+                check(lost.delete())
+                memory.editFile("paired.md", newName = "renamed.md")
                 send("offline", "ok")
                 receive("reconnect")
                 round()
+                check(memory.readFile("renamed.md") == "changed")
+                check(hash(lost.readBytes()).hex() == skillHash)
                 val merged = room.snapshot(root)
                 check(merged.runs.size == 3 && merged.messages.size == 6)
                 check(merged.messages.count { it.text == "same input" } == 2)
                 check(merged.messages.any { it.text == "desktop branch" })
+                val prompt = settings.systemPromptStore.snapshot().single { it.title == "paired" }
+                val projection = PredefinedVariables.compile(prompt.resolvedSystemItems, mapOf(
+                    "memory_catalog" to memory.catalog(), "skill_catalog" to skills.catalog(),
+                    "active_memory" to memory.getActiveMemory(), "current_model_id" to "model"))
+                send("cache-check", projection)
                 send("digest", hash(merged.payload()).hex())
                 applied.clear()
                 room.reopen()
@@ -227,6 +288,10 @@ class PeerInteropTest {
                 round(mutableSetOf(large))
                 send("large-reply", "ok")
                 check(receive("done") == "ok")
+                val retained = room.store.shared(pair).entries.single { it.value == restored }.key
+                room.store.forget(pair, clearLocalTrash = true)
+                room.reopen()
+                check(room.store.share("b".repeat(64), retained) == receive("relink"))
             }
         }
     }
