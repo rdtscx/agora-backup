@@ -2,7 +2,6 @@ package com.newoether.agora.data.repository
 
 import com.newoether.agora.model.ThinkingSegmentDisplayModes
 import com.newoether.agora.model.ContextBudget
-
 import com.newoether.agora.data.ApiKeyEntry
 import com.newoether.agora.data.BuiltInPrompts
 import com.newoether.agora.data.DEFAULT_COLOR_SCHEME
@@ -80,7 +79,6 @@ class SettingsRepository(
     }
 
     // ── Read StateFlows (eagerly shared) ──────────────────────
-
     val selectedModel: StateFlow<String> = publication.hot(settingsManager.selectedModel, Constants.EXAMPLE_MODEL_ID)
     val anthropicCacheEnabled: StateFlow<Boolean> = publication.hot(settingsManager.anthropicCacheEnabled, true)
     val anthropicCacheTtl: StateFlow<String> = publication.hot(settingsManager.anthropicCacheTtl, "1h")
@@ -238,7 +236,9 @@ class SettingsRepository(
     val messageNavigation: StateFlow<Boolean> = publication.hot(settingsManager.messageNavigation, true)
     val parseInlineDollarMath: StateFlow<Boolean> = publication.hot(settingsManager.parseInlineDollarMath, false)
     val autoWrapCodeBlocks: StateFlow<Boolean> = publication.hot(settingsManager.autoWrapCodeBlocks, true)
+    val fontScales = FontScaleSettings(settingsManager, scope, publication)
     val codeBlockFontSizeSp: StateFlow<Int> = codeBlockFontSizeSpFlow()
+    val sidebarWidthDp: StateFlow<Int> = sidebarWidthDpFlow()
     val hapticsEnabled: StateFlow<Boolean> = publication.hot(settingsManager.hapticsEnabled, true)
     val detailedTokenUsage: StateFlow<Boolean> = publication.hot(settingsManager.detailedTokenUsage, false)
     val toolCallDisplayMode: StateFlow<String> = publication.hot(settingsManager.toolCallDisplayMode, ToolCallDisplayModes.DEFAULT)

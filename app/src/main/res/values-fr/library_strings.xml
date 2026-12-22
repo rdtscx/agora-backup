@@ -14,4 +14,23 @@
     <string name="lib_stop_title">Arrêter la synchronisation de %1$s ?</string>
     <string name="lib_review_title">Appliquer les modifications à %1$s ?</string>
     <string name="lib_sync">Synchroniser</string>
+    <string name="lib_compare">Comparer les versions</string>
+    <string name="lib_pending">Examiner les modifications en attente</string>
+    <string name="lib_keep">Choisissez une version pour les deux appareils.</string>
+    <string name="lib_both">Les deux appareils</string>
+    <string name="lib_copy">Copie locale</string>
+    <string name="lib_changed">Différent</string>
+    <string name="lib_previous">Précédent</string>
+    <string name="lib_delete_question">Supprimer sur les deux appareils ?</string>
+    <string name="lib_clear_question">Effacer la mémoire active sur les deux appareils ?</string>
+    <string name="lib_stale">Les versions ont changé. Vérifiez-les avant de les enregistrer.</string>
+    <string name="lib_impact">Les prochaines requêtes au modèle peuvent être modifiées.</string>
+    <string name="lib_review_action">Examiner</string>
+    <string name="lib_needs_review">Modifications à examiner</string>
+    <string name="lib_keep_one">Conserver cette version sur les deux appareils ?</string>
+    <string name="lib_keep_action">Conserver</string>
+    <string name="lib_use_action">Utiliser</string>
+    <string name="lib_missing_here">Supprimé ici. Le conserver sur les deux appareils ?</string>
+    <string name="lib_device">Cet appareil</string>
+    <string name="lib_auto_resume">La synchronisation reprend automatiquement quand les deux appareils l’activent.</string>
 </resources>

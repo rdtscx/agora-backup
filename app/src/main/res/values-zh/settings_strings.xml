@@ -450,6 +450,10 @@
     <string name="scheme_style_vibrant">鲜艳</string>
     <string name="scheme_style_neutral">中性</string>
     <string name="font_title">字体</string>
+    <string name="ui_font_size">界面字体大小</string>
+    <string name="ui_font_size_desc">调整应用页面及按钮、菜单等控件中的文字大小。</string>
+    <string name="chat_font_size">聊天字体大小</string>
+    <string name="chat_font_size_desc">调整聊天消息和输入框中的文字大小。代码块的字体大小可单独设置。</string>
     <string name="font_app_default">应用默认</string>
     <string name="font_system_default">系统默认</string>
     <string name="font_custom">自定义字体</string>
@@ -459,6 +463,10 @@
     <string name="dynamic_color">动态颜色</string>
     <string name="dynamic_color_desc">根据壁纸使用系统生成的颜色（Android 12+）</string>
     <string name="appearance_interface">界面</string>
+    <string name="sidebar_width">侧边栏宽度</string>
+    <string name="sidebar_width_desc">设置聊天侧边栏的宽度。</string>
+    <string name="sidebar_width_value">%1$d dp</string>
+    <string name="sidebar_width_default_value">%1$d dp（默认）</string>
     <string name="appearance_theme_color">主题与颜色</string>
     <string name="appearance_motion_feedback">动效与反馈</string>
     <string name="appearance_chat_display">聊天显示</string>

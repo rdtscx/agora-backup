@@ -206,6 +206,10 @@
     <string name="advanced_generation_title">Configurações avançadas</string>
     <string name="advanced_per_conversation">Substituições por conversa</string>
     <string name="appearance_interface">Interface</string>
+    <string name="sidebar_width">Largura da barra lateral</string>
+    <string name="sidebar_width_desc">Defina a largura da barra lateral do chat.</string>
+    <string name="sidebar_width_value">%1$d dp</string>
+    <string name="sidebar_width_default_value">%1$d dp (padrão)</string>
     <string name="appearance_theme_color">Tema e cores</string>
     <string name="appearance_motion_feedback">Movimento e feedback</string>
     <string name="appearance_chat_display">Exibição do chat</string>
@@ -450,6 +454,10 @@
     <string name="scheme_style_vibrant">Vibrante</string>
     <string name="scheme_style_neutral">Neutro</string>
     <string name="font_title">Fonte</string>
+    <string name="ui_font_size">Tamanho da fonte do app</string>
+    <string name="ui_font_size_desc">Ajusta o tamanho do texto nas telas do app e em controles como botões e menus.</string>
+    <string name="chat_font_size">Tamanho da fonte do chat</string>
+    <string name="chat_font_size_desc">Ajusta o tamanho do texto nas mensagens e no campo de digitação. Os blocos de código têm seu próprio ajuste.</string>
     <string name="font_app_default">Padrão do app</string>
     <string name="font_system_default">Sistema</string>
     <string name="font_custom">Personalizada</string>

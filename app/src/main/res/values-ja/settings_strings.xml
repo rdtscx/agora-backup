@@ -206,6 +206,10 @@
     <string name="advanced_generation_title">詳細設定</string>
     <string name="advanced_per_conversation">会話ごとの上書き</string>
     <string name="appearance_interface">インターフェース</string>
+    <string name="sidebar_width">サイドバーの幅</string>
+    <string name="sidebar_width_desc">チャットのサイドバーの幅を設定します。</string>
+    <string name="sidebar_width_value">%1$d dp</string>
+    <string name="sidebar_width_default_value">%1$d dp（デフォルト）</string>
     <string name="appearance_theme_color">テーマと色</string>
     <string name="appearance_motion_feedback">モーションとフィードバック</string>
     <string name="appearance_chat_display">チャット表示</string>
@@ -450,6 +454,10 @@
     <string name="scheme_style_vibrant">ビビッド</string>
     <string name="scheme_style_neutral">ニュートラル</string>
     <string name="font_title">フォント</string>
+    <string name="ui_font_size">アプリの文字サイズ</string>
+    <string name="ui_font_size_desc">アプリの画面やボタン、メニューなどの文字サイズを調整します。</string>
+    <string name="chat_font_size">チャットの文字サイズ</string>
+    <string name="chat_font_size_desc">メッセージや入力欄の文字サイズを調整します。コードブロックの文字サイズは別に設定できます。</string>
     <string name="font_app_default">アプリ既定</string>
     <string name="font_system_default">システム既定</string>
     <string name="font_custom">カスタム</string>

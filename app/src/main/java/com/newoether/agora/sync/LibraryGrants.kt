@@ -4,7 +4,6 @@ import java.io.File
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-internal data class LibraryReview(val row: LibraryRow, val options: Map<String, String>)
 internal class LibraryGrants(private val root: File, private val owner: LibraryOwner) {
     private val fence = Mutex()
     private val cache = mutableMapOf<String, LibraryJournal>()
@@ -19,9 +18,11 @@ internal class LibraryGrants(private val root: File, private val owner: LibraryO
     suspend fun preview(kind: Int) = owner.items(kind).let { items ->
         items.size to items.sumOf { it.content().values.sumOf { bytes -> bytes.size.toLong() } }
     }
-    private fun retire(pair: String, kind: Int) {
+    private fun retire(pair: String, kind: Int, keepEnabled: Boolean = false) {
         val file = path(pair, kind)
-        if (file.exists()) check(file.delete())
+        // Replace the old agreement atomically so a peer stop cannot erase local intent.
+        if (keepEnabled) libSave(file, pack(listOf(nonce(), null)))
+        else if (file.exists()) check(file.delete())
         owner.isolate(kind, emptySet())
         cache.entries.removeAll { (_, journal) ->
             if (journal.codec.kind != kind || bytes(journal.codec.scope[1]).hex() != pair) false
@@ -39,7 +40,11 @@ internal class LibraryGrants(private val root: File, private val owner: LibraryO
             libSave(file, pack(listOf(nonce(), null)))
         } else if (!enabled) retire(pair, kind)
     }
-    suspend fun forget(pair: String) { for (i in 1..4) set(pair, i, false) }
+    suspend fun invalidate(pair: String, kind: Int) = fence.withLock {
+        retire(pair, kind)
+        LibraryBindings.reset(marker(pair).parentFile!!, kind)
+    }
+    suspend fun forget(pair: String) { for (i in 1..4) invalidate(pair, i) }
     private fun matches(pair: String, epoch: Fields, actor: Int): Boolean {
         val grant = read(pair, (epoch[2] as Number).toInt())
         return grant.isNotEmpty() && bytes(grant[0]).contentEquals(bytes(epoch[3 + actor])) &&
@@ -48,7 +53,10 @@ internal class LibraryGrants(private val root: File, private val owner: LibraryO
     private fun journal(pair: String, actor: Int, kind: Int, mine: Fields): LibraryJournal {
         val epoch = listOf(1, pair.binary(), kind) + (if (actor == 0) mine else mine.reversed())
         val id = hash(pack(epoch)).hex()
-        return cache.getOrPut(id) { LibraryJournal(LibraryCodec(File(root, "$pair/$id"), epoch, kind), actor, owner) }
+        return cache.getOrPut(id) {
+            val directory = checkNotNull(marker(pair).parentFile)
+            LibraryJournal(LibraryCodec(File(directory, id), epoch, kind), actor, owner, directory)
+        }
     }
     fun restore(peer: PhoneProfile) {
         val actor = if (peer.keys.id.hex() < peer.remoteId.hex()) 0 else 1
@@ -66,10 +74,12 @@ internal class LibraryGrants(private val root: File, private val owner: LibraryO
             if (mine.isEmpty()) continue
             expect(read(pair, kind), mine)
             if (theirs.isEmpty() || mine[1] != null && !bytes(mine[1]).contentEquals(bytes(theirs[0]))) {
-                if (mine[1] != null) retire(pair, kind)
+                if (mine[1] != null) retire(pair, kind, keepEnabled = true)
                 continue
             }
             if (mine[1] == null) {
+                // The peer may still be advertising acceptance of our retired contribution.
+                if (theirs[1] != null && !bytes(theirs[1]).contentEquals(bytes(mine[0]))) continue
                 libSave(path(pair, kind), pack(listOf(mine[0], bytes(theirs[0]))))
                 continue
             }
@@ -95,16 +105,17 @@ internal class LibraryGrants(private val root: File, private val owner: LibraryO
             else -> 2
         }
     }
-    suspend fun review(pair: String, kind: Int, deleteText: String, clearText: String): LibraryReview? = fence.withLock {
+    suspend fun review(pair: String, kind: Int, index: Int = 0): LibraryReview? = fence.withLock {
         val j = active(pair, kind) ?: return@withLock null
-        val row = j.reviews().firstOrNull() ?: return@withLock null
-        val options = j.choices(row)
-        LibraryReview(row, options.associateWith { ref ->
-            j.value(ref)?.map { (tag, data) -> if (tag == 2) libTemplate(data).joinToString("\n")
-                else if (kind == 4 && data.isEmpty()) clearText else data.decodeToString() }?.joinToString("\n") ?: deleteText
-        })
+        val rows = j.reviews()
+        if (rows.isEmpty()) return@withLock null
+        val position = index.coerceIn(rows.indices)
+        j.describe(rows[position], position, rows.size)
     }
     suspend fun resolve(pair: String, kind: Int, review: LibraryReview, choice: String, name: String = "") = fence.withLock {
-        checkNotNull(active(pair, kind)).resolve(review.row, choice, name)
+        val journal = active(pair, kind) ?: return@withLock false
+        if (review.epoch != journal.codec.folder.name || journal.reviews().none { it == review.row }) return@withLock false
+        journal.resolve(review.row, choice, name)
+        journal.reviews().none { it.id == review.row.id }
     }
 }

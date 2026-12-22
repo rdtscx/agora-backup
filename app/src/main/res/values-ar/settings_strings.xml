@@ -206,6 +206,10 @@
     <string name="advanced_generation_title">الإعدادات المتقدمة</string>
     <string name="advanced_per_conversation">تجاوزات لكل محادثة</string>
     <string name="appearance_interface">الواجهة</string>
+    <string name="sidebar_width">عرض الشريط الجانبي</string>
+    <string name="sidebar_width_desc">اضبط عرض الشريط الجانبي للدردشة.</string>
+    <string name="sidebar_width_value">%1$d dp</string>
+    <string name="sidebar_width_default_value">%1$d dp (افتراضي)</string>
     <string name="appearance_theme_color">المظهر والألوان</string>
     <string name="appearance_motion_feedback">الحركة وردود الفعل</string>
     <string name="appearance_chat_display">عرض المحادثة</string>
@@ -450,6 +454,10 @@
     <string name="scheme_style_vibrant">نابض</string>
     <string name="scheme_style_neutral">محايد</string>
     <string name="font_title">الخط</string>
+    <string name="ui_font_size">حجم خط التطبيق</string>
+    <string name="ui_font_size_desc">اضبط حجم النص في شاشات التطبيق وعناصر التحكم مثل الأزرار والقوائم.</string>
+    <string name="chat_font_size">حجم خط المحادثة</string>
+    <string name="chat_font_size_desc">اضبط حجم النص في الرسائل وحقل كتابتها. لكتل التعليمات البرمجية إعداد منفصل.</string>
     <string name="font_app_default">افتراضي</string>
     <string name="font_system_default">النظام</string>
     <string name="font_custom">مخصص</string>
