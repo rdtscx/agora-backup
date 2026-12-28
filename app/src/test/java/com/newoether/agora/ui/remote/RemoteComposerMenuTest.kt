@@ -3,6 +3,7 @@ package com.newoether.agora.ui.remote
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import com.newoether.agora.R
+import com.newoether.agora.model.ContextBudget
 import com.newoether.agora.remote.*
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -231,6 +232,83 @@ internal class RemoteComposerMenuTest : RemoteConversationFixture() {
         compose.runOnIdle { state = state.copy(runtime = state.runtime!!.copy(contextTokens = 1221)) }
         item(R.string.context_part_used).assertIsDisplayed()
         item(R.string.context_part_system).assertDoesNotExist()
+    }
+
+    @Test fun onlyAConfirmedReadOnlySessionAddsTheStatusToTheConnectedHeader() {
+        setupChat(active = true)
+        val writable = requireNotNull(state.session)
+        val access = requireNotNull(writable.access)
+        val observing = access.copy(capabilities = RemoteCapabilities(history = true, live = true))
+        val label = text(R.string.remote_online) + " · " + text(R.string.remote_read_only)
+        show()
+        compose.onNodeWithText(label).assertDoesNotExist()
+        compose.runOnIdle { state = state.copy(session = writable.copy(access = observing)) }
+        compose.onNodeWithText(label).assertIsDisplayed()
+        compose.runOnIdle { state = state.copy(session = writable.copy(access = observing.copy(binding = ""))) }
+        compose.onNodeWithText(label).assertDoesNotExist()
+        compose.runOnIdle { state = state.copy(session = writable) }
+        compose.onNodeWithText(label).assertDoesNotExist()
+    }
+
+    @Test fun usageWithoutWindowHidesTheCountUntilTheFullGaugeIsAvailable() {
+        setupChat()
+        val measured = requireNotNull(state.runtime).copy(contextBreakdown = null, contextTokens = 47_411)
+        state = state.copy(runtime = measured.copy(contextWindow = null))
+        show()
+        val label = compose.onNodeWithText(ContextBudget.compactLabel(47_411))
+        val description = compose.onNodeWithContentDescription(text(R.string.token_usage_with_label).format(47_411))
+        val anchor = compose.onNodeWithContentDescription(text(R.string.context_title))
+        label.assertDoesNotExist()
+        description.assertDoesNotExist()
+        anchor.assertDoesNotExist()
+        compose.runOnIdle { state = state.copy(runtime = measured.copy(contextWindow = 131_072)) }
+        label.assertDoesNotExist()
+        anchor.assertIsDisplayed().performClick()
+        val usage = compose.onNodeWithText(text(R.string.context_usage_messages).format("46.3K", "128K"))
+        usage.assertIsDisplayed()
+        for (window in listOf(null, 0, -1)) {
+            compose.runOnIdle { state = state.copy(runtime = measured.copy(contextWindow = window)) }
+            label.assertDoesNotExist()
+            description.assertDoesNotExist()
+            anchor.assertDoesNotExist()
+            usage.assertDoesNotExist()
+            item(R.string.context_part_used).assertDoesNotExist()
+        }
+        compose.runOnIdle { state = state.copy(runtime = measured.copy(contextWindow = 131_072)) }
+        anchor.assertIsDisplayed()
+        usage.assertDoesNotExist()
+    }
+
+    @Test fun everyRemoteSourceRequiresBothMeasurementsForContext() {
+        setupChat()
+        val measured = requireNotNull(state.runtime).copy(contextBreakdown = null, contextTokens = 10_459)
+        val label = compose.onNodeWithText(ContextBudget.compactLabel(10_459))
+        val anchor = compose.onNodeWithContentDescription(text(R.string.context_title))
+        show()
+        for (client in RemoteSource.entries) {
+            val adapter = source.copy(id = client.id, family = client.family, origin = client.origin)
+            compose.runOnIdle {
+                state = state.copy(
+                    devices = state.devices.map { it.copy(adapters = listOf(adapter)) },
+                    adapterSelections = mapOf("device" to client.id),
+                    runtime = measured.copy(contextWindow = null),
+                )
+            }
+            label.assertDoesNotExist()
+            anchor.assertDoesNotExist()
+            compose.runOnIdle { state = state.copy(runtime = measured.copy(contextWindow = 0)) }
+            label.assertDoesNotExist()
+            anchor.assertDoesNotExist()
+            compose.runOnIdle { state = state.copy(runtime = measured) }
+            anchor.assertIsDisplayed().performClick()
+            compose.runOnIdle { state = state.copy(runtime = measured.copy(contextWindow = null)) }
+            anchor.assertDoesNotExist()
+            label.assertDoesNotExist()
+            item(R.string.context_part_used).assertDoesNotExist()
+            compose.runOnIdle { state = state.copy(runtime = measured.copy(contextTokens = null)) }
+            anchor.assertDoesNotExist()
+            label.assertDoesNotExist()
+        }
     }
 
     @Test fun incompleteContextHasNoAnchorAndRestoringUsageNeverReopensADismissedPopup() {

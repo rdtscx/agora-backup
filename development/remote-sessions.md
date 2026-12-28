@@ -228,6 +228,12 @@ Device selection precedes Sessions; Add Device is a separate shared settings pag
 group offers the independent `What Is Filo?` guide defined by settings-ui-ux.md. Guide Back
 restores the same unsaved editor draft; the device list has no guide entry.
 Save and discarded Back follow the original return to Devices. Help does not change save semantics.
+Add Device offers the Device Sync camera UI after Help. Filo uses a distinct
+`agora-filo-v1.` QR containing the literal IP bytes, decimal port, existing access token
+and UTF-8 computer name as dot-separated fields. Binary fields use unpadded base64url.
+Never send a frame to a service, persist a scan, or contact an endpoint on scan.
+Only a valid code in the active editor may populate the draft. Show the URL, mask the
+credential and keep manual entry and explicit Save. Device Sync invitations stay separate.
 Devices renders its scaffold and locally saved rows independently of all network checks.
 No loading text, bar or overlay belongs here. The original MCP status dot reports
 idle/connecting/connected/error. A failed or delayed network check never hides the list.
@@ -549,8 +555,11 @@ from the selected device's actual Codex Desktop state. Gateway Connecting/Offlin
 Desktop snapshot; only authenticated native `connected` establishes Online. It replaces context
 usage there. Render the Remote composer context indicator and its menu only
 when the source supplies both a nonnegative token count and a positive window.
-Zero is a measured count. A known window alone leaves no ring, placeholder or
-touch target. Dismiss the menu on sample loss so it stays closed on recovery.
+Zero is a measured count. Every source follows the same rule for a draft or
+an existing session. The ring opens the used / total token display. If either
+value is missing or invalid, omit the entire indicator, including any separate
+count, placeholder, accessibility label and touch target. Dismiss the menu on
+sample loss so it stays closed on recovery.
 Use the original ChatApp breakdown and Compact reserve calculation for a complete,
 consistent native context sample (budget, total, system, tools, messages and Compact policy).
 For aggregate-only telemetry show only Used in the theme's primary color. Never infer

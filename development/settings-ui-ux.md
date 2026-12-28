@@ -77,7 +77,7 @@ layout, states, density, or interaction design has been approved.
 
 ## Notifications
 
-Settings > Notifications uses the common collapsing scaffold and grouped switch rows on
+Notifications follows Title Generation in the Responses group. It uses the common collapsing scaffold and grouped switch rows on
 both narrow and two-pane layouts. Remote, Local chats and Tasks default to on independently,
 including when upgrading from a settings file with missing keys. Change just the chosen key.
 Returning from Android notification settings refreshes the permission hint. System denial
@@ -866,7 +866,7 @@ ones. Saving a recommended embedding leaves selection and indexing to the user.
   the rating controls: repackaged/modified app, original project and author, distributor ownership
   of the changes. This is not an accusation of infringement or a claim of official certification.
 - Matching packages still show credit and the project link, with no authenticity claim.
-- The upstream package/link and new copy use UTF-8 Base64. All 12 locales retain localized copy.
+- The upstream package/link and new copy use UTF-8 Base64. All supported locales retain localized copy.
   This is transparent, lightweight attribution for bulk-renamed builds, not encryption or tamper
   prevention. Legitimate forks are welcome and may change the implementation under the license.
 - Use existing Material typography, neutral surfaceContainerHigh and onSurfaceVariant for the

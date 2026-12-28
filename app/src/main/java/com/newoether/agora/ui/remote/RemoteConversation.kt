@@ -32,7 +32,6 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.newoether.agora.R
@@ -135,13 +134,12 @@ internal fun RemoteConversation(
     val uncovered = active && chatWindow.isWindowFocused && activeMenu == null && !showPermissions && !panels.visible
     val visibleHaptics by rememberUpdatedState(haptics.takeIf { uncovered })
     val draftEstimate = editor?.let { remoteComposerPreview(it, active, panels) }
-    val usage = if (state.isDraft) draftEstimate else state.runtime
-    val contextAvailable = usage?.let {
+    val usage = (if (state.isDraft) draftEstimate else state.runtime)?.takeIf {
         it.contextTokens != null && it.contextTokens >= 0 && it.contextWindow != null && it.contextWindow > 0
-    } == true
+    }
     val breakdown = usage?.breakdown()
-    LaunchedEffect(contextAvailable) {
-        if (!contextAvailable && activeMenu == "context") activeMenu = null
+    LaunchedEffect(usage != null) {
+        if (usage == null && activeMenu == "context") activeMenu = null
     }
     LaunchedEffect(state.canChooseModel) {
         if (!state.canChooseModel && activeMenu == "model") activeMenu = null
@@ -361,8 +359,8 @@ internal fun RemoteConversation(
                 currentConversationId = session.id, currentConversationTitle = session.displayTitle(stringResource(R.string.new_chat)),
                 totalTokens = usage?.contextTokens ?: 0,
                 contextTokenBudget = usage?.contextWindow ?: 0,
-                contextAvailable = contextAvailable,
-                subtitle = stringResource(remoteConnectionStatusLabel(connectionStatus)),
+                contextAvailable = usage != null,
+                subtitle = state.conversationStatusText(connectionStatus),
                 subtitleLeading = { RemoteStatusDot(connectionStatus) },
                 searchActive = interaction.searchActive, searchQuery = interaction.searchQuery,
                 searchMatchIndex = interaction.searchMatchIndex, searchMatchCount = interaction.searchMatches.size,
@@ -614,8 +612,8 @@ internal fun RemoteConversation(
                                     }
                                 },
                             )
-                            if (contextAvailable) ComposerContextIndicator(
-                                estimatedTokens = usage?.contextTokens, tokenBudget = usage?.contextWindow,
+                            if (usage != null) ComposerContextIndicator(
+                                estimatedTokens = usage.contextTokens, tokenBudget = usage.contextWindow,
                                 systemPromptTokens = breakdown?.systemTokens ?: 0,
                                 toolTokens = breakdown?.toolTokens ?: 0,
                                 compactEnabled = breakdown?.compactEnabled ?: true,
