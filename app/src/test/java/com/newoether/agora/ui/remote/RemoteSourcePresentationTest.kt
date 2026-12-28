@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -41,6 +42,43 @@ class RemoteSourcePresentationTest {
     @get:Rule val compose = createComposeRule()
     private val desktop = RemoteAdapter("codex-desktop", "codex", "desktop", "connected")
     private val claude = RemoteAdapter("claude-code", "claude", "cli", "disconnected")
+
+    @Test fun interruptedRemoteCompactCrossfadesInOnePillAndLeavesLocalStoppedAlone() {
+        var presentation by mutableStateOf(ContextCompactPillPresentation.IN_PROGRESS)
+        var main by mutableStateOf(false)
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.testTag("compact-bounds")) {
+                    ContextCompactPill(presentation, showMenu = main, actionsEnabled = main)
+                }
+            }
+        }
+        val bounds = compose.onNodeWithTag("compact-bounds")
+        val old = compose.onNodeWithText("Compacting context…", useUnmergedTree = true)
+        val failed = compose.onNodeWithText("Compact failed", useUnmergedTree = true)
+        old.assertExists()
+        val before = bounds.getUnclippedBoundsInRoot().let { it.right - it.left }
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { presentation = ContextCompactPillPresentation.STOPPED }
+        compose.mainClock.advanceTimeByFrame()
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(112)
+        old.assertExists()
+        failed.assertExists()
+        val mid = bounds.getUnclippedBoundsInRoot().let { it.right - it.left }
+        compose.mainClock.advanceTimeBy(320)
+        old.assertDoesNotExist()
+        failed.assertHasNoClickAction()
+        val after = bounds.getUnclippedBoundsInRoot().let { it.right - it.left }
+        assertTrue(before > mid && mid > after)
+        compose.mainClock.autoAdvance = true
+        compose.runOnIdle { presentation = ContextCompactPillPresentation.ERROR }
+        failed.assertExists()
+        compose.onNodeWithText("Compact error").assertDoesNotExist()
+        compose.runOnIdle { main = true; presentation = ContextCompactPillPresentation.STOPPED }
+        compose.onNodeWithText("Compact stopped").assertExists()
+        failed.assertDoesNotExist()
+    }
 
     @Test fun readOnlyCompactKeepsLeadingIconAndCompactEndInsetWithoutMenuOrClick() {
         var main by mutableStateOf(false)
@@ -85,6 +123,58 @@ class RemoteSourcePresentationTest {
         compose.runOnIdle { sources = listOf(full) }
         compose.onNodeWithTag("remote-agent-chip-deepseek-desktop").assertExists()
         compose.onNodeWithText("DeepSeek Harness").assertExists()
+    }
+
+    @Test fun userAppAndServiceStaySeparateUnderOneProductEvenWhenOneDisconnects() {
+        val app = RemoteAdapter("deepseek-desktop", "deepseek", "desktop", "connected")
+        val service = RemoteAdapter("deepseek-service", "deepseek", "service", "connected")
+        var selected by mutableStateOf(desktop.id)
+        var sources by mutableStateOf(listOf(service, app, desktop))
+        compose.setContent { MaterialTheme { RemoteAgentChipRow(sources, selected, { selected = it }) } }
+        compose.onNodeWithTag("remote-instance-deepseek-service").assertDoesNotExist()
+        compose.onNodeWithTag("remote-agent-chip-deepseek-desktop").performClick()
+        compose.onNodeWithText("DeepSeek Harness").assertExists()
+        compose.onNodeWithTag("remote-instance-deepseek-desktop").assertIsSelected()
+        compose.onNodeWithText("DSH App").assertExists()
+        compose.onNodeWithText("DSH Service").assertExists()
+        compose.onNodeWithTag("remote-instance-deepseek-service").performClick().assertIsSelected()
+        assertEquals(service.id, selected)
+        compose.runOnIdle { sources = listOf(service.copy(state = "disconnected"), app, desktop) }
+        compose.onNodeWithTag("remote-agent-chip-deepseek-service").assertIsSelected()
+        compose.onNodeWithTag("remote-instance-deepseek-service").assertIsSelected()
+        compose.onNodeWithTag("remote-instance-deepseek-desktop").performClick().assertIsSelected()
+        assertEquals(app.id, selected)
+        compose.runOnIdle { sources = listOf(app, desktop) }
+        compose.onNodeWithTag("remote-instance-deepseek-desktop").assertDoesNotExist()
+        compose.runOnIdle { sources = listOf(app, app.copy(id = "deepseek-harness")) }
+        compose.onNodeWithText("DSH App").assertDoesNotExist()
+        compose.runOnIdle { sources = listOf(service); selected = service.id }
+        compose.onNodeWithTag("remote-agent-chip-deepseek-service").assertIsSelected()
+        compose.onNodeWithText("DeepSeek Harness").assertIsDisplayed()
+        compose.onNodeWithTag("remote-instance-deepseek-service").assertDoesNotExist()
+        compose.onNodeWithText("DSH Service").assertDoesNotExist()
+        compose.onNodeWithText("DSH App").assertDoesNotExist()
+        compose.runOnIdle { sources = listOf(app, service) }
+        compose.onNodeWithTag("remote-instance-deepseek-service").assertIsSelected()
+        compose.onNodeWithText("DSH App").assertIsDisplayed()
+    }
+
+    @Test fun openCodeHasOneCliTabAndKeepsDesktopIndependent() {
+        val ordinary = RemoteAdapter("opencode", "opencode", "cli", "disconnected")
+        val elevated = RemoteAdapter("opencode-admin", "opencode", "cli", "connected")
+        val desktop = RemoteAdapter("opencode-desktop", "opencode", "desktop", "connected")
+        var selected by mutableStateOf(desktop.id)
+        var sources by mutableStateOf(listOf(ordinary, elevated, desktop))
+        compose.setContent { MaterialTheme { RemoteAgentChipRow(sources, selected, { selected = it }) } }
+        compose.onNodeWithText("OpenCode CLI").assertExists()
+        compose.onNodeWithTag("remote-agent-chip-opencode-admin").performClick().assertIsSelected()
+        assertEquals(elevated.id, selected)
+        compose.onNodeWithText("OpenCode Desktop").assertExists()
+        compose.runOnIdle { sources = listOf(ordinary.copy(state = "connected"), elevated, desktop) }
+        compose.onNodeWithText("OpenCode CLI").assertExists()
+        compose.onNodeWithTag("remote-agent-chip-opencode-admin").assertIsSelected()
+        compose.onNodeWithTag("remote-agent-chip-opencode").assertDoesNotExist()
+        compose.onNodeWithTag("remote-instance-opencode-admin").assertDoesNotExist()
     }
 
     @Test fun fourInstalledChipsExposeIndependentStatusesAndHideOnlyRemovedSources() {

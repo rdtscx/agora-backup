@@ -42,7 +42,8 @@ import java.util.UUID
 class TranscriptionManager(
     private val providers: Map<String, LlmProvider>,
     private val conversations: ConversationRepository,
-    private val context: Context
+    private val context: Context,
+    private val retries: com.newoether.agora.api.GenerationRetries = com.newoether.agora.api.GenerationRetries(),
 ) {
     private val contextLoader = DurableSelectedContextLoader(
         conversations = conversations,
@@ -276,11 +277,13 @@ class TranscriptionManager(
             return null
         }
         val transcriptionConfig = ProviderConfig(
+            retries = retries,
             apiKey = ctx.transcriptionApiKey,
             modelId = ctx.transcriptionModelId,
             systemPrompt = BuiltInPrompts.IMAGE_TRANSCRIPTION_SYSTEM,
             thinkingEnabled = false,
             baseUrl = ctx.transcriptionBaseUrl,
+            userCa = ctx.transcriptionUserCa,
             anthropicCacheEnabled = ctx.transcriptionAnthropicCacheEnabled,
             anthropicCacheTtl = ctx.transcriptionAnthropicCacheTtl,
             sessionId = conversationId.takeIf {
@@ -397,6 +400,7 @@ class TranscriptionManager(
         startTime: Long,
         anthropicCacheEnabled: Boolean = true,
         anthropicCacheTtl: String = "1h",
+        userCa: com.newoether.agora.api.ProviderUserCa? = null,
         onProgress: suspend (ChatMessage) -> Unit
     ): Pair<List<MessageSegment>, String?> {
         if (generationJob?.isCancelled == true || !currentCoroutineContext().isActive) {
@@ -412,11 +416,13 @@ class TranscriptionManager(
         val provider = providers[providerName]
             ?: return Pair(emptyList(), "Transcription provider \"$providerName\" is not available. Check the image transcription settings.")
         val transcriptionConfig = ProviderConfig(
+            retries = retries,
             apiKey = apiKey,
             modelId = modelId,
             systemPrompt = BuiltInPrompts.IMAGE_TRANSCRIPTION_SYSTEM,
             thinkingEnabled = false,
             baseUrl = baseUrl,
+            userCa = userCa,
             anthropicCacheEnabled = anthropicCacheEnabled,
             anthropicCacheTtl = anthropicCacheTtl,
             sessionId = conversationId.takeIf {

@@ -105,6 +105,8 @@ data class MessageSegment(
     val responseOutputItemProvider: String? = null,
     /** Stable semantic cause for terminal error segments. Null keeps old rows backward-compatible. */
     val errorCode: String? = null,
+    /** Presentation identity of this Remote row. Local generations and stored history never set it. */
+    @Transient val remoteSegmentId: String? = null,
     /** Remote-only rendering hint; native tool payloads remain unchanged and never enter Room. */
     @Transient
     val remoteToolSource: String? = null,
@@ -230,6 +232,8 @@ data class ChatMessage(
     val compactPlan: String? = null,
     /** Provider projection only. Read through the current Plan permissions before rendering. */
     val planSnapshotJson: String? = null,
+    /** The remote owner already applied its aliases and provider visibility to modelName. */
+    val modelNameIsLabel: Boolean = false,
 
 )
 

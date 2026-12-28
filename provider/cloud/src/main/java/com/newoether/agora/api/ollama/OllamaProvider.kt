@@ -7,6 +7,7 @@ import com.newoether.agora.api.util.Base64FileRegistry
 import com.newoether.agora.api.util.imageArtifactsForSend
 import com.newoether.agora.api.util.buildToolCallId
 import com.newoether.agora.api.util.RequestFormatException
+import com.newoether.agora.api.util.GenerationRetryPlan
 import com.newoether.agora.api.util.ProviderRetryPolicy
 import com.newoether.agora.api.util.StreamTermination
 import com.newoether.agora.api.util.asRetryableResponseBodyReadError
@@ -244,13 +245,13 @@ class OllamaProvider : LlmProvider {
             if (config.apiKey.isNotEmpty()) {
                 headers["Authorization"] = "Bearer ${config.apiKey}"
             }
-            val maxAttempts = ProviderRetryPolicy.MAX_ATTEMPTS
+            val retries = GenerationRetryPlan(config.retries)
             val retryableCodes = setOf(401, 429, 502, 503, 504)
             var attempt = 0
             var completed = false
 
-            while (attempt < maxAttempts && !completed) {
-                attempt++
+            while (retries.canAttemptAfter(attempt) && !completed) {
+                attempt = retries.nextAttempt(attempt)
                 val base64Files = Base64FileRegistry()
                 val requestBody = buildRequestBody(
                     config.resolveRequest(messages),
@@ -277,17 +278,18 @@ class OllamaProvider : LlmProvider {
                             streamingRequest.body,
                             headers,
                             streamingRequest.diagnosticJson,
+                            userCa = config.userCa,
                         )
                     } else {
-                        HttpClient.streamPost(url, requestBodyJson, headers)
+                        HttpClient.streamPost(url, requestBodyJson, headers, userCa = config.userCa)
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     val retryable = e.asRetryableTransportError()
-                    if (retryable != null && attempt < maxAttempts) {
-                        emit(StreamEvent.Retrying(attempt, ProviderRetryPolicy.MAX_RETRIES, error = retryable))
-                        delay(ProviderRetryPolicy.delayMillis(attempt))
+                    if (retryable != null && retries.canAttemptAfter(attempt) && retries.allowsOpening(e)) {
+                        emit(StreamEvent.Retrying(attempt, retries.limit, error = retryable))
+                        delay(retries.delayMillis(attempt))
                         continue
                     }
                     throw e
@@ -438,17 +440,17 @@ class OllamaProvider : LlmProvider {
                             timedOut = timedOut,
                         )
                         DebugLog.d("AgoraSSE", "[Ollama] ${termination.describe()}")
-                        if (termination.isRetryable && attempt < maxAttempts) {
+                        if (retries.canAttemptAfter(attempt) && retries.allows(termination)) {
                             emit(
                                 StreamEvent.Retrying(
                                     attempt,
-                                    ProviderRetryPolicy.MAX_RETRIES,
+                                    retries.limit,
                                     resetCurrentAttempt = termination.producedContent ||
                                         ProviderRetryPolicy.requiresResponseReadRetry(termination.streamError),
                                     error = termination.toError(name),
                                 ),
                             )
-                            delay(ProviderRetryPolicy.delayMillis(attempt))
+                            delay(retries.delayMillis(attempt))
                         } else {
                             termination.toError("Ollama")?.let { emit(StreamEvent.Error(it)) }
                             completed = true
@@ -462,17 +464,17 @@ class OllamaProvider : LlmProvider {
                         )
 
                         if (
-                            ProviderRetryPolicy.shouldRetryHttp(
+                            retries.allowsHttp(
                                 handle.code,
                                 errorRaw,
                                 retryableCodes,
-                            ) && attempt < maxAttempts
+                            ) && retries.canAttemptAfter(attempt)
                         ) {
                             emit(StreamEvent.Retrying(
-                                attempt, ProviderRetryPolicy.MAX_RETRIES,
+                                attempt, retries.limit,
                                 error = providerHttpError(handle.code, errorRaw),
                             ))
-                            delay(ProviderRetryPolicy.delayMillis(attempt, handle.retryAfter))
+                            delay(retries.delayMillis(attempt, handle.retryAfter))
                         } else {
                             val genError = providerHttpError(handle.code, errorRaw)
                             emit(StreamEvent.Error(genError))
@@ -499,11 +501,15 @@ class OllamaProvider : LlmProvider {
         }
     }.flowOn(Dispatchers.IO)
 
-    override suspend fun fetchModels(apiKey: String, baseUrl: String?): List<String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+    override suspend fun fetchModels(
+        apiKey: String,
+        baseUrl: String?,
+        userCa: com.newoether.agora.api.ProviderUserCa?,
+    ): List<String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val effectiveBaseUrl = requireNotNull(baseUrl?.trimEnd('/')?.ifBlank { null }) {
             "Ollama base URL not configured"
         }
-        val responseText = HttpClient.fetchModelsResponse("$effectiveBaseUrl/api/tags")
+        val responseText = HttpClient.fetchModelsResponse("$effectiveBaseUrl/api/tags", userCa = userCa)
             .requireModelFetchBody()
         val models = decodeModelFetchResponse {
             json.decodeFromString<OllamaTagsResponse>(responseText)

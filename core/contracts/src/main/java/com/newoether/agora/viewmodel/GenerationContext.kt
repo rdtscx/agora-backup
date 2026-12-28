@@ -48,6 +48,7 @@ data class GenerationContext(
     val imageGenBaseUrl: String = "",
     /** Display identity of the selected image provider, used for endpoint quirks. */
     val imageGenProviderName: String = "",
+    val imageGenUserCa: com.newoether.agora.api.ProviderUserCa? = null,
     /** Wire protocol of the selected image provider, captured at Run admission. */
     val imageGenProtocol: String = "openai",
     val imageGenModel: String = "gpt-image-1",
@@ -65,6 +66,7 @@ data class GenerationContext(
     val imageTranscriptionBatchSize: Int = 3,
     val imageTranscriptionPrompt: String = GenerationDefaults.IMAGE_TRANSCRIPTION_USER,
     val transcriptionProviderName: String = "",
+    val transcriptionUserCa: com.newoether.agora.api.ProviderUserCa? = null,
     val transcriptionModelId: String = "",
     val transcriptionApiKey: String = "",
     val transcriptionBaseUrl: String? = null,
@@ -72,5 +74,15 @@ data class GenerationContext(
     val transcriptionAnthropicCacheTtl: String = "1h",
     /** Wall-clock budget for a single tool execution; downgrades a blocking tool from a
      *  permanent generation hang to a recoverable tool error (#49). */
-    val toolTimeoutMs: Long = GenerationDefaults.TOOL_EXECUTION_TIMEOUT_MS
-)
+    val toolTimeoutMs: Long = GenerationDefaults.TOOL_EXECUTION_TIMEOUT_MS,
+    /** Recheck the settings after approval as well as at dispatch, including for queued runs. */
+    val currentShellDevices: (() -> List<com.newoether.agora.data.ShellDeviceConfig>)? = null,
+) {
+    val enabledShellDevices: List<com.newoether.agora.data.ShellDeviceConfig>
+        get() {
+            val current = currentShellDevices?.invoke()
+            return shellDevices.filter { device ->
+                device.enabled && (current == null || current.singleOrNull { it.id == device.id } == device)
+            }
+        }
+}

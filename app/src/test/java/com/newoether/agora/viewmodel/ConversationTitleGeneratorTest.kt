@@ -57,6 +57,8 @@ class ConversationTitleGeneratorTest {
         )
         coEvery { dao.getMessage("user") } returns user
         coEvery { dao.updateConversationTitleIfUnchanged(any(), any(), any(), any()) } returns 1
+        every { settings.providerCertificates } returns MutableStateFlow(emptyMap())
+        every { settings.generationRetries } returns MutableStateFlow(com.newoether.agora.api.GenerationRetries())
         every { settings.titleGenerationPrompt } returns MutableStateFlow("Title prompt")
         every { settings.anthropicCacheEnabled } returns MutableStateFlow(true)
         every { settings.anthropicCacheTtl } returns MutableStateFlow("1h")
@@ -98,6 +100,8 @@ class ConversationTitleGeneratorTest {
         coEvery { dao.getMessage("user") } returns user
         coEvery { dao.updateConversationTitleIfUnchanged(any(), any(), any(), any()) } returns 1
         every { settings.titleGenerationModel } returns MutableStateFlow("Anthropic:model")
+        every { settings.providerCertificates } returns MutableStateFlow(emptyMap())
+        every { settings.generationRetries } returns MutableStateFlow(com.newoether.agora.api.GenerationRetries())
         every { settings.titleGenerationPrompt } returns MutableStateFlow("Title prompt")
         every { settings.anthropicCacheEnabled } returns MutableStateFlow(true)
         every { settings.anthropicCacheTtl } returns MutableStateFlow("1h")
@@ -283,6 +287,8 @@ class ConversationTitleGeneratorTest {
         coEvery { dao.getMessage("reply") } returns reply
         coEvery { dao.updateConversationTitleIfUnchanged(any(), any(), any(), any()) } returns 1
         every { settings.titleGenerationModel } returns MutableStateFlow("Anthropic:model")
+        every { settings.providerCertificates } returns MutableStateFlow(emptyMap())
+        every { settings.generationRetries } returns MutableStateFlow(com.newoether.agora.api.GenerationRetries())
         every { settings.titleGenerationPrompt } returns MutableStateFlow("Title prompt")
         every { settings.anthropicCacheEnabled } returns MutableStateFlow(true)
         every { settings.anthropicCacheTtl } returns MutableStateFlow("1h")

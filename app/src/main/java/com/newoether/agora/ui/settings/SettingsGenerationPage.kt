@@ -27,6 +27,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.newoether.agora.R
+import com.newoether.agora.data.updateGenerationRetries
 import com.newoether.agora.util.Constants
 import com.newoether.agora.ui.common.OpenAiServiceTierControlPanel
 import com.newoether.agora.ui.common.PersistedSliderFeedbackGate
@@ -100,32 +101,6 @@ fun SettingsGenerationPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
                                 showHeader = false,
                                 animateSections = true
-                            )
-                        },
-                        {
-                            SettingsItem(
-                                headlineContent = {
-                                    Text(stringResource(R.string.replay_reasoning_in_history))
-                                },
-                                supportingContent = {
-                                    Text(stringResource(R.string.replay_reasoning_in_history_desc))
-                                },
-                                leadingContent = {
-                                    Icon(
-                                        painterResource(id = R.drawable.neurology_24),
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                },
-                                trailingContent = {
-                                    Switch(
-                                        checked = replayReasoningInHistory,
-                                        onCheckedChange = { viewModel.settings.setReplayReasoningInHistory(it) }
-                                    )
-                                },
-                                modifier = Modifier.clickable {
-                                    viewModel.settings.setReplayReasoningInHistory(!replayReasoningInHistory)
-                                }
                             )
                         }
                     )
@@ -250,6 +225,9 @@ fun SettingsGenerationPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                     )
                 )
 
+                val retries by viewModel.settings.generationRetries.collectAsState()
+                GenerationRetryGroup(retries) { change -> viewModel.settings.updateGenerationRetries(change) }
+
                 AttachmentDefaultsGroup(
                     modes, sandboxEnabled, sandboxEnabled && available,
                 ) { type, link -> viewModel.settings.setAttachmentMode(type, link) }
@@ -259,6 +237,38 @@ fun SettingsGenerationPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                     onModeChange = { viewModel.settings.updateImageQuality(mode = it) },
                     onMaxLongEdgeChange = { viewModel.settings.updateImageQuality(customMaxLongEdge = it) },
                     onJpegQualityChange = { viewModel.settings.updateImageQuality(customJpegQuality = it) },
+                )
+
+                SettingsGroup(
+                    title = stringResource(R.string.generation_api_compatibility),
+                    items = listOf(
+                        {
+                            SettingsItem(
+                                headlineContent = {
+                                    Text(stringResource(R.string.replay_reasoning_in_history))
+                                },
+                                supportingContent = {
+                                    Text(stringResource(R.string.replay_reasoning_in_history_desc))
+                                },
+                                leadingContent = {
+                                    Icon(
+                                        painterResource(id = R.drawable.neurology_24),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                },
+                                trailingContent = {
+                                    Switch(
+                                        checked = replayReasoningInHistory,
+                                        onCheckedChange = { viewModel.settings.setReplayReasoningInHistory(it) }
+                                    )
+                                },
+                                modifier = Modifier.clickable {
+                                    viewModel.settings.setReplayReasoningInHistory(!replayReasoningInHistory)
+                                }
+                            )
+                        }
+                    )
                 )
             }
 

@@ -58,6 +58,17 @@ class FiloNativeClientLiveTest {
         }
         val want = System.getenv("FILO_TEST_NATIVE_TEXT").orEmpty()
         if (want.isNotEmpty()) assertTrue(page.messages.any { it.role == "assistant" && want in it.text })
+        System.getenv("FILO_TEST_NATIVE_CACHED_INPUT")?.let { expected ->
+            require(want.isNotBlank() && expected.toLong() > 0)
+            val message = page.messages.single { it.role == "assistant" && want in it.text }
+            val usage = requireNotNull(message.tokenUsage)
+            val cached = requireNotNull(usage.cachedInputTokenCount)
+            val input = requireNotNull(usage.inputTokenCount)
+            assertEquals(expected.toLong(), cached)
+            assertEquals(cached + requireNotNull(usage.uncachedInputTokenCount), input)
+            assertEquals(input + requireNotNull(usage.outputTokenCount), usage.totalTokenCount)
+            assertNotNull(usage.toUsage())
+        }
         page.nodes.firstOrNull { it.activity?.type == "tool" }?.let { node ->
             val tool = chat.toolPayload(row.id, node.id, node.revision)
             assertFalse(tool.toolName.isNullOrBlank())
@@ -67,11 +78,15 @@ class FiloNativeClientLiveTest {
             assertNotEquals(cursor, more.nextCursor)
         }
         if (System.getenv("FILO_TEST_NATIVE_DOWNLOAD") == "1") {
-            val user = page.messages.first { it.role == "user" && it.artifacts.isNotEmpty() }
-            val csv = user.artifacts.single { it.name == "filo-probe.csv" }
-            val node = page.nodes.single { it.id == user.id }
-            val ref = com.newoether.agora.model.RemoteFileReference(user.id, node.revision,
-                user.artifacts.indexOf(csv), csv.name, csv.mime)
+            val role = System.getenv("FILO_TEST_NATIVE_DOWNLOAD_ROLE") ?: "user"
+            require(role == "user" || role == "assistant")
+            val message = page.messages.first { row ->
+                row.role == role && row.artifacts.any { it.name == "filo-probe.csv" }
+            }
+            val csv = message.artifacts.single { it.name == "filo-probe.csv" }
+            val node = page.nodes.single { it.id == message.id }
+            val ref = com.newoether.agora.model.RemoteFileReference(message.id, node.revision,
+                message.artifacts.indexOf(csv), csv.name, csv.mime)
             val dir = kotlin.io.path.createTempDirectory("filo-artifact").toFile()
             try {
                 var received = 0L
@@ -92,7 +107,8 @@ class FiloNativeClientLiveTest {
             }
         }
         if (System.getenv("FILO_TEST_NATIVE_DECLINE") == "1") {
-            require(owner == "claude-code" && System.getenv("FILO_TEST_NATIVE_DISPOSABLE") == "1")
+            require(owner in listOf("claude-code", "claude-desktop", "antigravity-desktop") &&
+                System.getenv("FILO_TEST_NATIVE_DISPOSABLE") == "1")
             val pending = withTimeout(55_000L) {
                 var current = page
                 while (current.runtime?.question == null) {
@@ -102,8 +118,21 @@ class FiloNativeClientLiveTest {
                 current
             }
             val request = requireNotNull(pending.runtime?.question)
-            assertEquals("fileChange", request.approval)
-            require("FILO_INTEROP_DECLINE" in request.questions.single().question)
+            val description = request.questions.single().question
+            if (owner == "claude-desktop") {
+                assertEquals("commandExecution", request.approval)
+                require(description.lines().take(2) == listOf("Bash", "python3 -V"))
+                require("FILO_INTEROP_DECLINE" in pending.messages.last { it.role == "user" }.text)
+            } else if (owner == "antigravity-desktop") {
+                assertEquals("fileChange", request.approval)
+                val lines = description.lines()
+                require(lines.size == 2 && lines.first() == "read_file")
+                require(lines.last().substringAfterLast('/').substringAfterLast('\\') == "FILO_INTEROP_DECLINE.txt")
+                require("FILO_INTEROP_DECLINE.txt" in pending.messages.last { it.role == "user" }.text)
+            } else {
+                assertEquals("fileChange", request.approval)
+                require("FILO_INTEROP_DECLINE" in description)
+            }
             assertTrue(pending.runtime!!.hasAnswerTarget())
             assertTrue(requireNotNull(pending.access).capabilities.controlsFor(owner).answer)
             assertEquals(request.id, client.statuses(listOf(row.id)).single().requestId)

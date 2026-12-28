@@ -19,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.HourglassEmpty
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.*
@@ -109,15 +108,17 @@ internal fun RemoteConversation(
         onInitialFocusRequested = { vm.completeComposerFocus(owner) },
     )
     val messages = remember(state.messageGroups) { state.messageGroups.map { it.stub } }
-    val tail = messages.lastOrNull()?.takeIf {
-        it.status in setOf(MessageStatus.SENDING, MessageStatus.THINKING, MessageStatus.TOOL_CALLING)
+    val tail = remember(messages, state.runtime?.compacting, state.runtime?.activeTurnId) {
+        messages.remoteLiveMessage(state.runtime)
     }
     val generationVisible = tail != null
     var showPermissions by remember(state.accessOwner) { mutableStateOf(false) }
+    val permissionChoices = state.permissionChoices
     val selectedPermission = state.selectedPermission
-    if (showPermissions && session.parentId.isNullOrBlank() && session.returnTo == null) {
+    LaunchedEffect(state.canEditPermission) { if (!state.canEditPermission) showPermissions = false }
+    if (showPermissions && state.canEditPermission) {
         val target = state.accessOwner
-        RemotePermissionSheet(selectedPermission, remoteSourceName(state.selectedAdapter), { showPermissions = false }) {
+        RemotePermissionSheet(selectedPermission, remoteSourceName(state.selectedAdapter), permissionChoices, { showPermissions = false }) {
             if (vm.state.value.accessOwner == target && vm.state.value.canEditPermission) {
                 haptics.selection()
                 vm.desktopControl(it)
@@ -133,7 +134,15 @@ internal fun RemoteConversation(
     val panels = remember(state.accessOwner, state.selectedModel, editor != null) { RemoteComposerPanels() }
     val uncovered = active && chatWindow.isWindowFocused && activeMenu == null && !showPermissions && !panels.visible
     val visibleHaptics by rememberUpdatedState(haptics.takeIf { uncovered })
-    val breakdown = state.runtime?.breakdown()
+    val draftEstimate = editor?.let { remoteComposerPreview(it, active, panels) }
+    val usage = if (state.isDraft) draftEstimate else state.runtime
+    val contextAvailable = usage?.let {
+        it.contextTokens != null && it.contextTokens >= 0 && it.contextWindow != null && it.contextWindow > 0
+    } == true
+    val breakdown = usage?.breakdown()
+    LaunchedEffect(contextAvailable) {
+        if (!contextAvailable && activeMenu == "context") activeMenu = null
+    }
     LaunchedEffect(state.canChooseModel) {
         if (!state.canChooseModel && activeMenu == "model") activeMenu = null
     }
@@ -208,7 +217,8 @@ internal fun RemoteConversation(
     }
     var toolsHeight by remember(toolsOwner) { mutableFloatStateOf(0f) }
     var toolsInset by remember(toolsOwner) { mutableFloatStateOf(0f) }
-    val messageInset = with(density) { toolsInset.toDp() }
+    val selectionSpace = if (interaction.shareSelectionActive) 68.dp else 0.dp
+    val messageInset = selectionSpace + with(density) { toolsInset.toDp() }
     val barHeight = with(density) { barHeightPx.toDp() }
     // Publish the snackbar anchor to the app root with the same effect chat uses, so the
     // snackbar floats above the chat bottom bar instead of covering it. Leaving the page
@@ -246,7 +256,7 @@ internal fun RemoteConversation(
         loadedMessagesConversationId = owner.takeIf { initiallyPositioned },
         isNewChatMode = newChatEntry && messages.isEmpty(),
         isSwitching = switching,
-        shareSelectionActive = false,
+        shareSelectionActive = interaction.shareSelectionActive,
         isNearAbsoluteBottom = scroll.isNearAbsoluteBottom,
         absoluteBottomScrollPhase = scroll.absoluteBottomScrollPhase,
         listState = scroll.listState,
@@ -255,9 +265,9 @@ internal fun RemoteConversation(
         imeBottomAnchorActive = scroll.imeBottomAnchorState.active,
     )
     scroll.BindLayoutObservation(owner, owner, ime, density)
-    scroll.BindImeEffects(owner, messageState, density, barHeight, 0.dp, ime)
+    scroll.BindImeEffects(owner, messageState, density, barHeight, selectionSpace, ime)
     scroll.BindRequestEffects(owner, state.isDraft, generationVisible, stopping, switching, interaction.searchActive,
-        false, replacement, animatedScrollRequest, messageState, density, motion, barHeight, 0.dp,
+        interaction.shareSelectionActive, replacement, animatedScrollRequest, messageState, density, motion, barHeight, selectionSpace,
         onRegenerationScrollFinished = replacements::acknowledgeScroll,
         onRegenerationTransitionFinished = replacements::complete,
         onAnimatedScrollFinished = vm::completeAnimatedScroll)
@@ -280,7 +290,7 @@ internal fun RemoteConversation(
     SideEffect { if (initialLeadingSpace == null && renderMessages.value.isNotEmpty()) initialLeadingSpace = leadingSpace }
     val follow = streamingTailAvailability(
         generationActive = generationVisible,
-        blocked = stopping || switching || interaction.searchActive || !motion.allowProgrammaticScrollMotion,
+        blocked = stopping || switching || interaction.searchActive || interaction.shareSelectionActive || !motion.allowProgrammaticScrollMotion,
         programmaticHandoff = scroll.imeBottomAnchorState.active ||
             scroll.absoluteBottomScrollPhase.isActive || animatedScrollRequest?.conversationId == owner || replacement != null,
     )
@@ -327,6 +337,10 @@ internal fun RemoteConversation(
             }
         }
     }
+    val pageMenu = remoteConversationMenu(
+        state, vm, active && !switching, interaction,
+        onPrompt = { panels.prompt = true }, clearFocus = { focusManager.clearFocus() },
+    )
     val historyProgress = remember(owner) { androidx.compose.animation.core.MutableTransitionState(false) }
     SideEffect {
         historyProgress.targetState = active && !switching && !interaction.searchActive &&
@@ -345,9 +359,9 @@ internal fun RemoteConversation(
             ChatTopBar(
                 isNewChatMode = false, conversations = emptyList(),
                 currentConversationId = session.id, currentConversationTitle = session.displayTitle(stringResource(R.string.new_chat)),
-                totalTokens = state.runtime?.contextTokens ?: 0,
-                contextTokenBudget = state.runtime?.contextWindow ?: 0,
-                contextAvailable = state.runtime?.contextTokens != null && state.runtime?.contextWindow != null,
+                totalTokens = usage?.contextTokens ?: 0,
+                contextTokenBudget = usage?.contextWindow ?: 0,
+                contextAvailable = contextAvailable,
                 subtitle = stringResource(remoteConnectionStatusLabel(connectionStatus)),
                 subtitleLeading = { RemoteStatusDot(connectionStatus) },
                 searchActive = interaction.searchActive, searchQuery = interaction.searchQuery,
@@ -356,18 +370,15 @@ internal fun RemoteConversation(
                 onSearchPrevious = { if (interaction.previousSearchMatch()) haptics.selection() },
                 onSearchNext = { if (interaction.nextSearchMatch()) haptics.selection() },
                 onSearchDismiss = { interaction.dismissSearch(); focusManager.clearFocus() },
-                onNavigateBack = onBack, onOpenDrawer = onBack, onSystemPromptClick = {}, onNewChat = vm::newSession,
-                newChatEnabled = active && state.canCreate && !state.controlling,
-                navigationEnabled = active && !switching && messages.isNotEmpty(),
-                onNavigationClick = { navigation.indexOpen = true },
-                moreMenuContent = { dismiss ->
-                    AgoraDropdownMenuItem(
-                        text = { Text(stringResource(R.string.conversation_search)) },
-                        leadingIcon = { Icon(Icons.Rounded.Search, null) },
-                        enabled = active && !switching,
-                        onClick = { dismiss(); interaction.activateSearch() },
-                    )
+                onNavigateBack = onBack, onOpenDrawer = onBack, onSystemPromptClick = { panels.prompt = true },
+                onNewChat = {
+                    if (active && !state.controlling && !state.isDraft && state.canCreate) vm.newSession()
                 },
+                newChatEnabled = state.isDraft || state.canCreate,
+                navigationEnabled = active && !switching && !interaction.shareSelectionActive && messages.isNotEmpty(),
+                onNavigationClick = { navigation.indexOpen = true },
+                moreMenuKey = state.accessOwner,
+                moreMenuContent = pageMenu,
             )
         }) { _ ->
             Box(Modifier.fillMaxSize()) {
@@ -413,6 +424,12 @@ internal fun RemoteConversation(
                                 onSearchMatchDistance = search::recordSearchMatchDistance,
                                 onSearchTurnsChanged = search::recordSearchTurns,
                                 navigation = frame.navigation,
+                                selectionMode = search.shareSelectionActive,
+                                selectedMessageIds = search.selectedShareMessageIds,
+                                onToggleMessageSelection = { id ->
+                                    haptics.selection()
+                                    search.toggleShareMessage(id)
+                                },
                                 streamingAutoFollowEnabled = !state.isDraft && follow.enabled && stickToBottom && !navigation.seeking,
                                 streamingAutoFollowPaused = follow.paused,
                                 streamingTailWithinAttachThreshold = frame.scroll.isWithinAbsoluteBottomAttachThreshold,
@@ -459,7 +476,7 @@ internal fun RemoteConversation(
                     }
                 }
                 MessageNavigator(
-                    navigation, scroll, showRail, !active || switching || interaction.searchActive,
+                    navigation, scroll, showRail, !active || switching || interaction.searchActive || interaction.shareSelectionActive,
                     barHeight + with(density) { toolsHeight.toDp() }, observe,
                     // Classify interrupted replies from admitted nodes without fetching remote history.
                     terminalAnswerIds = if (navigation.indexOpen) remember(state.messageGroups) {
@@ -477,6 +494,7 @@ internal fun RemoteConversation(
                     scroll.requestAbsoluteBottomScroll()
                 }
 
+                RemoteShareOverlay(state, vm, active && !switching, interaction, barHeight)
                 ChatSwitchingOverlay(
                     isSwitching = showCover,
                     isTransitioningToNewChat = false,
@@ -531,8 +549,10 @@ internal fun RemoteConversation(
                         ComposerControlGroup(voice = voice) {
                             // Keep native model text visible even when switching is unavailable.
                             RemoteAttachmentPicker(owner, active, state.capabilities.uploads && !submitting, vm)
-                            val modelChoice = active && state.canChooseModel && state.selectedModel != null &&
-                                state.models.isNotEmpty() && !state.modelsLoading && !state.loading &&
+                            val retryModels = state.isDraft && state.models.isEmpty()
+                            val modelChoice = active && state.canChooseModel &&
+                                (state.isDraft || state.selectedModel != null && state.models.isNotEmpty()) &&
+                                !state.modelsLoading && !state.loading &&
                                 !submitting && !stopping && !state.controlling
                             val resolvingModel = state.loading || state.modelsLoading ||
                                 (!state.isDraft && state.canRead && !state.hydrationEnabled && !state.error && state.runtime == null)
@@ -540,13 +560,19 @@ internal fun RemoteConversation(
                                 displayText = (state.models.takeIf { state.capabilities.models }
                                     ?.firstOrNull { it.id == state.selectedModel }?.displayName(state.selectedAdapter.family)
                                     ?: state.selectedModel?.let(::inferModelAlias)) ?: stringResource(
-                                        if (resolvingModel) R.string.loading_label
-                                        else R.string.remote_model_unavailable),
-                                isModelValid = state.selectedModel != null, expanded = activeMenu == "model" && modelChoice,
+                                        when {
+                                            resolvingModel -> R.string.loading_label
+                                            retryModels -> R.string.retry
+                                            state.isDraft -> R.string.select_model
+                                            else -> R.string.remote_model_unavailable
+                                        }),
+                                isModelValid = state.selectedModel != null || modelChoice,
+                                expanded = activeMenu == "model" && modelChoice,
                                 enabled = modelChoice,
                                 onClick = {
                                     val now = System.currentTimeMillis()
-                                    if (activeMenu == "model") activeMenu = null
+                                    if (retryModels) vm.refreshModels()
+                                    else if (activeMenu == "model") activeMenu = null
                                     else if (now - lastModelDismissTime > 200) {
                                         activeMenu = "model"
                                         if (state.capabilities.models) vm.refreshModels()
@@ -588,8 +614,8 @@ internal fun RemoteConversation(
                                     }
                                 },
                             )
-                            ComposerContextIndicator(
-                                estimatedTokens = state.runtime?.contextTokens, tokenBudget = state.runtime?.contextWindow,
+                            if (contextAvailable) ComposerContextIndicator(
+                                estimatedTokens = usage?.contextTokens, tokenBudget = usage?.contextWindow,
                                 systemPromptTokens = breakdown?.systemTokens ?: 0,
                                 toolTokens = breakdown?.toolTokens ?: 0,
                                 compactEnabled = breakdown?.compactEnabled ?: true,
@@ -643,7 +669,7 @@ internal fun RemoteConversation(
                                     } else {
                                         RemoteChoiceMenu(state, vm, active, activeMenuState, panels)
                                     }
-                                    if (state.controls.permission) {
+                                    if (permissionChoices.isNotEmpty()) {
                                         AgoraDropdownMenuItem(
                                             text = {
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -651,7 +677,7 @@ internal fun RemoteConversation(
                                                     Spacer(Modifier.width(12.dp))
                                                     Column {
                                                         Text(stringResource(R.string.remote_permission))
-                                                        selectedPermission?.let {
+                                                        permissionChoices.firstOrNull { it.wire == selectedPermission }?.let {
                                                             Text(
                                                                 permissionLabel(it, state.runtime?.pendingPermission != null),
                                                                 style = MaterialTheme.typography.labelSmall,

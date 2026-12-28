@@ -75,6 +75,38 @@ layout, states, density, or interaction design has been approved.
   relay-owned caching, negotiate relay policy, add block-level breakpoints, or retry with altered
   cache parameters. Provider settings must reach every applicable request caller.
 
+## Notifications
+
+Settings > Notifications uses the common collapsing scaffold and grouped switch rows on
+both narrow and two-pane layouts. Remote, Local chats and Tasks default to on independently,
+including when upgrading from a settings file with missing keys. Change just the chosen key.
+Returning from Android notification settings refreshes the permission hint. System denial
+does not overwrite the three preferences.
+
+Remote covers paired-device approvals, questions and observed replies. Local chats covers
+manual turns. Tasks covers scheduled and loop turns, including prompts admitted during those
+runs. Preserve that category for delayed answers. Disabling a category removes its alerts
+without cancelling work or suppressing a required Android foreground-service status.
+The silent Remote monitor's Pause button disables Remote until the user enables it here.
+See [Remote monitoring](remote-sessions.md#background-interactions).
+
+## Automatic retries
+
+- Generation includes an Automatic Retries group before Attachments. Its sliders save immediately. The count
+  slider selects 0 (off) to 10 additional attempts, then Unlimited at the right edge. Keep selected errors and cooldown while off.
+- Retry Conditions opens a scrollable multiple-choice dialog with persistent actions. Show HTTP codes with short localized meanings,
+  and separate network/response conditions. Use a bold title and clip each full-row ripple to a pill.
+  Stage selections locally. Put Select/Deselect All at the start and Cancel and OK at the end.
+  Only OK applies the selected conditions. Cancel, Back and outside taps discard changes.
+  The cooldown slider offers Automatic (5 seconds for attempts 1–3, then 30 seconds) and fixed
+  second presets. Explain that server-requested longer waits still apply.
+- Match the interaction timeout slider feedback and row semantics. Retry settings are global
+  generation defaults, independent of the per-conversation parameter editor and Remote.
+
+- Keep API Compatibility at the bottom of Generation. Only servers requiring reasoning_content
+  need the opt-in. Describe history forwarding and the empty-string fallback next to the switch.
+- Appearance places Code Font Size with the other Font sliders. Moving it preserves the saved value.
+
 ## Generation attachments
 
 - Above Image Quality, use one immediate-save dropdown row each for photos, videos, PDF and other files.
@@ -285,6 +317,7 @@ Revised 2026-11-22 (owner-approved): request ledger, statistics-card layout, in-
 
 - Motion & Feedback groups Reduce Motion and Haptic Feedback. Chat Display starts with Stick to
   Bottom, Message Scroll Buttons and Blur Effects. Reordering retains the existing preference keys.
+  Message Scroll Buttons default to off in both main chat and Remote. An explicit saved choice wins.
 
 - When no appearance preference has been persisted, the app uses the Forest color scheme with the
   Tonal Spot scheme style and keeps Dynamic Color disabled.
@@ -566,6 +599,10 @@ ones. Saving a recommended embedding leaves selection and indexing to the user.
 - Migration: when no list is stored, built-ins with a key (Ollama: a Base URL) and every custom are
   listed in catalog order; the derived list is persisted on start. Welcome onboarding adds the
   built-in it configures. `providerList` and `hiddenProviderModels` are portable settings.
+- Providers → Advanced contains the single Trust User Certificates switch. It starts off.
+  Show the risk of proxy access. The switch governs all configurable model providers on
+  their own HTTPS hosts. A legacy individual approval never opts in globally. Keep account
+  sign-in and Local outside this setting.
 - Remote Provider detail pages are explicit-save editors: Base URL, protocol, Responses API, cache
   switch and duration, API key add/edit/delete, the active key and the custom Provider Name field
   form one in-memory draft (never saveable state, because it holds keys). The top bar Save commits
@@ -575,9 +612,16 @@ ones. Saving a recommended embedding leaves selection and indexing to the user.
 
 ## Shell device list and editors
 
+- The device switch lives on each Conch or SSH list row immediately before More. It writes
+  only that device’s enabled flag and leaves credentials and the editor intact. Legacy Android
+  devices default to enabled. Disabled devices remain editable on the list. Exclude them
+  from schema descriptions, shell_list, implicit target selection, shell and file tools, both
+  transfer endpoints and media lookups. Recheck after approval and on queued turns.
 - Shell devices use the existing guarded Settings list/detail navigation. Each root card has a
-  bounded whole-card ripple. The whole row and its right-side MoreVert IconButton open the same
-  shared Edit/Delete dropdown; only Edit opens the full-page editor. Edit uses the pencil icon.
+  bounded whole-card ripple. Tapping the device row opens the full-page editor directly, including
+  for disabled devices. The switch only changes availability. The trailing MoreVert button opens
+  the Edit/Delete dropdown. Edit uses the pencil icon and opens the same editor. During navigation,
+  keep switch colors until the row leaves the screen and reject input to the outgoing list.
   The menu anchors to the trailing IconButton's Box, not the whole card, matching MCP's 48 dp
   touch target and 6 dp end padding. No inline expansion or passive disclosure glyph is present.
   Delete captures the device and requires confirmation; device deletion appears only in this list

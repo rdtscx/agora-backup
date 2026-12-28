@@ -21,9 +21,16 @@ internal data class RemoteMessageNode(
     val compaction: String? = null,
     val actions: RemoteMessageActions? = null,
     val modelName: String? = null,
+    val generationStatus: String? = null,
+    val retry: RemoteRetry? = null,
     @kotlinx.serialization.Transient val displayPageId: String? = null,
     @kotlinx.serialization.Transient val displayGroupId: String? = null,
     @kotlinx.serialization.Transient val pageCursor: String? = null,
+    @kotlinx.serialization.Transient val codexShell: Boolean = false,
+    @kotlinx.serialization.Transient val background: Boolean = false,
+    @kotlinx.serialization.Transient val finish: RemoteShellFinish? = null,
+    @kotlinx.serialization.Transient val launchOnly: Boolean = false,
+    @kotlinx.serialization.Transient val keepCommentary: Boolean = false,
 )
 @Serializable
 internal data class RemoteNodeActivity(val type: String, val state: String? = null, val durationMs: Long? = null,
@@ -32,24 +39,48 @@ internal data class RemoteNodeActivity(val type: String, val state: String? = nu
 internal data class RemotePayloadRequest(val id: String, val revision: String, val imageIndex: Int? = null,
     @kotlinx.serialization.Transient val displayLink: String? = null)
 
-internal data class RemoteMessageGroup(val stub: ChatMessage, val nodes: List<RemoteMessageNode>) {
-    val revision: List<String> get() = nodes.map { it.revision }
+internal data class RemoteMessageGroup(val stub: ChatMessage, val timeline: List<RemoteMessageNode>) {
+    val nodes = if (timeline.any { it.launchOnly }) timeline.filterNot { it.launchOnly } else timeline
+    val revision: List<String> get() = timeline.map {
+        "${it.id.length}:${it.id}:" + when {
+            it.launchOnly -> "launch:${it.id}"
+            it.background -> "background:${it.revision}"
+            it.keepCommentary -> "visible:${it.revision}"
+            it.finish != null -> "result:${it.revision}"
+            else -> it.revision
+        }
+    }
 }
 
-private fun RemoteMessageNode.visibleInTimeline() = hasContent ?: (textLength > 0 || activity?.type == "tool")
+internal fun RemoteMessageNode.visibleInTimeline() =
+    generationStatus.toTerminalStatus() != null || retry != null || error ||
+        (hasContent ?: (textLength > 0 || activity?.type == "tool"))
 
 private fun RemoteMessageNode.isActivity(hasFinal: Boolean) =
-    !error && (activity != null || (hasFinal && phase == "commentary"))
+    !error && (activity != null || (hasFinal && !keepCommentary && phase == "commentary"))
 
 private const val PENDING_COMPACT = ModelConstants.COMPACT_MSG_PREFIX + "remote:pending:"
 
+// Older gateways can leave completed=false on a compact after the enclosing turn ends.
+// Disconnection and a missing runtime are not terminal evidence. DSH can compact while idle.
+private fun RemoteMessageNode.interrupted(runtime: RemoteRuntime?): Boolean {
+    if (runtime == null || runtime.compacting || runtime.activeTurnId == turnId) return false
+    return runtime.completedTurnId == turnId || runtime.activeTurnId == null && when (runtime.status) {
+        "idle", "failed", "stopped", "interrupted", "completed" -> true
+        else -> false
+    }
+}
+
 // Native markers are complete without a payload. Keep the same key as the status changes.
-private fun compactGroup(node: RemoteMessageNode?, turn: String, previous: ChatMessage?): RemoteMessageGroup {
+private fun compactGroup(
+    node: RemoteMessageNode?, turn: String, previous: ChatMessage?, runtime: RemoteRuntime?,
+): RemoteMessageGroup {
     val status = when (node?.compaction) {
         "completed" -> MessageStatus.SUCCESS
         "failed" -> MessageStatus.ERROR
         "stopped" -> MessageStatus.STOPPED
-        null, "running" -> MessageStatus.THINKING
+        "running" -> if (node.interrupted(runtime)) MessageStatus.ERROR else MessageStatus.THINKING
+        null -> MessageStatus.THINKING
         else -> error("Unknown compaction status")
     }
     val page = if (node == null) previous?.displayPageId else node.displayPageId
@@ -59,6 +90,18 @@ private fun compactGroup(node: RemoteMessageNode?, turn: String, previous: ChatM
         text = "", participant = Participant.MODEL, status = status, runId = turn,
         timestamp = node?.timestamp ?: previous?.timestamp ?: 0L, displayPageId = page,
     ), emptyList())
+}
+
+private fun ChatMessage.isActiveCompact(turnId: String?) =
+    isContextCompact() && status == MessageStatus.THINKING && (turnId == null || runId == turnId)
+
+// A late tool result can follow the native compact item without taking over its progress.
+internal fun List<ChatMessage>.remoteLiveMessage(runtime: RemoteRuntime?): ChatMessage? {
+    if (runtime?.compacting == true) return lastOrNull { it.isActiveCompact(runtime.activeTurnId) }
+    return lastOrNull()?.takeIf {
+        it.status == MessageStatus.SENDING || it.status == MessageStatus.THINKING ||
+            it.status == MessageStatus.TOOL_CALLING
+    }
 }
 
 internal fun ScrollRequestCoordinator.followRemoteCompact(previous: RemoteState, current: RemoteState) {
@@ -72,14 +115,36 @@ internal fun ScrollRequestCoordinator.followRemoteCompact(previous: RemoteState,
 }
 
 /** Admitted page structure stays resident. Payload loading never changes its IDs or positions. */
-internal fun projectRemoteTopology(nodes: List<RemoteMessageNode>, runtime: RemoteRuntime?): List<RemoteMessageGroup> = buildList {
-    val nativeIds = nodes.mapTo(HashSet(nodes.size)) { it.id }
+internal fun projectRemoteTopology(nodes: List<RemoteMessageNode>, runtime: RemoteRuntime?): List<RemoteMessageGroup> =
+    projectTimeline(displayRemoteRows(nodes), runtime)
+
+// Codex can index an interrupted manual compact as a turn with zero items. On
+// reconnect keep the failure the reader already saw, or settle their own stop.
+// Never infer a compact from an empty turn, or retain it on a different path.
+internal fun RemoteState.projectRemoteSnapshot(
+    rows: List<RemoteMessageNode>, latest: RemoteRuntime?,
+): List<RemoteMessageGroup> {
+    val groups = projectRemoteTopology(rows, latest)
+    val turn = latest?.completedTurnId?.takeIf { it.isNotBlank() } ?: return groups
+    if (latest.compacting || latest.activeTurnId != null || !verifiedSessionAccess || owner == null) return groups
+    val tail = messageGroups.lastOrNull()?.stub ?: return groups
+    if (!tail.isContextCompact() || tail.runId != turn || tail.status == MessageStatus.SUCCESS) return groups
+    if (tail.status == MessageStatus.THINKING && !(isStopping && stoppingTurnId == turn) &&
+        latest.status !in setOf("failed", "stopped", "interrupted")) return groups
+    if (groups.lastOrNull()?.stub?.id != messageGroups.getOrNull(messageGroups.lastIndex - 1)?.stub?.id ||
+        groups.any { it.stub.runId == turn && it.stub.isContextCompact() }) return groups
+    return groups + RemoteMessageGroup(tail.copy(status = MessageStatus.ERROR), emptyList())
+}
+
+private fun projectTimeline(nodes: List<RemoteMessageNode>, runtime: RemoteRuntime?): List<RemoteMessageGroup> = buildList {
+    fun RemoteMessageNode.key() = if (finish != null && !launchOnly) resultKey() else id.nativeDisplayKey()
+    val nativeIds = nodes.mapTo(HashSet(nodes.size)) { it.key() }
     val projectedIds = HashSet<String>()
     var index = 0
     while (index < nodes.size) {
         val first = nodes[index++]
         if (first.compaction != null) {
-            add(compactGroup(first, first.turnId, lastOrNull()?.stub))
+            add(compactGroup(first, first.turnId, lastOrNull()?.stub, runtime))
             continue
         }
         val group = mutableListOf(first)
@@ -96,11 +161,12 @@ internal fun projectRemoteTopology(nodes: List<RemoteMessageNode>, runtime: Remo
         val end = group.lastOrNull { it.visibleInTimeline() }
         val hasFinal = (start?.phase == "commentary" || end?.phase == "commentary") &&
             group.any { it.phase == "final_answer" }
-        val preferredId = first.displayGroupId ?: first.groupId ?: first.nativeId ?: first.id
+        val preferredId = if (first.finish != null && !first.launchOnly) first.key()
+            else (first.displayGroupId ?: first.groupId ?: first.nativeId ?: first.id).nativeDisplayKey()
         // A live reorder can split a group and move its anchor to a later fragment.
         // Reserve every node's ID for its own fragment, even before we reach it.
-        val ownsAnchor = preferredId !in nativeIds || group.any { it.id == preferredId }
-        val key = if (ownsAnchor && projectedIds.add(preferredId)) preferredId else first.id.also { projectedIds.add(it) }
+        val ownsAnchor = preferredId !in nativeIds || group.any { it.key() == preferredId }
+        val key = if (ownsAnchor && projectedIds.add(preferredId)) preferredId else first.key().also { projectedIds.add(it) }
         // Keep native IDs disjoint from synthetic progress and compact rows.
         val id = if (key.startsWith(ModelConstants.COMPACT_MSG_PREFIX) || key.startsWith("remote-active-") ||
             key.startsWith("remote-node:")) "remote-node:$key" else key
@@ -108,31 +174,33 @@ internal fun projectRemoteTopology(nodes: List<RemoteMessageNode>, runtime: Remo
                 it.displayPageId == first.displayPageId
             }?.id, text = "",
             participant = if (first.role == "user") Participant.USER else Participant.MODEL,
-            timestamp = first.timestamp ?: 0L, modelName = first.modelName ?: "Codex", runId = first.turnId,
+            timestamp = first.timestamp ?: 0L, modelName = first.modelName, modelNameIsLabel = true, runId = first.turnId,
             displayPageId = first.displayPageId,
             startsWithActivity = start?.isActivity(hasFinal) == true,
             endsWithActivity = end?.isActivity(hasFinal) == true,
-            status = if (group.any { it.error }) MessageStatus.ERROR else MessageStatus.SUCCESS), group))
+            status = group.last().generationStatus.toTerminalStatus(group.any { it.error }) ?: MessageStatus.SUCCESS), group))
     }
     val last = lastOrNull()?.stub
     if (last?.isContextCompact() == true && last.runId == runtime?.activeTurnId) return@buildList
     // Older gateways and native owners can expose progress before the indexed item arrives.
     if (runtime?.compacting == true) {
-        add(compactGroup(null, runtime.activeTurnId.orEmpty(), last))
+        if (none { it.stub.isActiveCompact(runtime.activeTurnId) }) {
+            add(compactGroup(null, runtime.activeTurnId.orEmpty(), last, runtime))
+        }
         return@buildList
     }
     if (runtime?.isRunning == true && runtime.activeTurnId != null &&
         (runtime.activeTurnHasUserMessage || nodes.any { it.turnId == runtime.activeTurnId })) {
         val tail = lastOrNull()
         // Preserve the native failure through hydration and stale active snapshots.
-        if (tail?.stub?.runId == runtime.activeTurnId && tail.stub.status == MessageStatus.ERROR) return@buildList
+        if (tail?.stub?.runId == runtime.activeTurnId && tail.stub.status.isRemoteTerminalFailure()) return@buildList
         if (tail?.stub?.participant == Participant.MODEL && tail.stub.runId == runtime.activeTurnId) {
-            val status = when (tail.nodes.lastOrNull()?.activity?.type) {
+            val status = when (tail.timeline.lastOrNull()?.activity?.type) {
                 "thought" -> MessageStatus.THINKING
                 "tool" -> MessageStatus.TOOL_CALLING
                 else -> MessageStatus.SENDING
             }
-            set(lastIndex, tail.copy(stub = tail.stub.copy(status = status, modelName = runtime.model ?: "Codex")))
+            set(lastIndex, tail.copy(stub = tail.stub.copy(status = status, modelName = tail.stub.modelName ?: runtime.model)))
         } else add(RemoteMessageGroup(ChatMessage(id = "remote-active-${runtime.activeTurnId}",
             parentId = tail?.stub?.id, text = "", participant = Participant.MODEL,
             timestamp = tail?.stub?.timestamp ?: 0, modelName = runtime.model ?: "Codex",

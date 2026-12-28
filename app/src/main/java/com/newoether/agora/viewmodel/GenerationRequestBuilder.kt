@@ -1,5 +1,6 @@
 package com.newoether.agora.viewmodel
 
+import com.newoether.agora.data.userCaFor
 import android.content.Context
 import com.newoether.agora.PHONE_USE_SUPPORTED
 import com.newoether.agora.R
@@ -380,7 +381,7 @@ class GenerationRequestBuilder(
             ),
             provider = providerInstances[compactProviderName],
             configured = providerRegistry.isConfigured(compactProviderName, compactKey),
-            generationConfig = compactGenerationConfig,
+            generationConfig = compactGenerationConfig.copy(retries = ordinaryConfig.retries),
             providerInstances = providerInstances,
             generationContext = compactGenerationContext.copy(
                 planAfterCompact = context.planAfterCompact,
@@ -556,6 +557,8 @@ class GenerationRequestBuilder(
             userPostpend = resolvedUserPostpend,
             lowContextModeEnabled = lowContextModeEnabled,
             replayReasoningInHistory = settings.replayReasoningInHistory.value,
+            retries = settings.generationRetries.value,
+            userCa = settings.userCaFor(providerName),
             temperature = effectiveSettings.temperature,
             maxTokens = effectiveSettings.maxTokens,
             topP = effectiveSettings.topP,
@@ -606,6 +609,7 @@ class GenerationRequestBuilder(
             imageGenApiKey = resolveImageGenApiKey(imageGenModel),
             imageGenBaseUrl = resolveImageGenBaseUrl(imageGenModel),
             imageGenProviderName = imageGenProvider,
+            imageGenUserCa = settings.userCaFor(imageGenProvider),
             imageGenProtocol = imageGenModel?.let {
                 settings.customProviders.value.firstOrNull { it.name == imageGenProvider || it.ownsIdentity(imageGenProvider) }?.protocol?.wireValue
                     ?: when (imageGenProvider) {
@@ -620,7 +624,10 @@ class GenerationRequestBuilder(
             mcpToolsEnabled = settings.mcpToolsEnabled.value,
             shellEnabled = effectiveSettings.shellEnabled ?: settings.shellEnabled.value,
             disabledToolGroups = effectiveSettings.disabledToolGroups.orEmpty(),
-            shellDevices = settings.shellDevices.value,
+            shellDevices = settings.shellDevices.value.filter { it.enabled },
+            currentShellDevices = {
+                if (settings.shellEnabled.value) settings.shellDevices.value else emptyList()
+            },
             sandboxEnabled = settings.sandboxEnabled.value,
             sandboxSharedStorageEnabled = settings.sandboxSharedStorageEnabled.value,
             // Keyed on THIS generation's model, not the UI's currently-selected one — a queued
@@ -632,6 +639,7 @@ class GenerationRequestBuilder(
             imageTranscriptionBatchSize = settings.imageTranscriptionBatchSize.value,
             imageTranscriptionPrompt = settings.imageTranscriptionPrompt.value,
             transcriptionProviderName = transcriptionProviderName,
+            transcriptionUserCa = settings.userCaFor(transcriptionProviderName),
             transcriptionAnthropicCacheEnabled = isAnthropicCacheEnabledForProvider(
                 transcriptionProviderName, cacheEnabled, cacheProviders,
             ),

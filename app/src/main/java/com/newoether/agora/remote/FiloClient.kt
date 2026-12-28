@@ -195,6 +195,11 @@ internal class FiloClient(
             ?: RemoteDeviceStatus.IDLE
     }
 
+    suspend fun interactions(): RemoteInteractionFeed = withContext(Dispatchers.Default) {
+        require(accessPath == null)
+        json.decodeFromString<RemoteInteractionFeed>(request("v1/interactions")).validated()
+    }
+
     suspend fun statuses(ids: List<String>): List<RemoteSessionStatus> {
         require(ids.size in 1..12 && ids.none { ',' in it })
         val response = request("v1/sessions/status", statusIds = ids.joinToString(","))
@@ -432,6 +437,19 @@ internal class FiloClient(
         return JsonObject(settings)
     }
     suspend fun models(): List<RemoteModel> = json.decodeFromString<RemoteModels>(request("v1/models")).models
+    suspend fun composerPreview(id: String?, settings: RemoteSettings): RemoteComposerPreview {
+        val model = requireNotNull(settings.model)
+        require(accessPath != null && (id == null || accessPath.binding != null && id.isNotBlank()))
+        val body = buildJsonObject {
+            if (id != null) {
+                put("sessionId", JsonPrimitive(id))
+                put("accessBinding", JsonPrimitive(requireNotNull(accessPath.binding)))
+            }
+            put("settings", settings.jsonSettings())
+        }
+        return json.decodeFromString<RemoteComposerPreview>(request("v1/composer-preview", body = body.toString()))
+            .validated(model, id == null)
+    }
     suspend fun composerTools(id: String?, model: String): RemoteComposerTools {
         require(accessPath != null && model.isNotBlank() && (id == null || accessPath.binding != null))
         val query = buildMap {
@@ -471,7 +489,7 @@ internal class FiloClient(
         return json.decodeFromString<RemoteMessageActionReceipt>(
             request("v1/sessions/${sessionId(id)}/message-action", body = body)
         ).also {
-            require(it.accepted && (action == "fork") == !it.sessionId.isNullOrBlank() && it.sessionId != id &&
+            require(it.accepted && (action == "fork" || action == "forkConversation") == !it.sessionId.isNullOrBlank() && it.sessionId != id &&
                 (action == "regenerate" || action == "edit") == !it.turnId.isNullOrBlank())
             it.targetMessageId?.let { target ->
                 require((action == "next" || action == "previous") && target.isNotBlank() &&
@@ -500,6 +518,10 @@ internal class FiloClient(
     private fun validateCapabilities(capabilities: RemoteCapabilities) {
         require(capabilities.activeSend in setOf("unsupported", "native-steer"))
         require(capabilities.historyMode in setOf("complete", "bounded"))
+        capabilities.permissionCatalog?.let { catalog ->
+            require(catalog.modes.size <= 32 && catalog.modes.all { it.isNotBlank() && it.length <= 64 })
+            require(catalog.default == null || catalog.default in catalog.modes)
+        }
         require(capabilities.settings.size <= 3 && capabilities.settings.distinct().size == capabilities.settings.size &&
             capabilities.settings.all { it in setOf("model", "effort", "serviceTier") })
     }
@@ -542,7 +564,11 @@ internal class FiloClient(
         suspendCancellableCoroutine { continuation ->
             val url = requireNotNull(endpoint.resolve(route(path))).newBuilder().apply {
                 cursor?.let { addQueryParameter("cursor", it) }
-                if (path == "v1/info") addQueryParameter("sourceCatalog", "2")
+                if (path == "v1/info") {
+                    addQueryParameter("sourceCatalog", "2")
+                    addQueryParameter("serviceInstances", "1")
+                    addQueryParameter("elevatedTerminals", "1")
+                }
                 if (includeActivity) addQueryParameter("includeActivity", "true")
                 statusIds?.let { addQueryParameter("ids", it) }
                 query.forEach { (key, value) -> addQueryParameter(key, value) }
@@ -554,7 +580,7 @@ internal class FiloClient(
                 .apply {
                     val sessionMutation = path.startsWith("v1/sessions/") && body != null
                     val scopeMutation = accessPath != null && body != null &&
-                        (path == "v1/sessions" || path == "v1/uploads")
+                        (path == "v1/sessions" || path == "v1/uploads" || path == "v1/composer-preview")
                     val boundBody = if (sessionMutation && accessPath != null) {
                         val binding = accessPath.binding ?: throw FiloInputException()
                         JsonObject(json.parseToJsonElement(body!!).jsonObject +

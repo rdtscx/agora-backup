@@ -12,6 +12,7 @@ import com.newoether.agora.api.util.resolvedThinking
 import com.newoether.agora.api.util.adaptToolRoundsForProvider
 import com.newoether.agora.api.util.RequestFormatException
 import com.newoether.agora.api.util.requireValidSerializedRequest
+import com.newoether.agora.api.util.GenerationRetryPlan
 import com.newoether.agora.api.util.ProviderRetryPolicy
 import com.newoether.agora.api.util.StreamTermination
 import com.newoether.agora.api.util.asRetryableResponseBodyReadError
@@ -238,7 +239,7 @@ internal fun geminiStreamTermination(
 
 class GeminiProvider(
     override val name: String = Constants.PROVIDER_GOOGLE,
-    override val defaultBaseUrl: String = "https://generativelanguage.googleapis.com/v1beta",
+    override val defaultBaseUrl: String = com.newoether.agora.api.ModelServiceUrls.GOOGLE,
 ) : LlmProvider {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
 
@@ -450,13 +451,13 @@ class GeminiProvider(
                 "Content-Type" to "application/json",
                 "x-goog-api-key" to config.apiKey
             )
-            val maxAttempts = ProviderRetryPolicy.MAX_ATTEMPTS
+            val retries = GenerationRetryPlan(config.retries)
             val retryableCodes = setOf(429, 500, 502, 503, 504)
             var attempt = 0
             var done = false
 
-            while (attempt < maxAttempts && !done) {
-                attempt++
+            while (retries.canAttemptAfter(attempt) && !done) {
+                attempt = retries.nextAttempt(attempt)
                 val base64Files = Base64FileRegistry()
                 val requestBody = buildRequestBody(
                     config.resolveRequest(messages),
@@ -482,17 +483,18 @@ class GeminiProvider(
                             streamingRequest.body,
                             headers,
                             streamingRequest.diagnosticJson,
+                            userCa = config.userCa,
                         )
                     } else {
-                        HttpClient.streamPost(finalUrlString, requestJson, headers)
+                        HttpClient.streamPost(finalUrlString, requestJson, headers, userCa = config.userCa)
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     val retryable = e.asRetryableTransportError()
-                    if (retryable != null && attempt < maxAttempts) {
-                        emit(StreamEvent.Retrying(attempt, ProviderRetryPolicy.MAX_RETRIES, error = retryable))
-                        delay(ProviderRetryPolicy.delayMillis(attempt))
+                    if (retryable != null && retries.canAttemptAfter(attempt) && retries.allowsOpening(e)) {
+                        emit(StreamEvent.Retrying(attempt, retries.limit, error = retryable))
+                        delay(retries.delayMillis(attempt))
                         continue
                     }
                     throw e
@@ -701,23 +703,24 @@ class GeminiProvider(
                             timedOut,
                             toolCallInFlight || pendingCodeExecutions.isNotEmpty(),
                         )
-                        if (!(termination.isRetryable && attempt < maxAttempts)) {
+                        val shouldRetry = retries.canAttemptAfter(attempt) && retries.allows(termination)
+                        if (!shouldRetry) {
                             latestGroundingMetadata
                                 ?.toGeminiCitations(answerText.toString())
                                 ?.forEach { citation -> emit(StreamEvent.CitationUpdate(citation)) }
                         }
                         DebugLog.d("AgoraSSE", "[$name] ${termination.describe()}")
-                        if (termination.isRetryable && attempt < maxAttempts) {
+                        if (shouldRetry) {
                             emit(
                                 StreamEvent.Retrying(
                                     attempt,
-                                    ProviderRetryPolicy.MAX_RETRIES,
+                                    retries.limit,
                                     resetCurrentAttempt = termination.producedContent ||
                                         ProviderRetryPolicy.requiresResponseReadRetry(termination.streamError),
                                     error = termination.toError(name),
                                 ),
                             )
-                            delay(ProviderRetryPolicy.delayMillis(attempt))
+                            delay(retries.delayMillis(attempt))
                         } else {
                             termination.toError(name)?.let { emit(StreamEvent.Error(it)) }
                             done = true
@@ -729,17 +732,17 @@ class GeminiProvider(
                             "AgoraAPI",
                             "[$name] HTTP ${handle.code} responseBytes=$responseBytes",
                         )
-                        val retryable = ProviderRetryPolicy.shouldRetryHttp(
+                        val retryable = retries.allowsHttp(
                             handle.code,
                             errorRaw,
                             retryableCodes,
                         )
-                        if (retryable && attempt < maxAttempts) {
+                        if (retryable && retries.canAttemptAfter(attempt)) {
                             emit(StreamEvent.Retrying(
-                                attempt, ProviderRetryPolicy.MAX_RETRIES,
+                                attempt, retries.limit,
                                 error = providerHttpError(handle.code, errorRaw),
                             ))
-                            delay(ProviderRetryPolicy.delayMillis(attempt, handle.retryAfter))
+                            delay(retries.delayMillis(attempt, handle.retryAfter))
                         } else {
                             val genError = providerHttpError(handle.code, errorRaw)
                             emit(StreamEvent.Error(genError))
@@ -768,25 +771,12 @@ class GeminiProvider(
         }
     }.flowOn(Dispatchers.IO)
 
-    override suspend fun fetchModels(apiKey: String, baseUrl: String?): List<String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+    override suspend fun fetchModels(
+        apiKey: String,
+        baseUrl: String?,
+        userCa: com.newoether.agora.api.ProviderUserCa?,
+    ): List<String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val effectiveBaseUrl = baseUrl?.trimEnd('/')?.ifBlank { null } ?: defaultBaseUrl
-        val finalUrlString = if (effectiveBaseUrl.contains("/v1") || effectiveBaseUrl.contains("/v1beta")) {
-            "$effectiveBaseUrl/models"
-        } else {
-            "$effectiveBaseUrl/v1beta/models"
-        }
-
-        val responseText = HttpClient.fetchModelsResponse(
-            finalUrlString,
-            mapOf("x-goog-api-key" to apiKey),
-        ).requireModelFetchBody()
-        val models = decodeModelFetchResponse {
-            json.decodeFromString<ModelListResponse>(responseText)
-                .models
-                .filter { it.supportedGenerationMethods.contains("generateContent") }
-                .map { it.name.removePrefix("models/") }
-        }
-        if (models.isEmpty()) throw ModelFetchEmptyResultException()
-        models
+        json.fetchGeminiModels(effectiveBaseUrl, apiKey, userCa)
     }
 }

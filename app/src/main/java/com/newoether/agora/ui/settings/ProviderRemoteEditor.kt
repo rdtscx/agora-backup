@@ -164,7 +164,6 @@ internal fun ProviderRemoteEditor(
     val saveFailed = stringResource(R.string.provider_save_failed)
     fun save() {
         if (saving) return
-        // An unedited implicit default is not an override: keep the stored URL absent.
         val url = draft.baseUrl.trim()
             .takeUnless { !creating && isBuiltIn && storedUrl.isBlank() && it == defaultUrl }
             .orEmpty()

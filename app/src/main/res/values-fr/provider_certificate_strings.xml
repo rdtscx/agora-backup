@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="provider_user_ca">Faire confiance aux certificats utilisateur</string>
+    <string name="provider_user_ca_desc">Faire confiance aux autorités de certification installées par l’utilisateur Android pour les requêtes HTTPS vers tous les fournisseurs de modèles. Un proxy de confiance peut lire les requêtes.</string>
+</resources>

@@ -19,6 +19,7 @@ import com.newoether.agora.api.util.StreamTermination
 import com.newoether.agora.api.util.asRetryableResponseBodyReadError
 import com.newoether.agora.api.util.asRetryableTransportError
 import com.newoether.agora.api.util.carriesModelOutput
+import com.newoether.agora.api.util.GenerationRetryPlan
 import com.newoether.agora.api.util.ProviderRetryPolicy
 import com.newoether.agora.model.ModelConstants as Constants
 import kotlinx.coroutines.delay
@@ -220,7 +221,7 @@ private fun ChatMessage.isAnthropicToolRoundCompatible(
 
 class AnthropicProvider(
     override val name: String = Constants.PROVIDER_ANTHROPIC,
-    override val defaultBaseUrl: String = "https://api.anthropic.com/v1",
+    override val defaultBaseUrl: String = com.newoether.agora.api.ModelServiceUrls.ANTHROPIC,
 ) : LlmProvider {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
 
@@ -370,13 +371,14 @@ class AnthropicProvider(
             val headers = mutableMapOf("Content-Type" to "application/json")
             headers["x-api-key"] = config.apiKey
             headers["anthropic-version"] = "2023-06-01"
-            val maxAttempts = ProviderRetryPolicy.MAX_ATTEMPTS
+            val retries = GenerationRetryPlan(config.retries)
+            val maxAttempts = retries.maxAttempts?.toString() ?: "∞"
             val retryableCodes = setOf(429, 502, 503, 504)
             var attempt = 0
             var done = false
 
-            while (attempt < maxAttempts && !done) {
-                attempt++
+            while (retries.canAttemptAfter(attempt) && !done) {
+                attempt = retries.nextAttempt(attempt)
                 val base64Files = Base64FileRegistry()
                 val requestBody = buildRequestBody(
                     config.resolveRequest(messages),
@@ -407,22 +409,23 @@ class AnthropicProvider(
                             streamingRequest.body,
                             headers,
                             streamingRequest.diagnosticJson,
+                            userCa = config.userCa,
                         )
                     } else {
-                        HttpClient.streamPost(url, requestBodyJson, headers)
+                        HttpClient.streamPost(url, requestBodyJson, headers, userCa = config.userCa)
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     val retryable = e.asRetryableTransportError()
-                    if (retryable != null && attempt < maxAttempts) {
+                    if (retryable != null && retries.canAttemptAfter(attempt) && retries.allowsOpening(e)) {
                         DebugLog.w(
                             "AgoraAPI",
                             "[$name] Transport failure opening the stream on attempt " +
                                 "$attempt/$maxAttempts (${e.javaClass.simpleName}), retrying",
                         )
-                        val retryDelayMs = ProviderRetryPolicy.delayMillis(attempt)
-                        emit(StreamEvent.Retrying(attempt, ProviderRetryPolicy.MAX_RETRIES, error = retryable))
+                        val retryDelayMs = retries.delayMillis(attempt)
+                        emit(StreamEvent.Retrying(attempt, retries.limit, error = retryable))
                         delay(retryDelayMs)
                         continue
                     }
@@ -519,15 +522,15 @@ class AnthropicProvider(
                         "attempt=$attempt/$maxAttempts"
                     )
 
-                    if (termination.isRetryable && attempt < maxAttempts) {
+                    if (retries.canAttemptAfter(attempt) && retries.allows(termination)) {
                         // Consumers roll back only this attempt before the retry begins.
                         DebugLog.w("AgoraAPI",
                             "[$name] Incomplete stream on attempt $attempt/$maxAttempts, retrying")
-                        val retryDelayMs = ProviderRetryPolicy.delayMillis(attempt)
+                        val retryDelayMs = retries.delayMillis(attempt)
                         emit(
                             StreamEvent.Retrying(
                                 attempt,
-                                ProviderRetryPolicy.MAX_RETRIES,
+                                retries.limit,
                                 resetCurrentAttempt = termination.producedContent ||
                                     ProviderRetryPolicy.requiresResponseReadRetry(termination.streamError),
                                 error = termination.toError(name),
@@ -547,16 +550,16 @@ class AnthropicProvider(
                     )
 
                     if (
-                        ProviderRetryPolicy.shouldRetryHttp(
+                        retries.allowsHttp(
                             handle.code,
                             errorRaw,
                             retryableCodes,
-                        ) && attempt < maxAttempts
+                        ) && retries.canAttemptAfter(attempt)
                     ) {
-                        val retryDelayMs = ProviderRetryPolicy.delayMillis(attempt, handle.retryAfter)
+                        val retryDelayMs = retries.delayMillis(attempt, handle.retryAfter)
                         DebugLog.w("AgoraAPI", "[$name] Transient error ${handle.code} on attempt $attempt/$maxAttempts, retrying in ${retryDelayMs}ms...")
                         emit(StreamEvent.Retrying(
-                            attempt, ProviderRetryPolicy.MAX_RETRIES,
+                            attempt, retries.limit,
                             error = providerHttpError(handle.code, errorRaw),
                         ))
                         delay(retryDelayMs)
@@ -665,7 +668,11 @@ class AnthropicProvider(
         return AnthropicMessage(role = role, content = parts)
     }
 
-    override suspend fun fetchModels(apiKey: String, baseUrl: String?): List<String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+    override suspend fun fetchModels(
+        apiKey: String,
+        baseUrl: String?,
+        userCa: com.newoether.agora.api.ProviderUserCa?,
+    ): List<String> = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val effectiveBaseUrl = baseUrl?.trimEnd('/')?.ifBlank { null } ?: defaultBaseUrl
         val headers = mapOf("x-api-key" to apiKey, "anthropic-version" to "2023-06-01")
         // /v1/models is paginated (default page ~20); follow has_more/last_id so accounts
@@ -678,7 +685,7 @@ class AnthropicProvider(
                 append(effectiveBaseUrl).append("/models?limit=100")
                 afterId?.let { append("&after_id=").append(java.net.URLEncoder.encode(it, "UTF-8")) }
             }
-            val responseText = HttpClient.fetchModelsResponse(url, headers)
+            val responseText = HttpClient.fetchModelsResponse(url, headers, userCa = userCa)
                 .requireModelFetchBody()
             val page = decodeModelFetchResponse {
                 json.decodeFromString<AnthropicModelsResponse>(responseText)

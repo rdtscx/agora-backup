@@ -35,7 +35,7 @@ Each has its own installation, status, selection, navigation and session
 bindings. All CLI sources connect only to online native sessions. An attached
 terminal waiting for input counts as online. Server availability, a desktop
 window, cached history and a previously valid binding do not establish that a
-terminal still owns a session. Hide New Chat for every CLI, even against an
+terminal still owns a session. Disable New Chat for every CLI, even against an
 older server. On detach, stop admitting the row and its actions, discard stale
 results and require a fresh binding on reopen. Never silently fall back to a
 desktop route. Check terminal exit with the shared server still running and
@@ -93,7 +93,7 @@ pending; mismatches fail and expose actual values. Named effort choices come fro
 request API, not a per-model support guarantee. Claude Desktop uses the same Code
 Mod implementation but still needs embedded-engine runtime qualification; CLI probes do not
 qualify Desktop. CLI sources never expose remote creation; their source descriptors
-and scoped creation routes refuse it before native allocation. Agora also hides CLI New Chat
+and scoped creation routes refuse it before native allocation. Agora also disables CLI New Chat
 against an older service that still advertises creation. Existing CLI conversations, including
 previously Filo-created work, retain their independently admitted controls.
 Claude Desktop Code uses existing Mod-registered conversations and does not support creation;
@@ -120,14 +120,24 @@ stay bound to their original owner. No automatic POST retry or input replay is a
 Protocol 2 uses the shared authenticated encrypted channel and an explicit service address.
 Legacy `/v1/*` remains the fixed Codex Desktop projection. Negotiated `extensions.multiAdapter=1`
 adds at most four installed source descriptors and `/v1/adapters/{adapterId}/...` routes.
-Request `GET /v1/info?sourceCatalog=2` over the same encrypted connection. A host can
+Request `GET /v1/info?sourceCatalog=2&serviceInstances=1&elevatedTerminals=1` over the same encrypted connection. A host can
 return its original four descriptors alone, `sourceCatalog=1` for the seven initial
-identities, or `sourceCatalog=2` for up to eleven. The latter adds OpenCode Desktop,
-DeepSeek Harness and both Antigravity clients. Current setup advertises at most
-ten entries. `opencode` identifies the live terminal. DeepSeek Harness uses
+identities, or `sourceCatalog=2` for the expanded selection. A current installation
+advertises up to twelve distinct integrations. `opencode` identifies a regular
+live terminal. On Windows, selecting a CLI once covers that account's live terminals
+across console, SSH and other logins. The protected `opencode-admin` transport
+shares the OpenCode CLI tab and chronological list. Each row retains its
+source, scope, binding and notification identity. Preserve native prompts.
+Never infer an administrator grant from an ordinary terminal, a saved session
+or a server. Only advertise capabilities verified on the specific live route. DeepSeek Harness uses
 `deepseek-desktop` for both native interfaces. A previous service can still
 advertise `deepseek-harness` with a restricted grant. Show a single available
-chip without ever transferring a binding between the two. The ordered `sources` list
+chip without ever transferring a binding between the two. When DeepSeek Harness
+is selected, count the distinct instances after collapsing legacy bindings for the
+same app. Render the second row (DSH App and DSH Service) only for two or more
+instances. A temporarily offline instance retains its tab and selected identity.
+
+The ordered `sources` list
 must contain the exact `adapters` projection in relative order. Extra sources
 require their advertised catalog version. Both source and session must grant a control. An explicit empty
 `controls` object disables compatibility defaults. Answering does not require native steering.
@@ -150,9 +160,15 @@ Native mutations have a 210-second mobile read/whole-call budget, enclosing Filo
 180-second private request, 90-second executor readiness and 60-second protected
 creation budgets. Ordinary reads retain their shorter timeout. Cancellation still
 closes only the request; a timeout never grants permission to replay accepted input.
-Remote can answer a verified Codex Desktop command or file-change request once.
-The native owner retains its original approval surface. Session-wide grants and secret
-input stay on Desktop. Transcript editing and branching remain unsupported.
+Remote uses the main chat approval card for each verified one-time command or
+file change. A native file_write shows the Write path and body. file_edit and
+file_multi_edit use the same Edit diff and replace-all labels as local chat.
+Keep multi-file patches, moves, command flags, reasons and additional permissions
+visible. Only project the exact pending call, never a nearby tool or a list index.
+Keep the original question as the fallback for unknown or incomplete schemas.
+Replies use the original request, turn, session and access binding. The optional
+approvalTool preview grants no authority. The native client retains its prompt.
+Persistent grants and secret input stay on the native client.
 
 ## Canonical identity and source-qualified control
 
@@ -517,13 +533,24 @@ Render pending sends in ComposerStatusColumn keyed to the current owner and
 ordered input IDs, with attachment counts when supplied. Queue changes must not
 move the text field or carry an outgoing stack into a different chat.
 
-Top More contains Search only, with original highlights and navigation. Absent/ID titles
+Top More shares ChatApp's menu and order. Every source retains Search with the original
+highlights and navigation. A verified native owner may additionally expose its saved
+System Prompts, a selected-path fork, Share and Rename. Do not offer permanent deletion
+of a conversation. Per-message controls continue to use their own grants. The path fork
+uses the current tail's separate grant and revision, never a per-message fork. Recheck
+the active owner before submission. Share uses the local selection overlay and document
+formatter on explicitly selected, loaded groups, in display order. Hydrate in bounded
+batches. Reject changed row revisions, reordered selections and owner changes. Exclude
+native prompts, compact markers, thought and tool bodies. No automatic sharing.
+
+Absent/ID titles
 display New Chat. Remote title subtitle uses the shared Devices status dot beside Online, Offline or Connecting
 from the selected device's actual Codex Desktop state. Gateway Connecting/Offline overrides a stale
 Desktop snapshot; only authenticated native `connected` establishes Online. It replaces context
-usage there. The composer context
-indicator retains native telemetry; unknown context shows an empty circular indicator
-without a dash or fabricated numeric usage.
+usage there. Render the Remote composer context indicator and its menu only
+when the source supplies both a nonnegative token count and a positive window.
+Zero is a measured count. A known window alone leaves no ring, placeholder or
+touch target. Dismiss the menu on sample loss so it stays closed on recovery.
 Use the original ChatApp breakdown and Compact reserve calculation for a complete,
 consistent native context sample (budget, total, system, tools, messages and Compact policy).
 For aggregate-only telemetry show only Used in the theme's primary color. Never infer
@@ -589,6 +616,12 @@ projected user row, or a bounded page ending in that confirmed turn when the use
 row is already off-page. Navigation and repeated reconciliation cannot duplicate it.
 
 ## New Chat, models and settings
+
+Show the Sessions catalog floating plus only while creation is available.
+In the conversation header keep the plus visible in its normal position.
+Gray it when a source cannot create, including CLI or an unavailable model catalog. A current draft keeps
+its normal plus. Repeated taps there or during an in-flight control are no-ops
+that leave text, attachments, selection and focus untouched.
 
 New Chat is local until Send: immediate original keyboard, no background creation or immediate
 request. Its visible Desktop-status observer follows the delayed info-read contract above.
@@ -669,6 +702,16 @@ switches and defaults, and the six idle-only advanced overrides. Draft changes
 travel with first Send. Never change phone settings or global desktop defaults.
 Use the ordinary Remote settings queue, exact native readback and failure rollback.
 Revocation or switching owner/model closes the editor.
+
+For a native owner offering systemPromptId, request composer-preview using the active
+native scope and selected model. A new chat uses the same draft overrides as the first
+send. Price its system and tool context on the desktop without persisting a blank
+conversation or sending draft text, images or credentials. Use that measurement only
+while its owner, model and overrides match. An existing chat also requires its current
+session binding and reads prompt choices only. Keep its live context sample authoritative.
+Offer the desktop default and saved prompt titles in the shared picker. The phone sends
+only the selected ID or an empty string to inherit. Leave missing fields unchanged. Do not
+fetch prompt bodies, alter global prompts or infer capabilities from a source name.
 
 For sources without that descriptor, Thinking and Service Tier use plain rows in
 the original details dropdown. Those rows
@@ -828,17 +871,50 @@ round trip and owner-visible phone acceptance remain separate required evidence.
 
 ## Codex Desktop presentation and controls
 
-Keep native item order and project commentary into the collapsed trace only when
-a final answer is marked within that assistant group. A streaming answer owns
-the shared generation dot even with the action row hidden. A trailing tool or
-thought relinquishes it. Inline image transfers share the same message and
-link key while the tail grows. Large tool previews fetch the exact revision
-when the shared detail sheet expands.
+For cold history, collapse commentary when the assistant group has a marked final
+answer. Once commentary has appeared as text, keep that text in place when the final
+answer arrives. A streaming answer owns the shared generation dot even with the
+action row hidden. A trailing tool or thought relinquishes it. Inline image transfers
+share the same message and link key while the tail grows.
+
+A still-running Codex shell command can overlap later messages. A detached command
+at the head of a rolling page is an update to an existing ID. Continue paging until
+a continuous part of the prior window overlaps. Keep the launch in place, show
+Running in background when later items appear, then append the result after the
+already visible items in that turn. Preserve one native record and one payload grant.
+A cold reload can use the completed native record directly. Keep the existing
+group size boundary only while admitting history.
+
+An open tool or thought sheet owns the exact item IDs tapped, in the original order.
+Refresh details by ID and revision. During a page handoff retain the last matching
+content. A new tool at an old index must never retarget an open sheet. Large tool
+previews fetch the exact revision when the shared detail sheet expands.
+
+For Agora Desktop use the local built-in tool resolver, summary and detail sheet on
+both the preview and the fully loaded result. Pass display text and structured JSON
+separately from the text sent to the model. Keep the source and revision on the
+remote segment. Never interpret a tool as a local action or open a remote file path
+on the phone. Other adapters retain their own schemas.
+
+An interrupted or failed generation belongs to the last part of the reply, even
+when it has no answer text or ends with a successful tool. Use the shared chat
+status and error presentation, preserve partial answers, and localize retry
+counters on the phone. Completion wins over stale runtime activity. Compaction
+has its own lifecycle and must not emit an extra stopped reply.
+
+Message Info uses the originating model display label without applying local aliases
+or appending another provider. Use only reported per-message token counts and actual
+generation intervals on the hydrated body. A metadata stub is never a replacement
+for that body. Do not sum repeated parts or substitute context usage, tool elapsed
+time or another session's current model. Leave unavailable values unknown.
 
 Keep each native compaction item in the shared message list as a standalone
 Compact turn keyed by item ID. A single turn may compact more than once. Preserve
 its position across completion, history reload and pagination. A progress-only
-gateway can show a temporary marker until the native record arrives. On first
+gateway can show a temporary marker until the native record arrives. A late
+tool result may follow an active compaction. Keep the tool in native order and
+leave progress with the running marker anywhere in the active turn. A completed
+marker or one from a different turn cannot stand in for new progress. On first
 appearance at the live tail, use the main chat attached-only bottom animation
 once. Opening, replay, completion and history prepends must not request it again.
 Use the shared read-only pill with trailing space, no menu or detail action, and keep
@@ -859,9 +935,31 @@ the existing attachment cache and presentation. All sources offer session info.
 Claude Desktop archived rows use Unarchive and refresh the catalog grant after
 a confirmed receipt. Keep drafts on restore. All verified adapters may queue
 a single send behind settings on the original binding, turn and draft.
-Connected known active turns on all adapter sources can provide completion and interaction notifications while
-the Remote model is alive. Notification taps resolve only against the selected
-device and source. Only root sessions appear in the catalog, including during
+## Background interactions
+
+On foreground entry, pairing, or notification permission grant, monitor all paired devices
+when Remote notifications are enabled. Start the connected-device foreground service while
+resumed, after initial settings publication. Its silent status has a persistent Pause action.
+Keep polling after the user leaves Remote or backgrounds the app. Stop on disable, permission
+loss or last unpair. A force-stopped app resumes monitoring on the next eligible foreground entry.
+
+Read Filo's authenticated `GET /v1/interactions` without opening a Remote screen or attaching
+a writer. Fall back to bounded catalog and status reads for earlier gateways. Treat partial
+and offline reads as inconclusive. Only a fresh complete absence, removal or revoked access
+clears a pending request. Deferred questions can outlive an active turn. Keep independent
+events per device, source, account and session. Suppress alerts for the currently presented
+conversation and deduplicate replays including a service restart. Never show commands, question
+text, addresses, passwords or raw session identifiers in interaction notifications.
+
+Resolve notification taps against the saved device and a freshly verified source and native
+account. Discard stale navigation after a manual switch. Obtain normal session grants on
+open. A notification confers no control authority. Completion notices are separate and still
+follow previously observed active turns. Test with an isolated seeded gateway using
+`FiloInteractionLiveTest` for question, approval and clear, plus platform and settings tests.
+
+## Related conversations
+
+Only root sessions appear in the catalog, including during
 pagination and cache restoration. Show direct children in their parent's shared
 conversation tools row, honoring the main chat capsule display mode. Selecting
 a child opens its own session and Back returns to the immediate parent. Use

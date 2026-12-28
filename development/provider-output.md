@@ -62,6 +62,18 @@ migration or backup-policy redesign. Those unrelated choices are not prerequisit
 field repair. Keep every Provider and unresolved field accounted for; a bounded completed batch
 does not establish completion of the full audit or model-side effectiveness.
 
+## Android Provider certificate trust
+
+The global Trust User Certificates switch starts off. When enabled, a configurable
+model Provider can use the active Android CA store for its exact configured HTTPS host
+or the built-in HTTPS default in the absence of an override. Keep platform chain and
+hostname verification, an isolated connection pool and redirect rejection. Model listing,
+generation (including titles, Compact and image transcription) and image generation
+use the relevant Provider’s grant. Recheck the host and live setting for each new request.
+Reject non-HTTPS URLs, URL credentials and subdomain or redirect expansion. Authentication,
+arbitrary downloads, WebUI, search tools, independently configured embeddings, Remote
+and peer connections retain their existing trust.
+
 ## Provider controls and output
 
 An official OpenAI Provider or a custom Provider selected as OpenAI-compatible, together with

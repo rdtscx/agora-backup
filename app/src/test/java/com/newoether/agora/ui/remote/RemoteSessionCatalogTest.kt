@@ -69,7 +69,7 @@ class RemoteSessionCatalogTest {
         verify(exactly = 0) { vm.archiveSession(any()) }
     }
 
-    @Test fun claudeDesktopHidesUnsupportedCreationForEmptyAndPopulatedCatalogs() {
+    @Test fun catalogHidesCreationUntilTheSourceAndItsModelCatalogAreReady() {
         val source = com.newoether.agora.remote.RemoteAdapter("claude-desktop", "claude", "desktop", "connected",
             nativeScopeId = "desktop-scope", capabilities = com.newoether.agora.remote.RemoteCapabilities(
                 history = true, live = true, idleSend = true, activeSend = "native-steer", stop = true))
@@ -86,15 +86,22 @@ class RemoteSessionCatalogTest {
         verify(exactly = 0) { vm.newSession() }
         compose.runOnIdle {
             val supported = source.copy(id = "codex-desktop", family = "codex", origin = "desktop",
-                capabilities = source.capabilities.copy(create = true))
+                capabilities = source.capabilities.copy(create = true, models = true, settings = listOf("model")))
             state.value = state.value.copy(
-                devices = state.value.devices.map { it.copy(adapters = listOf(supported)) },
+                devices = state.value.devices.map { it.copy(adapters = listOf(supported),
+                    status = com.newoether.agora.remote.RemoteDeviceStatus.CONNECTED) },
                 adapterSelections = mapOf("device" to supported.id))
         }
-        compose.onNodeWithContentDescription(text(R.string.new_chat)).assertIsDisplayed()
+        compose.onNodeWithContentDescription(text(R.string.new_chat)).assertDoesNotExist()
+        compose.runOnIdle { state.value = state.value.copy(
+            models = listOf(com.newoether.agora.remote.RemoteModel("available", "Available")), cachedModelsOnly = true) }
+        compose.onNodeWithContentDescription(text(R.string.new_chat)).assertDoesNotExist()
+        compose.runOnIdle { state.value = state.value.copy(cachedModelsOnly = false) }
+        compose.onNodeWithContentDescription(text(R.string.new_chat)).assertIsDisplayed().assertIsEnabled().performClick()
+        verify(exactly = 1) { vm.newSession() }
     }
 
-    @Test fun bothCliSourcesHideCreationEvenWhenAnOlderServiceAdvertisesIt() {
+    @Test fun cliSourcesHideCreationEvenWhenAnOlderServiceAdvertisesIt() {
         val sources = listOf(
             com.newoether.agora.remote.RemoteAdapter("codex-cli", "codex", "cli", "connected"),
             com.newoether.agora.remote.RemoteAdapter("claude-code", "claude", "cli", "connected"),

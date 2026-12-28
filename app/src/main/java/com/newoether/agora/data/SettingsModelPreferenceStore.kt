@@ -166,15 +166,9 @@ internal class SettingsModelPreferenceStore(
         try { json.decodeFromString<Map<String, String>>(jsonStr) } catch (e: Exception) { emptyMap() }
     }
 
-    val apiKeys: Flow<List<ApiKeyEntry>> = dataStore.data.map { pref ->
-        val jsonStr = com.newoether.agora.util.SecretCrypto.decrypt(pref[API_KEYS_JSON] ?: "[]")
-        try { json.decodeFromString<List<ApiKeyEntry>>(jsonStr) } catch (e: Exception) { emptyList() }
-    }
+    val apiKeys: Flow<List<ApiKeyEntry>> = dataStore.data.map { it.modelApiKeys(json) }
 
-    val activeApiKeyIds: Flow<Map<String, String>> = dataStore.data.map { pref ->
-        val jsonStr = pref[ACTIVE_API_KEY_IDS_JSON] ?: "{}"
-        try { json.decodeFromString<Map<String, String>>(jsonStr) } catch (e: Exception) { emptyMap() }
-    }
+    val activeApiKeyIds: Flow<Map<String, String>> = dataStore.data.map { it.modelActiveKeyIds(json) }
 
     val localChatModels: Flow<List<LocalChatModelConfig>> = dataStore.data.map { pref ->
         val jsonStr = pref[LOCAL_CHAT_MODELS_JSON] ?: "[]"
@@ -203,22 +197,16 @@ internal class SettingsModelPreferenceStore(
     val lastModelsFetchFingerprint: Flow<String> = dataStore.data.map { it[LAST_MODELS_FETCH_FINGERPRINT] ?: "" }
 
     suspend fun saveProviderBaseUrl(provider: String, url: String) {
-        // Blank = "use the provider's default base URL". Persisting "" would poison the map
-        // (callers that resolve an effective URL treat "" as a real override, not as absent),
-        // so a blank value removes the key entirely — "absent" is the canonical "default" state.
-        // rename/delete pass "" to clear an entry, which is exactly this semantics.
-        if (url.isBlank()) {
-            dataStore.edit { prefs ->
-                val current = prefs[PROVIDER_BASE_URLS] ?: return@edit
-                val map = try { json.decodeFromString<MutableMap<String, String>>(current) } catch (e: Exception) { return@edit }
-                if (map.remove(provider) != null) prefs[PROVIDER_BASE_URLS] = json.encodeToString(map)
-            }
-            return
-        }
+        // Blank removes the override.
         dataStore.edit { prefs ->
             val current = prefs[PROVIDER_BASE_URLS] ?: "{}"
-            val map = try { json.decodeFromString<MutableMap<String, String>>(current) } catch (e: Exception) { mutableMapOf() }
-            map[provider] = url
+            val map = runCatching { json.decodeFromString<MutableMap<String, String>>(current) }
+                .getOrElse { if (url.isBlank()) return@edit else mutableMapOf() }
+            if (url.isBlank()) {
+                if (map.remove(provider) == null) return@edit
+            } else {
+                map[provider] = url
+            }
             prefs[PROVIDER_BASE_URLS] = json.encodeToString(map)
         }
     }

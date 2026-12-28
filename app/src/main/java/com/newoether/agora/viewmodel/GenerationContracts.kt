@@ -75,6 +75,8 @@ data class GenerationConfig(
     val phoneMaxScreenshots: Int = com.newoether.agora.phone.PHONE_MAX_SCREENSHOTS_DEFAULT,
     /** Send `reasoning_content` on every assistant turn, empty when none was stored (#198). */
     val replayReasoningInHistory: Boolean = false,
+    val userCa: com.newoether.agora.api.ProviderUserCa? = null,
+    val retries: com.newoether.agora.api.GenerationRetries = com.newoether.agora.api.GenerationRetries(),
 )
 
 /** Frozen automatic-Compact policy and provider access captured with one generation. */

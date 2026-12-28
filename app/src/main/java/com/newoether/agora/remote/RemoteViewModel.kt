@@ -28,6 +28,7 @@ internal class RemoteViewModel(
     private val attachmentStore: RemoteAttachmentStore? = null,
     modelCatalogStore: RemoteModelCatalogStore? = null,
     notifications: RemoteTurnNotifications? = null,
+    formatRetry: (RemoteRetry) -> String? = { null },
     createClient: (String, String) -> FiloClient = { address, token -> FiloClient(address, token) },
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(RemoteState())
@@ -56,7 +57,7 @@ internal class RemoteViewModel(
             request.imageIndex.toString())) {
             client.image(snapshot.session!!.id, request, store::persistStream)
         }
-    }, projectionDispatcher = projectionDispatcher)
+    }, projectionDispatcher = projectionDispatcher, formatRetry = formatRetry)
     private val historyMutation = kotlinx.coroutines.sync.Mutex()
     private fun payloadOwner(owner: String): String = state.value.takeIf { it.owner == owner }?.payloadOwner
         ?: throw CancellationException()
@@ -71,9 +72,7 @@ internal class RemoteViewModel(
         require(snapshot.payloadOwner == owner && snapshot.nodes.any { it.id == id && it.revision == revision })
         val activity = requireNotNull(clientFor(snapshot)).toolPayload(snapshot.session!!.id, id, revision)
         if (state.value.payloadOwner != owner) throw CancellationException()
-        return segment.copy(toolArgs = activity.arguments, remoteDetailRevision = null,
-            toolResult = activity.result.takeUnless { activity.state == "running" },
-            toolProgress = activity.result.takeIf { activity.state == "running" })
+        return segment.withRemoteToolContent(activity).copy(remoteDetailRevision = null)
     }
     suspend fun loadToolImage(payloadOwner: String, id: String, revision: String) =
         hydration.loadToolImage(payloadOwner, id, revision)
@@ -93,9 +92,9 @@ internal class RemoteViewModel(
     private var statusPolling: Job? = null
     private var visibleSessions: List<String> = emptyList()
     private val sessionCaches = SessionCatalogCaches()
-    private var modelLoading: Job? = null
-    private var modelEpoch = 0L
-    private val modelCatalogs = RemoteModelCatalogCache(modelCatalogStore, viewModelScope)
+    private val catalogs = RemoteModelLoader(viewModelScope, mutableState, modelCatalogStore, ::sameSource) { error, notify ->
+        trace("models_failed", error, notify)
+    }
     private val createdAt = System.nanoTime()
     private val diagnosticContext = DiagnosticRequestContext(
         requestId = UUID.randomUUID().toString(), provider = "Filo", model = "Codex", requestKind = "remote",
@@ -112,7 +111,7 @@ internal class RemoteViewModel(
         updateDevice = ::updateDevice,
         sourcesChanged = ::sourcesChanged,
         report = { stage, error -> trace(stage, error) },
-        onDeviceRemoved = modelCatalogs::forgetDevice,
+        onDeviceRemoved = catalogs::forgetDevice,
     )
     private val clients get() = deviceDirectory.clients
     private val scopedClients = mutableMapOf<Pair<FiloClient, RemoteAccessPath>, FiloClient>()
@@ -150,6 +149,10 @@ internal class RemoteViewModel(
         { noticeChannel.trySend(it) }, settingsMutation::hasConflict,
     )
 
+    val notificationNavigator = RemoteNotificationNavigator(
+        state, clients::get, { selectionEpoch }, deviceDirectory::admitted,
+        ::selectDevice, ::selectAdapter, ::selectSession,
+    )
     init { trace("owner_created"); restoreConnections() }
     private fun trace(stage: String, error: Exception? = null, notify: Boolean = true): RemoteFailure? {
         val failure = error?.let(::classifyRemoteFailure)
@@ -214,12 +217,11 @@ internal class RemoteViewModel(
         selectionEpoch++
         mutableState.value = state.value.copy(controlling = false, stoppingOwner = null, stoppingTurnId = null, stoppingTurnEnded = false)
         invalidateReads()
-        modelEpoch++
-        modelLoading?.cancel()
+        catalogs.cancel()
         mutableState.value = state.value.copy(deviceId = id, addingDevice = false, editedDeviceId = null,
-            sessions = emptyList(), sessionCursor = null,
+            sessions = emptyList(), sessionCursor = null, otherTerminals = null,
             session = null, nodes = emptyList(), messageGroups = emptyList(), historyCursor = null, queued = emptyList(), failure = null,
-            runtime = null, lastKnownModel = null, models = emptyList(), modelsLoading = false, composerFocusOwner = null,
+            runtime = null, lastKnownModel = null, models = emptyList(), modelsLoading = false, cachedModelsOnly = false, composerFocusOwner = null,
             draftSessionId = null, draftSettings = RemoteSettings())
         val current = state.value
         val selectedSource = current.selectedAdapter
@@ -237,7 +239,12 @@ internal class RemoteViewModel(
         val old = previous.firstOrNull { it.id == current.id }
         val multi = snapshot.devices.firstOrNull { it.id == id }?.multiAdapter == true
         val scopeChanged = multi && old != null && old.nativeScopeId != current.nativeScopeId
-        if (scopeChanged || wasMulti != multi) {
+        val terminalChange = snapshot.session == null && current.isOpenCodeTerminal &&
+            previous.filter { it.isOpenCodeTerminal }.map { it.id } != snapshot.terminalSources.map { it.id }
+        if (terminalChange && snapshot.terminalSources.none { it.id == current.id }) {
+            snapshot.terminalSources.firstOrNull()?.let { selectAdapter(it.id); return }
+        }
+        if (scopeChanged || wasMulti != multi || terminalChange) {
             if (multi && id !in snapshot.adapterSelections) mutableState.value = snapshot.copy(
                 adapterSelections = snapshot.adapterSelections + (id to current.id))
             selectDevice(id)
@@ -252,12 +259,12 @@ internal class RemoteViewModel(
         selectDevice(device)
     }
     fun selectSession(session: RemoteSession?) {
+        if (session?.terminalRoute != null) mutableState.value = state.value.forCatalogRow(session) ?: return
         resetPresentation()
         selectionEpoch++
         mutableState.value = state.value.copy(controlling = false, stoppingOwner = null, stoppingTurnId = null, stoppingTurnEnded = false)
         invalidateReads()
-        modelEpoch++
-        modelLoading?.cancel()
+        catalogs.cancel()
         mutableState.value = state.value.copy(modelsLoading = false)
         mutableState.value = state.value.copy(session = session, nodes = emptyList(), messageGroups = emptyList(), historyCursor = null, queued = emptyList(), failure = null, runtime = null, lastKnownModel = null, composerFocusOwner = null,
             draftSessionId = null, draftSettings = RemoteSettings())
@@ -287,8 +294,7 @@ internal class RemoteViewModel(
         if (value) refresh() else {
             resetPresentation()
             invalidateReads()
-            modelEpoch++
-            modelLoading?.cancel()
+            catalogs.cancel()
             mutableState.value = state.value.copy(modelsLoading = false)
         }
     }
@@ -313,36 +319,9 @@ internal class RemoteViewModel(
         if (!state.value.capabilities.models) return
         val client = clientFor(state.value) ?: return
         if (!visible || state.value.devices.firstOrNull { it.id == id }?.status != RemoteDeviceStatus.CONNECTED) return
-        loadModels(id, client, notifyFailure = true)
+        catalogs.load(id, client, notifyFailure = true)
     }
-    private fun loadModels(id: String, client: FiloClient, notifyFailure: Boolean = false) {
-        if (!state.value.capabilities.models) return
-        if (modelLoading?.isActive == true) return
-        val cacheKey = remoteModelCatalogKey(id, state.value.selectedAdapter)
-        val cached = modelCatalogs.cached(cacheKey)
-        val modelGeneration = ++modelEpoch
-        // Stale-while-revalidate: a cached catalog is published synchronously so the model menu opens
-        // at once and revalidates silently behind the already-open list; only a cold catalog blocks.
-        mutableState.value = if (cached != null) state.value.copy(models = cached)
-        else state.value.copy(modelsLoading = true)
-        modelLoading = viewModelScope.launch {
-            try {
-                val models = client.models()
-                if (modelGeneration == modelEpoch && sameConnection(id, client) && state.value.deviceId == id) {
-                    mutableState.value = state.value.copy(models = models)
-                    modelCatalogs.record(cacheKey, models)
-                }
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) {
-                if (modelGeneration == modelEpoch && sameConnection(id, client) && state.value.deviceId == id) {
-                    trace("models_failed", error, notify = notifyFailure)
-                }
-            }
-            finally {
-                if (modelGeneration == modelEpoch) mutableState.value = state.value.copy(modelsLoading = false)
-            }
-        }
-    }
+
     fun refresh() = refresh(preserveRuntime = false, refreshInfo = false)
 
     /**
@@ -361,7 +340,16 @@ internal class RemoteViewModel(
     }
     private fun refresh(preserveRuntime: Boolean, refreshInfo: Boolean) {
         if (!visible || state.value.restoring || state.value.addingDevice) return
-        if (state.value.isDraft) return deviceDirectory.observeDesktop(state.value.deviceId)
+        if (state.value.isDraft) {
+            val draft = state.value
+            val id = draft.deviceId ?: return
+            deviceDirectory.observeDesktop(id)
+            if ((!draft.selectedAdapter.legacy || draft.models.isEmpty()) &&
+                draft.devices.any { it.id == id && it.status == RemoteDeviceStatus.CONNECTED }) {
+                clientFor(draft)?.let { catalogs.load(id, it) }
+            }
+            return
+        }
         invalidateReads(preserveRuntime)
         val id = state.value.deviceId
         if (id == null) {
@@ -378,12 +366,17 @@ internal class RemoteViewModel(
         if (refreshInfo) deviceDirectory.refreshAdapters(id)
         val generation = epoch
         val session = state.value.session
+        if (session == null && state.value.terminalSources.size > 1) {
+            mutableState.value = state.value.copy(loading = !preserveRuntime)
+            startSessionStatusReads()
+            return
+        }
         val capabilities = state.value.capabilities
         if (!capabilities.history) {
             mutableState.value = state.value.copy(loading = false, sessions = emptyList(), failure = null)
             return
         }
-        if (!preserveRuntime || state.value.models.isEmpty()) loadModels(id, client)
+        if (!preserveRuntime || state.value.models.isEmpty()) catalogs.load(id, client)
         mutableState.value = state.value.copy(loading = !preserveRuntime)
         polling = viewModelScope.launch {
             var consecutiveFailures = 0
@@ -513,7 +506,7 @@ internal class RemoteViewModel(
             if (generation != epoch) return
             val nodes = window.applyTo(state.value.nodes, opening = state.value.nodes.isEmpty() && !state.value.hydrationEnabled)
             val runtime = page.runtime?.takeUnless { it.compacting && (!controlReady || !state.value.withPageAccess(page.access).verifiedSessionAccess) }
-            val groups = projectRemoteTopology(nodes, runtime)
+            val groups = state.value.projectRemoteSnapshot(nodes, runtime)
             for (chunk in window.pages.asReversed()) hydration.accept(payloadOwner(owner), chunk, groups, live = false)
             if (generation != epoch) return
             // History hydration can suspend. Publish the grant and its runtime together,
@@ -579,7 +572,7 @@ internal class RemoteViewModel(
     suspend fun observeAgentStatuses(owner: String, ids: List<String>) =
         watchRemoteAgentStatuses(mutableState, owner, ids, ::clientFor)
     fun observeSessions(deviceId: String, ids: List<String>) {
-        if (state.value.deviceId != deviceId || state.value.session != null) return
+        if (state.value.deviceId != deviceId || state.value.session != null || state.value.terminalSources.size > 1) return
         val allowed = state.value.sessions.map { it.id }.toSet()
         val next = ids.distinct().filter { it in allowed }.take(12)
         if (next == visibleSessions && statusPolling?.isActive == true) return
@@ -592,6 +585,16 @@ internal class RemoteViewModel(
         if (!visible || snapshot.session != null || snapshot.addingDevice) return
         val address = snapshot.deviceId ?: return
         if (snapshot.devices.firstOrNull { it.id == address }?.status != RemoteDeviceStatus.CONNECTED) return
+        if (snapshot.terminalSources.size > 1) {
+            val base = clients[address] ?: return
+            val selected = selectionEpoch
+            statusPolling = viewModelScope.launch {
+                watchTerminalSections(base, mutableState,
+                    { isActive && visible && selected == selectionEpoch && clients[address] === base },
+                    { trace("session_status_failed", it, notify = false) })
+            }
+            return
+        }
         if (!snapshot.canRead) return
         val client = clientFor(snapshot) ?: return
         deviceDirectory.observeDesktop(address)
@@ -599,27 +602,9 @@ internal class RemoteViewModel(
         if (ids.isEmpty()) return
         val selected = selectionEpoch
         statusPolling = viewModelScope.launch {
-            while (isActive && visible && selected == selectionEpoch) {
-                // The list already supplied exact status. Refresh that same page only after the interval.
-                delay(3000)
-                try {
-                    val cursors = state.value.sessions.filter { it.id in ids }.map { it.listCursor }.distinct()
-                    for (cursor in cursors) {
-                        val page = client.sessions(cursor)
-                        if (selected != selectionEpoch || !sameConnection(address, client) || !visible) return@launch
-                        mutableState.value = state.value.copy(
-                            sessions = state.value.sessions.replaceCatalogPage(cursor, page),
-                            sessionStatuses = state.value.mergeListedSessionStatuses(address, page),
-                        )
-                    }
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (error: Exception) {
-                    if (selected != selectionEpoch) return@launch
-                    trace("session_status_failed", error)
-                    // A failed read does not erase the last confirmed presentation.
-                    if (error is FiloHttpException && error.status in setOf(401, 403, 404, 501)) return@launch
-                }
-            }
+            watchVisibleSessionPages(address, ids, client, mutableState,
+                { isActive && visible && selected == selectionEpoch && sameConnection(address, client) },
+                { trace("session_status_failed", it) })
         }
     }
     fun newSession() {
@@ -661,6 +646,7 @@ internal class RemoteViewModel(
         }
     }
     fun updateComposer(owner: String, change: RemoteSettings) = settingsMutation.updateComposer(owner, change)
+    suspend fun composerPreview(owner: String, model: String) = settingsMutation.composerPreview(owner, model)
     suspend fun composerTools(owner: String, model: String) = settingsMutation.composerTools(owner, model)
     fun setThinkingEnabled(enabled: Boolean) = settingsMutation.setThinkingEnabled(enabled)
     fun setThinkingLevel(effort: String) = settingsMutation.setThinkingLevel(effort)
@@ -677,6 +663,14 @@ internal class RemoteViewModel(
         if (!snapshot.canStop || snapshot.runtime?.isRunning != true || settingsMutation.hasConflict(snapshot)) return
         val turn = snapshot.runtime.activeTurnId ?: return
         controls.run(stoppingTurnId = turn) { client -> client.stop(session.id, turn) }
+    }
+    fun renameCurrent(owner: String, name: String) = controls.renameCurrent(owner, name) {
+        sessionCaches.put(it.deviceId, it.selectedAdapter.id, it.sessions, it.sessionCursor)
+    }
+    fun renameTerminal(row: RemoteSession, name: String) {
+        if (row.terminalRoute == null || state.value.session != null || state.value.controlling) return
+        mutableState.value = state.value.forCatalogRow(row) ?: return
+        renameSession(row.id, name)
     }
     fun renameSession(id: String, name: String) {
         val snapshot = state.value
@@ -751,9 +745,7 @@ internal class RemoteViewModel(
     private suspend fun cachePage(owner: String, page: RemoteConversationPage, live: Boolean): RemoteConversationPage {
         require(page.nodes.map { it.id } == page.messages.map { it.id }) { "Filo page metadata is missing" }
         hydration.accept(owner, page, emptyList(), live)
-        // Retain only topology here; body retention stays in the bounded LRU.
-        return page.copy(messages = emptyList(), displayBytes = page.messages.sumOf { 2L * (it.text.length +
-            (it.activity?.arguments?.length ?: 0) + (it.activity?.result?.length ?: 0)) }, nodes = page.nodes.map { it.copy(pageCursor = page.pageCursor) })
+        return page.topologyOnly(codex = state.value.selectedAdapter.family == "codex")
     }
     private suspend fun prependPage(client: FiloClient, session: String, generation: Long, cursor: String) {
         val owner = state.value.owner ?: return
@@ -766,7 +758,7 @@ internal class RemoteViewModel(
         historyMutation.withLock {
             if (generation != epoch || state.value.historyCursor != cursor) return
             val nodes = admitRemoteNodes(state.value.nodes, page.nodes, older = true)
-            val groups = projectRemoteTopology(nodes, state.value.runtime)
+            val groups = state.value.projectRemoteSnapshot(nodes, state.value.runtime)
             hydration.accept(payload, page, groups, live = false)
             if (generation != epoch) return
             mutableState.value = state.value.copy(nodes = nodes, messageGroups = groups,

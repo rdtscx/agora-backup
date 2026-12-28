@@ -9,8 +9,10 @@ internal enum class RemoteSource(val id: String, val family: String, val origin:
     CLAUDE_DESKTOP("claude-desktop", "claude", "desktop", true),
     AGORA("agora-desktop", "agora", "desktop"),
     OPENCODE("opencode", "opencode", "cli"),
+    OPENCODE_ADMIN("opencode-admin", "opencode", "cli", catalog = 2),
     DEEPSEEK("deepseek-harness", "deepseek", "cli"),
     OPENCODE_DESKTOP("opencode-desktop", "opencode", "desktop", catalog = 2),
+    DEEPSEEK_SERVICE("deepseek-service", "deepseek", "service", catalog = 2),
     DEEPSEEK_DESKTOP("deepseek-desktop", "deepseek", "desktop", catalog = 2),
     ANTIGRAVITY_DESKTOP("antigravity-desktop", "antigravity", "desktop", catalog = 2),
     ANTIGRAVITY_CLI("antigravity-cli", "antigravity", "cli", catalog = 2);
@@ -48,6 +50,7 @@ internal data class RemoteCapabilities(
     val lazyMessages: Boolean = false, val historyMode: String = "bounded",
     val codexControls: Boolean = false,
     val controls: RemoteControls? = null,
+    val permissionCatalog: RemotePermissionCatalog? = null,
 ) {
     // Only original sources have compatibility grants from before explicit controls.
     fun controlsFor(id: String): RemoteControls {
@@ -62,6 +65,7 @@ internal data class RemoteCapabilities(
             controls == null && other.controls == null -> null
             else -> controls?.intersect(other.controls ?: RemoteControls()) ?: RemoteControls()
         },
+        permissionCatalog = permissionCatalog?.intersect(other.permissionCatalog) ?: other.permissionCatalog,
         codexControls = codexControls && other.codexControls,
         create = create && other.create, history = history && other.history, live = live && other.live,
         idleSend = idleSend && other.idleSend,

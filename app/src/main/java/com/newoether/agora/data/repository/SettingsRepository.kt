@@ -40,6 +40,9 @@ import com.newoether.agora.util.Constants
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import com.newoether.agora.data.generationRetries
+import com.newoether.agora.data.providerCertificates
+import com.newoether.agora.data.resolvedWebSearchKeys
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -48,15 +51,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * Repository wrapping DataStore-backed SettingsManager.
- *
- * Exposes every setting as a hot, eagerly-shared [StateFlow] (so the UI can
- * `collectAsState` and callers can read `.value` synchronously), plus the
- * setters and atomic batch mutations. This is the single shared owner of the
- * app settings surface; `ChatViewModel` and the settings pages both consume it
- * instead of re-exposing each setting individually.
- *
- * StateFlow initial values match the previous `ChatViewModel.stateIn` defaults.
+ * Shared settings owner for ChatViewModel and Settings. Eager state flows support both
+ * synchronous snapshots and Compose observation. Cold callers await initial publication.
  */
 class SettingsRepository(
     internal val settingsManager: SettingsManager,
@@ -68,12 +64,7 @@ class SettingsRepository(
     private val conversationSettingsState = ConversationSettingsState()
     private val conversationSettingsWriteMutex = Mutex()
 
-    /**
-     * Suspends until every settings StateFlow has received its first on-disk DataStore value.
-     * Background workers must cross this barrier before reading `.value`; otherwise a cold-start
-     * alarm can briefly observe repository defaults (for example the sample model or empty custom
-     * providers) and permanently consume the scheduled occurrence with the wrong configuration.
-     */
+    /** Workers must await publication before consulting settings on a cold start. */
     suspend fun awaitInitialLoad() {
         publication.awaitInitialLoad()
     }
@@ -96,6 +87,7 @@ class SettingsRepository(
     /** Atomic creation from the full Provider editor; registry upkeep goes through its createEditor. */
     internal suspend fun createProviderFromEditor(draft: ProviderEditorDraft) =
         settingsManager.providerEditorStore.create(draft)
+    internal val providerCertificates = publication.hot(settingsManager.providerCertificates, emptyMap())
     val availableModels: StateFlow<Map<String, List<String>>> = publication.hot(settingsManager.availableModels, emptyMap())
     val customModels: StateFlow<Set<String>> = publication.hot(settingsManager.customModels, emptySet())
     val enabledModels: StateFlow<Set<String>> = publication.hot(settingsManager.enabledModels, emptySet())
@@ -167,7 +159,7 @@ class SettingsRepository(
     val appLanguage: StateFlow<String> = publication.hot(settingsManager.appLanguage, "system")
     val webSearchEnabled: StateFlow<Boolean> = publication.hot(settingsManager.webSearchEnabled, false)
     val webSearchProvider: StateFlow<String> = publication.hot(settingsManager.webSearchProvider, "exa")
-    val webSearchApiKeys: StateFlow<Map<String, String>> = publication.hot(settingsManager.webSearchApiKeys, emptyMap())
+    val webSearchApiKeys: StateFlow<Map<String, String>> = publication.hot(settingsManager.resolvedWebSearchKeys, emptyMap())
     val webSearchNumResults: StateFlow<Int> = publication.hot(settingsManager.webSearchNumResults, 5)
     val webSearchBaseUrl: StateFlow<String> = publication.hot(settingsManager.webSearchBaseUrl, "")
     val imageQuality = publication.hot(settingsManager.imageQuality.settings, com.newoether.agora.data.ImageQualitySettings())
@@ -220,6 +212,7 @@ class SettingsRepository(
     val sandboxSharedStorageEnabled: StateFlow<Boolean> =
         sharedStorageFlow()
     val sandboxMirror = sandboxMirrorFlow()
+    val generationRetries = publication.hot(settingsManager.generationRetries, com.newoether.agora.api.GenerationRetries())
     val defaultTemperature: StateFlow<Float?> = publication.hot(settingsManager.defaultTemperature, null)
     val defaultMaxTokens: StateFlow<Int?> = publication.hot(settingsManager.defaultMaxTokens, null)
     val defaultTopP: StateFlow<Float?> = publication.hot(settingsManager.defaultTopP, null)
@@ -233,12 +226,13 @@ class SettingsRepository(
     val blurEffectsEnabled: StateFlow<Boolean> = publication.hot(settingsManager.blurEffectsEnabled, true)
     val reduceMotion: StateFlow<Boolean> = publication.hot(settingsManager.reduceMotion, false)
     val stickToBottom: StateFlow<Boolean> = publication.hot(settingsManager.stickToBottom, true)
-    val messageNavigation: StateFlow<Boolean> = publication.hot(settingsManager.messageNavigation, true)
+    val messageNavigation: StateFlow<Boolean> = publication.hot(settingsManager.messageNavigation, false)
     val parseInlineDollarMath: StateFlow<Boolean> = publication.hot(settingsManager.parseInlineDollarMath, false)
     val autoWrapCodeBlocks: StateFlow<Boolean> = publication.hot(settingsManager.autoWrapCodeBlocks, true)
     val fontScales = FontScaleSettings(settingsManager, scope, publication)
     val codeBlockFontSizeSp: StateFlow<Int> = codeBlockFontSizeSpFlow()
     val sidebarWidthDp: StateFlow<Int> = sidebarWidthDpFlow()
+    internal val notifications = NotificationSettings(settingsManager, scope, publication)
     val hapticsEnabled: StateFlow<Boolean> = publication.hot(settingsManager.hapticsEnabled, true)
     val detailedTokenUsage: StateFlow<Boolean> = publication.hot(settingsManager.detailedTokenUsage, false)
     val toolCallDisplayMode: StateFlow<String> = publication.hot(settingsManager.toolCallDisplayMode, ToolCallDisplayModes.DEFAULT)
@@ -503,6 +497,8 @@ class SettingsRepository(
     fun removeImageTranscriptionModel(model: String) = scope.launch { settingsManager.saveImageTranscriptionEnabledModels(imageTranscriptionEnabledModels.value - model) }
 
     // Shell devices
+    fun setShellDeviceEnabled(deviceId: String, enabled: Boolean, onResult: (Boolean) -> Unit) =
+        persistShellDeviceEnabled(deviceId, enabled, onResult)
     fun removeShellDevice(deviceId: String) = scope.launch { settingsManager.shellDeviceStore.remove(deviceId) }
     fun removeMcpServer(serverId: String) =
         scope.launch { settingsManager.saveMcpServers(mcpServers.value.filter { it.id != serverId }) }

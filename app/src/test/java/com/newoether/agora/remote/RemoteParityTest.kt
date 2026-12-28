@@ -42,6 +42,93 @@ class RemoteParityTest {
         assertEquals(reopened.map { it.stub.id }, projectRemoteTopology(paged, null).map { it.stub.id })
     }
 
+    @Test fun unfinishedCompactSettlesInPlaceOnlyWhenTheOwnerConfirmsTheTurnHasEnded() {
+        val running = marker.copy(compaction = "running")
+        val history = listOf(marker.copy(id = "completed-first"), before, running)
+        val first = projected(history, active).messageGroups.map { it.stub }
+        for (runtime in listOf(RemoteRuntime("idle", completedTurnId = "turn"), RemoteRuntime("idle"),
+            RemoteRuntime("active", activeTurnId = "next", completedTurnId = "turn"))) {
+            val settled = projected(history, runtime).messageGroups.map { it.stub }
+            assertEquals(first.map { it.id }, settled.map { it.id })
+            assertEquals(MessageStatus.SUCCESS, settled.first().status)
+            assertEquals(MessageStatus.ERROR, settled.last().status)
+            assertNull(settled.remoteLiveMessage(runtime))
+        }
+        for (runtime in listOf(null, active, RemoteRuntime("unknown"), RemoteRuntime("idle", compacting = true))) {
+            val rows = projected(history, runtime).messageGroups.map { it.stub }
+            assertEquals(MessageStatus.THINKING, rows.last().status)
+            assertEquals(first.last().id, rows.last().id)
+        }
+    }
+
+    @Test fun aStoppedManualCompactKeepsItsAnimationKeyWhenNativeHistoryDropsTheEmptyTurn() {
+        val earlier = before.copy(turnId = "earlier")
+        val rows = admitRemoteNodes(emptyList(), listOf(earlier))
+        val idle = RemoteRuntime("idle", completedTurnId = "turn")
+        for (items in listOf(listOf(earlier), listOf(earlier, marker.copy(compaction = "running")))) {
+            val live = projected(items, active)
+            val stopping = live.copy(stoppingOwner = live.owner, stoppingTurnId = "turn")
+            val result = stopping.projectRemoteSnapshot(rows, idle)
+            assertEquals(2, result.size)
+            assertEquals(live.messageGroups.last().stub.id, result.last().stub.id)
+            assertEquals(MessageStatus.ERROR, result.last().stub.status)
+            val reconnected = live.copy(messageGroups = result)
+            assertEquals(result, reconnected.projectRemoteSnapshot(rows, idle))
+            assertEquals(1, reconnected.projectRemoteSnapshot(rows, idle.copy(completedTurnId = "different")).size)
+            assertEquals(1, reconnected.projectRemoteSnapshot(listOf(earlier.copy(id = "branch")), idle).size)
+            assertEquals(1, live.projectRemoteSnapshot(rows, idle).size)
+            assertEquals(1, projected(listOf(earlier)).projectRemoteSnapshot(rows, idle).size)
+            val indexed = stopping.projectRemoteSnapshot(rows + marker, idle)
+            assertEquals(2, indexed.size)
+            assertEquals(MessageStatus.SUCCESS, indexed.last().stub.status)
+        }
+    }
+
+    @Test fun lateToolDuringNativeCompactionDoesNotCreateAPendingTwin() {
+        val compact = marker.copy(compaction = "running")
+        val late = before.copy(id = "late", activity = RemoteNodeActivity("tool", "completed"))
+        val pending = projected(listOf(before), active).messageGroups
+        val native = projected(listOf(before, compact), active).messageGroups
+        val packet = listOf(before, compact, late)
+        val groups = projected(packet, active).messageGroups
+        assertEquals(3, groups.size)
+        assertEquals(native.last().stub.id, groups.single { it.stub.isContextCompact() }.stub.id)
+        assertEquals(MessageStatus.THINKING, groups[1].stub.status)
+        assertEquals(MessageStatus.SUCCESS, groups.last().stub.status)
+        assertEquals(late.id, groups.last().nodes.single().id)
+        val live = groups.map { it.stub }.remoteLiveMessage(active)
+        assertEquals(groups[1].stub, live)
+        assertFalse(shouldShowStreamingTailIndicator(true, false, live))
+        assertNotEquals(pending.last().stub.id, groups[1].stub.id)
+        val idle = projected(listOf(before, marker, late)).messageGroups
+        assertEquals(groups.map { it.stub.id }, idle.map { it.stub.id })
+        assertEquals(MessageStatus.SUCCESS, idle[1].stub.status)
+        val scroll = ScrollRequestCoordinator()
+        scroll.followRemoteCompact(projected(packet.dropLast(1), active), projected(packet, active))
+        assertNull(scroll.request.value)
+    }
+
+    @Test fun onlyRunningCompactionFromTheCurrentTurnCanReplaceGatewayProgress() {
+        val late = before.copy(id = "late", activity = RemoteNodeActivity("tool", "completed"))
+        for (other in listOf(marker, marker.copy(compaction = "running", turnId = "old"))) {
+            val groups = projected(listOf(other, late), active).messageGroups
+            assertEquals(3, groups.size)
+            val rows = groups.map { it.stub }
+            assertEquals(rows.last(), rows.remoteLiveMessage(active))
+            assertTrue(rows.last().isContextCompact())
+            assertEquals("turn", rows.last().runId)
+            assertNotEquals(rows.first().id, rows.last().id)
+        }
+        val second = marker.copy(id = "c2", compaction = "running")
+        val packets = listOf(marker, before, second, late)
+        for (runtime in listOf(active, active.copy(activeTurnId = null))) {
+            val rows = projected(packets, runtime).messageGroups.map { it.stub }
+            assertEquals(4, rows.size)
+            assertEquals(rows[2], rows.remoteLiveMessage(runtime))
+            assertEquals(MessageStatus.SUCCESS, rows.first().status)
+        }
+    }
+
     @Test fun compactAloneOwnsLoadingEvenWhenThePreviousToolBodyIsStillCached() {
         val tool = before.copy(activity = RemoteNodeActivity("tool"))
         val ordinary = active.copy(compacting = false)
