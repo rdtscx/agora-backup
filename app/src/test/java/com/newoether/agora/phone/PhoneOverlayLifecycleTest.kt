@@ -45,7 +45,9 @@ class PhoneOverlayLifecycleTest {
     private val control = ComposeView(context)
     private val effect = ComposeView(context)
     private val params = WindowManager.LayoutParams().apply { alpha = 1f }
-    private val window = PhoneControlWindow(control, params, manager, operationAlpha = 1f)
+    private val card = ComposeView(context)
+    private val cardParams = WindowManager.LayoutParams()
+    private val window = PhoneControlWindow(control, params, manager, card, cardParams)
     private val overlay = PhoneOverlay(context, runtime, 1)
     private var writes = 0
     private var removals = 0
@@ -57,7 +59,7 @@ class PhoneOverlayLifecycleTest {
         every { manager.updateViewLayout(any(), any()) } answers { writes++ }
         every { manager.removeViewImmediate(any()) } answers { removals++ }
         mapOf("manager" to manager, "control" to control, "effect" to effect,
-            "controlParams" to params, "controlWindow" to window).forEach { (name, value) ->
+            "question" to card, "questionParams" to cardParams, "controlWindow" to window).forEach { (name, value) ->
             PhoneOverlay::class.java.getDeclaredField(name).apply { isAccessible = true }.set(overlay, value)
         }
     }
@@ -86,7 +88,11 @@ class PhoneOverlayLifecycleTest {
         try {
             actual.show("root")
             runCurrent()
-            assertEquals(2, attached.size)
+            assertEquals(3, attached.size)
+            attached.drop(1).forEach {
+                assertEquals(WindowManager.LayoutParams.WRAP_CONTENT, it.width)
+                assertEquals(WindowManager.LayoutParams.WRAP_CONTENT, it.height)
+            }
             attached.forEach { params ->
                 assertTrue(params.flags and WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED != 0)
                 assertTrue(params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
@@ -123,17 +129,18 @@ class PhoneOverlayLifecycleTest {
             frames()
             val background = PhoneOverlay::class.java.getDeclaredField("controlWindow")
                 .apply { isAccessible = true }.get(actual) as PhoneControlWindow
-            val phoneParams = PhoneOverlay::class.java.getDeclaredField("controlParams")
-                .apply { isAccessible = true }.get(actual) as WindowManager.LayoutParams
             assertFalse(background.touchable)
-            assertTrue(phoneParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
-            assertTrue("background question restored opaque alpha=${phoneParams.alpha}", phoneParams.alpha < 1f)
+            for (name in listOf("control", "question")) {
+                val view = PhoneOverlay::class.java.getDeclaredField(name)
+                    .apply { isAccessible = true }.get(actual) as View
+                assertEquals(View.INVISIBLE, view.visibility)
+            }
         } finally {
             actual.remove()
         }
     }
 
-    @Test fun hideImmediatelyClosesInputButRetainsBothViewsForTheExit() = runTest(dispatcher) {
+    @Test fun hideImmediatelyClosesInputButRetainsAllViewsForTheExit() = runTest(dispatcher) {
         val exiting = launch { overlay.hide() }
         runCurrent()
         assertFalse(overlay.visible.value)
@@ -158,7 +165,7 @@ class PhoneOverlayLifecycleTest {
         advanceTimeBy(1)
         runCurrent()
         assertTrue(exiting.isCompleted)
-        assertEquals(2, removals)
+        assertEquals(3, removals)
     }
 
     @Test fun hideRejectsAnAdmissionWaitingForAQuestion() = runTest(dispatcher) {
@@ -173,7 +180,7 @@ class PhoneOverlayLifecycleTest {
         advanceTimeBy(280)
         runCurrent()
         exiting.join()
-        assertEquals(2, removals)
+        assertEquals(3, removals)
     }
 
     private fun frames(millis: Long = 320) {
@@ -181,6 +188,46 @@ class PhoneOverlayLifecycleTest {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
             dispatcher.scheduler.runCurrent()
         }
+    }
+
+    @Test fun coveredTapRestoresBeforeItsScreenshotAndBothFadesAreVisible() = runTest(dispatcher) {
+        control.layout(0, 0, 200, 60)
+        overlay.beforeOperation()
+        var injected = false
+        val gesture = async {
+            overlay.gesture(12, 20) {
+                assertEquals(View.INVISIBLE, control.visibility)
+                assertEquals(1f, params.alpha)
+                injected = true
+            }
+        }
+        runCurrent()
+        frames(32)
+        assertFalse(gesture.isCompleted)
+        frames(64)
+        gesture.await()
+        assertTrue(injected)
+        assertEquals(View.VISIBLE, control.visibility)
+        assertEquals(1f, params.alpha)
+        val screenshot = async {
+            overlay.capture {
+                assertEquals(0f, params.alpha)
+                assertFalse(window.touchable)
+                android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888)
+            }
+        }
+        runCurrent()
+        frames(80)
+        assertEquals(View.VISIBLE, control.visibility)
+        assertTrue(params.alpha > 0f && params.alpha < 1f)
+        frames(160)
+        screenshot.await().recycle()
+        frames(48)
+        assertEquals(View.VISIBLE, control.visibility)
+        assertTrue(params.alpha > 0f && params.alpha < 1f)
+        overlay.afterOperation()
+        frames()
+        assertEquals(1f, params.alpha)
     }
 
     @Test fun captureRunsOnlyAtZeroAlphaAfterFramesAndRestoresAfterFailure() = runTest(dispatcher) {
@@ -279,12 +326,12 @@ class PhoneOverlayLifecycleTest {
         runCurrent()
         overlay.remove()
         val writesAfterRemove = writes
-        assertEquals(2, removals)
+        assertEquals(3, removals)
         advanceTimeBy(280)
         runCurrent()
         exiting.join()
         overlay.remove()
         assertEquals(writesAfterRemove, writes)
-        assertEquals(2, removals)
+        assertEquals(3, removals)
     }
 }

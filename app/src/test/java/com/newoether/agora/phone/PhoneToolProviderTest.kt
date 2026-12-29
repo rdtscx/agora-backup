@@ -25,6 +25,8 @@ class PhoneToolProviderTest {
     private var probes = 0
     private var platformEffects = 0
     private var readiness: suspend () -> Boolean = { true }
+    private var gestureActive = false
+    private var beforeGesture: suspend () -> Unit = {}
     private var beforeOperation: suspend () -> Unit = {}
     private var statusUpdate: suspend (String?) -> Unit = {}
     private var releaseControl: suspend (Long) -> Boolean = { true }
@@ -75,7 +77,16 @@ class PhoneToolProviderTest {
                 afterCapture()
             }
         },
-        showControl = { platformEffects++ }, action = { _, _, _, _, _, _ -> platformEffects++ },
+        showControl = { platformEffects++ }, gesture = { _, _, _, _, _, _, inject ->
+            gestureActive = true
+            try {
+                beforeGesture()
+                platformEffects++
+                inject()
+            } finally {
+                gestureActive = false
+            }
+        },
         status = { platformEffects++; statusUpdate(it) },
         releaseControl = { releaseControl(it) },
         operating = { work ->
@@ -220,6 +231,41 @@ class PhoneToolProviderTest {
         readiness = { true }
         assertFalse(provider.executeOneShotResult("phone_app_list", "{}", context).isError)
     }
+    @Test fun losingRunWhileMovingOverlayPreventsGestureInjection() = runTest {
+        assertFalse(claim().isError)
+        val bounds = mockk<Rect>()
+        every { bounds.centerX() } returns 100
+        every { bounds.centerY() } returns 50
+        nodes = listOf(PhoneNode(0, bounds, "Target", "Button", true, false, false, false))
+        assertFalse(provider.executeOneShotResult("phone_ui_tree", "{}", context).isError)
+        beforeGesture = { accepted = false }
+        assertError("stale_identity", provider.executeOneShotResult("phone_tap", """{"node":0}""", context))
+        assertTrue(taps.isEmpty())
+        assertEquals(1, operationEnds)
+    }
+
+    @Test fun tapScreenshotsStartAfterGestureCleanupAndOnlyWhenRequested() = runTest {
+        assertFalse(claim().isError)
+        val bounds = mockk<Rect>()
+        every { bounds.centerX() } returns 90
+        every { bounds.centerY() } returns 30
+        nodes = listOf(PhoneNode(0, bounds, "Target", "Button", true, false, false, false))
+        assertFalse(provider.executeOneShotResult("phone_ui_tree", "{}", context).isError)
+        beforeCapture = {
+            assertFalse(gestureActive)
+            assertEquals(2, taps.size)
+            assertEquals(1, operationEnds)
+        }
+        assertFalse(provider.executeOneShotResult("phone_tap", """{"node":0}""", context).isError)
+        assertEquals(0, captureStarts)
+        val result = provider.executeOneShotResult("phone_tap", """{"node":0,"screenshot":true}""", context)
+        assertFalse(result.text, result.isError)
+        assertEquals(1, result.images.size)
+        assertEquals(1, captureStarts)
+        assertEquals(1, captureEnds)
+        assertEquals(2, operationEnds)
+    }
+
     @Test fun nodeTargetIgnoresOptionalCoordinatesForTapAndLongPress() = runTest {
         assertFalse(claim().isError)
         val bounds = mockk<Rect>()
