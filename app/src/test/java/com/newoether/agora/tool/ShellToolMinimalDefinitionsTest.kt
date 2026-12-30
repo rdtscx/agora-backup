@@ -1,7 +1,8 @@
 package com.newoether.agora.tool
 
+import com.newoether.agora.viewmodel.ShellGrant
+import com.newoether.agora.viewmodel.ToolAdmission
 import com.newoether.agora.api.ToolDefinition
-import com.newoether.agora.viewmodel.GenerationContext
 import com.newoether.agora.viewmodel.GenerationToolExecutor
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -16,10 +17,9 @@ class ShellToolMinimalDefinitionsTest {
     private fun context(
         shellEnabled: Boolean = true,
         webSearchEnabled: Boolean = true,
-    ) = GenerationContext(
-        shellEnabled = shellEnabled,
-        webSearchEnabled = webSearchEnabled,
-        sandboxEnabled = true,
+    ) = ToolAdmission(
+        web = WebSearchAccess(webSearchEnabled = webSearchEnabled),
+        shell = ShellGrant(shellEnabled = shellEnabled, sandboxEnabled = true),
     )
 
     private fun minimalExecutor() = GenerationToolExecutor.forTest(
@@ -56,7 +56,7 @@ class ShellToolMinimalDefinitionsTest {
 
     @Test
     fun `minimal shell schema omits durable-job and file families`() {
-        val names = ShellToolProvider().minimalDefinitions(context()).map { it.function.name }
+        val names = ShellToolProvider().minimalDefinitions(context().shellAccess).map { it.function.name }
 
         assertEquals(listOf("shell_list", "shell_exec", "file_view_image"), names)
     }

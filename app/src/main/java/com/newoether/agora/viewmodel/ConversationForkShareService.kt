@@ -5,7 +5,7 @@ import com.newoether.agora.data.local.MessageEntity
 import com.newoether.agora.data.local.RunEntity
 import com.newoether.agora.data.MessageAttachmentCloneSession
 import com.newoether.agora.data.repository.ConversationRepository
-import com.newoether.agora.data.repository.SettingsRepository
+import com.newoether.agora.data.repository.ConversationSettingsEditor
 import com.newoether.agora.data.repository.remapToolRoundReferences
 import com.newoether.agora.model.AttachmentMeta
 import com.newoether.agora.model.MessageSegment
@@ -29,9 +29,9 @@ import java.util.UUID
  * Synthetic tool/result rows stay in the forked Run graph even though the visible UI path omits
  * them. This preserves provider-valid history if the user continues chatting in the fork.
  */
-class ConversationForkShareService(
+class ConversationForkShareService internal constructor(
     private val conversations: ConversationRepository,
-    private val settings: SettingsRepository,
+    private val settings: ConversationSettingsEditor,
     private val attachmentRoot: File,
 ) {
     sealed interface ForkResult {
@@ -59,7 +59,7 @@ class ConversationForkShareService(
             ?: return ForkResult.Failure("Conversation not found")
         val sourceTopology = conversations.getMessageTopologySnapshot(conversationId)
         val allRuns = conversations.getRunsForConversationSnapshot(conversationId)
-        val selectedChildren = conversations.restoreBranchSelections(conversationId)
+        val selectedChildren = conversations.branchSelections.restoreBranchSelections(conversationId)
         val selection = resolveConversationBranchTopology(
             messages = sourceTopology,
             runs = allRuns,
@@ -204,8 +204,8 @@ class ConversationForkShareService(
             graphCommitted = true
             attachmentClones.commit()
             try {
-                settings.conversationSettings.value[conversationId]?.let { sourceSettings ->
-                    settings.setConversationSettings(newConversationId, sourceSettings)
+                settings.state.value[conversationId]?.let { sourceSettings ->
+                    settings.set(newConversationId, sourceSettings)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -278,7 +278,7 @@ class ConversationForkShareService(
         val branch = resolveConversationBranchTopology(
             messages = messages,
             runs = runs,
-            selectedChildren = conversations.restoreBranchSelections(conversationId),
+            selectedChildren = conversations.branchSelections.restoreBranchSelections(conversationId),
         ) ?: return null
         return ShareSnapshot(
             title = conversation.title,

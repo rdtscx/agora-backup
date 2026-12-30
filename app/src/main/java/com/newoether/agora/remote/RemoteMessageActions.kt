@@ -1,6 +1,7 @@
 package com.newoether.agora.remote
 
 import com.newoether.agora.model.MessageGenerationBoundaryResolver
+import com.newoether.agora.model.MessagePermissions
 import com.newoether.agora.viewmodel.BranchReplacementTransitionCoordinator
 import com.newoether.agora.viewmodel.BranchReplacementTransitionRequest
 import kotlinx.coroutines.flow.StateFlow
@@ -31,7 +32,7 @@ internal data class RemoteMessageActions(
         "next" -> branchIndex + 1 < branchCount
         "previous" -> branchIndex > 0
         else -> false
-    } && (action == "edit" || text == null)
+    } && revision.isNotBlank() && (action == "edit" || text == null)
 }
 
 @Serializable
@@ -40,13 +41,33 @@ internal data class RemoteMessageActionReceipt(
     val targetMessageId: String? = null,
 )
 
-internal fun RemoteMessageGroup.actionGrant(): RemoteMessageActions? {
+// The live desktop may supply position only. Keep it separate from grants,
+// including during an idle transition before the next page renews authority.
+internal fun RemoteMessageGroup.actionDescription(): RemoteMessageActions? {
     val last = nodes.lastOrNull() ?: return null
     return last.actions?.takeIf {
         it.messageId.isNotBlank() && it.messageId == (last.nativeId ?: last.id) &&
-            it.revision.isNotBlank() && it.revision.length <= 512 && it.branchIndex in 0 until it.branchCount &&
+            it.revision.length <= 512 && it.branchIndex in 0 until it.branchCount &&
+            (it.revision.isNotBlank() || it.revision.isEmpty() && it.branchCount > 1 &&
+                !it.edit && !it.regenerate && !it.delete && !it.fork && !it.forkConversation) &&
             (last.role == "assistant" || !(it.regenerate || it.fork)) && (last.role == "user" || !it.edit)
     }
+}
+
+internal fun RemoteMessageGroup.actionGrant(): RemoteMessageActions? =
+    actionDescription()?.takeIf { it.revision.isNotBlank() }
+
+internal val RemoteState.messageActionAccess: Boolean get() =
+    verifiedSessionAccess && !isDraft && controls.messageActions && capabilities.live &&
+        (selectedAdapter.source != RemoteSource.AGORA ||
+            selectedAdapter.verifiedSource == RemoteSource.AGORA && selectedAdapter.status == RemoteDeviceStatus.CONNECTED &&
+                devices.any { it.id == deviceId && it.status == RemoteDeviceStatus.CONNECTED })
+
+internal val RemoteState.messageActionsIdle: Boolean get() {
+    val current = runtime ?: return false
+    return !isStopping && !current.compacting && current.activeTurnId.isNullOrBlank() &&
+        (current.status == "idle" || current.status == "ready") &&
+        attempts[owner]?.delivery !in setOf(RemoteDelivery.SUBMITTING, RemoteDelivery.ACCEPTED, RemoteDelivery.UNKNOWN)
 }
 
 internal fun RemoteState.admitsMessageAction(owner: String, rowId: String, grant: RemoteMessageActions): Boolean =
@@ -54,9 +75,61 @@ internal fun RemoteState.admitsMessageAction(owner: String, rowId: String, grant
 
 // During the fade, our own pending control is already held. Recheck every native precondition.
 internal fun RemoteState.matchesMessageGrant(owner: String, rowId: String, grant: RemoteMessageActions): Boolean =
-    verifiedSessionAccess && !isDraft && accessOwner == owner && controls.messageActions && capabilities.live &&
-        runtime?.status in setOf("idle", "ready") && !isStopping &&
+    accessOwner == owner && messageActionAccess && messageActionsIdle &&
         messageGroups.singleOrNull { it.stub.id == rowId }?.actionGrant() == grant
+
+internal fun List<RemoteMessageGroup>.actionDescriptions() = buildMap<String, RemoteMessageActions> {
+    for (group in this@actionDescriptions) {
+        group.actionDescription()?.let { put(group.stub.id, it) }
+    }
+}
+
+/** Project and dispatch from one owner and revision. RemoteControl revalidates against live state. */
+internal class RemoteMessageActionBinding(
+    state: RemoteState,
+    private val descriptions: Map<String, RemoteMessageActions>,
+    private val dispatch: (String, String, RemoteMessageActions, String, String?, (Boolean) -> Unit) -> Boolean,
+) {
+    private val desktop = state.selectedAdapter.verifiedSource == RemoteSource.AGORA
+    val owner = state.accessOwner?.takeIf {
+        state.verifiedSessionAccess && !state.isDraft && (desktop || state.controls.messageActions)
+    }
+    private val access = owner != null && state.messageActionAccess
+    private val busy = state.controlling || state.controlPending || !state.messageActionsIdle
+
+    private fun grant(row: String) = descriptions[row]?.takeIf { access && it.revision.isNotBlank() }
+
+    fun permissions(row: String): MessagePermissions {
+        if (owner == null) return MessagePermissions.HistoryOnly
+        val grant = grant(row)
+        val position = descriptions[row]?.takeIf { desktop || it.revision.isNotBlank() }
+        return MessagePermissions(
+            revision = grant?.revision,
+            edit = grant?.edit == true,
+            regenerate = grant?.regenerate == true,
+            fork = grant?.fork == true,
+            delete = grant?.delete == true,
+            branchIndex = position?.branchIndex ?: 0,
+            branchCount = position?.branchCount ?: 1,
+            pending = busy || grant == null && (position?.branchCount ?: 1) > 1,
+            agoraDesktop = desktop,
+        )
+    }
+
+    fun edit(row: String, text: String, done: (Boolean) -> Unit) = submit(row, "edit", text, done)
+    fun switch(row: String, direction: Int) = submit(row, if (direction < 0) "previous" else "next")
+    fun regenerate(row: String) = submit(row, "regenerate")
+    fun delete(row: String, done: (Boolean) -> Unit) = submit(row, "delete", done = done)
+    fun forkGrant(row: String) = grant(row)?.takeIf { it.fork }
+    fun fork(row: String, expected: RemoteMessageActions, done: (Boolean) -> Unit) =
+        forkGrant(row) == expected && submit(row, "fork", done = done)
+
+    private fun submit(row: String, action: String, text: String? = null, done: (Boolean) -> Unit = {}): Boolean {
+        val current = owner ?: return false
+        val grant = grant(row) ?: return false
+        return !busy && grant.allows(action, text) && dispatch(current, row, grant, action, text, done)
+    }
+}
 
 internal fun BranchReplacementTransitionCoordinator.beginRemoteReplacement(
     snapshot: RemoteState, row: String, edit: Boolean,

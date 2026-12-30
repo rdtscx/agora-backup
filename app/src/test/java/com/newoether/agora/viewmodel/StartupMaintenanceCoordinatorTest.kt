@@ -17,13 +17,15 @@ class StartupMaintenanceCoordinatorTest {
     @Test
     fun updateCheckAtExactDailyBoundaryIsNotDue() = runTest {
         val fixture = Fixture(this, now = DAY_MS + 1L)
-        coEvery { fixture.settings.getAutoUpdateCheck() } returns true
-        coEvery { fixture.settings.getLastUpdateCheckTime() } returns 1L
+        coEvery { fixture.settings.application.getAutoUpdateCheck() } returns true
+        coEvery { fixture.settings.application.getLastUpdateCheckTime() } returns 1L
 
         fixture.coordinator.start()
         runCurrent()
 
-        coVerify(exactly = 0) { fixture.settings.saveLastUpdateCheckTime(any()) }
+        val application = fixture.settings.application
+        coVerify(exactly = 1) { application.getLastUpdateCheckTime() }
+        coVerify(exactly = 0) { application.saveLastUpdateCheckTime(any()) }
         assertTrue(fixture.checkedVersions.isEmpty())
         assertEquals(listOf("backup", "semantic"), fixture.events)
     }
@@ -32,9 +34,9 @@ class StartupMaintenanceCoordinatorTest {
     fun dueUpdatePersistsTimestampBeforeNetworkAndPublishesResult() = runTest {
         val fixture = Fixture(this, now = DAY_MS + 2L)
         val update = UpdateInfo("3.0", "https://example.invalid", "notes")
-        coEvery { fixture.settings.getAutoUpdateCheck() } returns true
-        coEvery { fixture.settings.getLastUpdateCheckTime() } returns 1L
-        coEvery { fixture.settings.saveLastUpdateCheckTime(DAY_MS + 2L) } answers {
+        coEvery { fixture.settings.application.getAutoUpdateCheck() } returns true
+        coEvery { fixture.settings.application.getLastUpdateCheckTime() } returns 1L
+        coEvery { fixture.settings.application.saveLastUpdateCheckTime(DAY_MS + 2L) } answers {
             fixture.events += "timestamp"
         }
         fixture.updateResult = update
@@ -74,7 +76,7 @@ class StartupMaintenanceCoordinatorTest {
         )
 
         init {
-            coEvery { settings.getAutoUpdateCheck() } returns false
+            coEvery { settings.application.getAutoUpdateCheck() } returns false
         }
     }
 

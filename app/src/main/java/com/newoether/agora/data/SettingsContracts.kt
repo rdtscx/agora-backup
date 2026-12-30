@@ -3,7 +3,6 @@ package com.newoether.agora.data
 import androidx.datastore.preferences.core.Preferences
 import com.newoether.agora.model.OpenAiServiceTiers
 import com.newoether.agora.util.Constants
-import com.newoether.agora.util.DebugLog
 import com.newoether.agora.util.SecretCrypto
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -17,7 +16,9 @@ data class ApiKeyEntry(
     val name: String,
     val key: String,
     val provider: String = Constants.PROVIDER_GOOGLE
-)
+) {
+    override fun toString() = "ApiKeyEntry(redacted)"
+}
 
 @Serializable
 enum class McpTransportType {
@@ -79,27 +80,6 @@ internal val WEB_SEARCH_PROVIDERS = setOf(
 internal fun normalizeWebSearchProvider(provider: String?): String =
     provider?.trim()?.lowercase()?.takeIf(WEB_SEARCH_PROVIDERS::contains) ?: "exa"
 
-internal fun decodeWebSearchApiKeys(preferences: Preferences, json: Json): Map<String, String> {
-    val raw = SecretCrypto.decrypt(preferences[WEB_SEARCH_API_KEYS_JSON] ?: "{}")
-    return try {
-        json.decodeFromString<Map<String, String>>(raw)
-    } catch (error: Exception) {
-        DebugLog.e("SettingsManager", "Failed to decode webSearchApiKeys", error)
-        emptyMap()
-    }
-}
-
-internal fun decodeConversationSettings(
-    preferences: Preferences,
-    json: Json,
-): Map<String, ConversationSettings> = try {
-    json.decodeFromString<Map<String, ConversationSettings>>(
-        preferences[CONVERSATION_SETTINGS_JSON] ?: "{}",
-    ).mapValues { (_, settings) -> settings.normalizedServiceTier() }
-} catch (_: Exception) {
-    emptyMap()
-}
-
 internal fun ConversationSettings.normalizedServiceTier(): ConversationSettings =
     if (openAiServiceTier == null) this
     else copy(openAiServiceTier = OpenAiServiceTiers.normalize(openAiServiceTier))
@@ -111,10 +91,8 @@ internal fun encryptShellDevices(devices: List<ShellDeviceConfig>, json: Json): 
     return stored
 }
 
-internal fun decodeEncryptedShellDevices(preferences: Preferences, json: Json): List<ShellDeviceConfig> {
-    val raw = SecretCrypto.decrypt(preferences[SHELL_DEVICES_JSON] ?: "[]")
-    return runCatching { json.decodeFromString<List<ShellDeviceConfig>>(raw) }.getOrDefault(emptyList())
-}
+internal fun decodeEncryptedShellDevices(preferences: Preferences, json: Json): List<ShellDeviceConfig> =
+    preferences.readShellDevices(json).orEmpty()
 
 @Serializable
 data class ConversationSettings(

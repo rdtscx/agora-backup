@@ -1,5 +1,6 @@
 package com.newoether.agora.service
 
+import com.newoether.agora.data.ProviderConnections
 import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
@@ -59,8 +60,8 @@ class EmbeddingCacheWorkerTest {
     fun setUp() {
         every { database.semanticIndexDao() } returns dao
         every { database.semanticMetadataDao() } returns metadata
-        every { settings.embeddingModels } returns flowOf(listOf(model))
-        every { settings.customProviders } returns flowOf(emptyList())
+        every { settings.search.embeddingModels } returns flowOf(listOf(model))
+        every { settings.modelPreferenceStore.customProviders } returns flowOf(emptyList())
         coEvery { dao.getLedger(model.id) } answers { ledger }
         coEvery { dao.getWorkCountThroughRevision(model.id, any()) } returns 0
         coEvery { dao.markCurrentAfterExactWork(model.id, any(), any()) } returns 0
@@ -214,7 +215,7 @@ class EmbeddingCacheWorkerTest {
     @Test
     fun unavailableProviderDoesNotCompleteRequiredEmbeddings() = runTest {
         rows = cachedRows(1).map { it.copy(embeddingId = null) }
-        every { settings.apiKeys } returns flowOf(emptyList())
+        coEvery { settings.providerCatalog.read() } returns ProviderConnections.Unavailable
         assertTrue(worker().cacheModel(model.id, database, settings) is Result.Failure)
         assertNull(indexedRevision)
         coVerify(exactly = 0) { dao.completeReconcile(any(), any(), any()) }

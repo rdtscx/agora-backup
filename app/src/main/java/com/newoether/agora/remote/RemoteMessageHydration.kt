@@ -24,6 +24,11 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.intellij.markdown.ast.ASTNode
 
+// Agora publishes one managed original per View Image via the indexed attachment route.
+// Other native tool previews use Filo's unindexed activity image route.
+private fun RemoteMessageNode.indexedToolImage(adapter: RemoteAdapter) =
+    adapter.source == RemoteSource.AGORA && activity?.type == "tool" && imageCount == 1
+
 /** Page bodies prime the original payload cache before their stable list positions are published. */
 internal class RemoteMessageHydration(
     private val state: StateFlow<RemoteState>,
@@ -35,7 +40,9 @@ internal class RemoteMessageHydration(
     projectionDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.Default,
 ) {
     private val cacheLock = Any()
-    private var cacheOwner: String? = null
+    // Object identity distinguishes two incarnations of the same saved address and session.
+    private class Lease(val owner: String)
+    private var cacheOwner: Lease? = null
     // Packet admission must not evict its own small rows through the ordinary 16-row viewport cap.
     private var cache = HydratedMessagePayloadLru(maxEntries = Int.MAX_VALUE, maxWeightBytes = maxRecordBytes)
     private val revisions = mutableMapOf<String, List<String>>()
@@ -47,34 +54,50 @@ internal class RemoteMessageHydration(
     private val projector = MessagePayloadProjector(projectionDispatcher)
     private data class Target(val group: RemoteMessageGroup, val runtime: RemoteRuntime?, val retry: Long)
 
-    private fun checkOwner(owner: String) {
-        if (state.value.payloadOwner != owner) throw CancellationException()
-        if (cacheOwner != owner) {
-            cacheOwner = owner
-            cache = HydratedMessagePayloadLru(maxEntries = Int.MAX_VALUE, maxWeightBytes = maxRecordBytes)
-            revisions.clear()
-            records.clear()
-            recordBytes = 0
-            previousRuntime = null
-            deltas = RemoteStreamDeltas()
-        }
+    private fun resetCache(lease: Lease?) {
+        cacheOwner = lease
+        cache = HydratedMessagePayloadLru(maxEntries = Int.MAX_VALUE, maxWeightBytes = maxRecordBytes)
+        revisions.clear()
+        records.clear()
+        recordBytes = 0
+        previousRuntime = null
+        deltas = RemoteStreamDeltas()
     }
+
+    fun forgetDevice(deviceId: String) = synchronized(cacheLock) {
+        if (cacheOwner?.owner?.startsWith("$deviceId/") == true) resetCache(null)
+    }
+
+    private fun admit(owner: String): Lease = synchronized(cacheLock) {
+        if (state.value.payloadOwner != owner) throw CancellationException()
+        cacheOwner?.takeIf { it.owner == owner } ?: Lease(owner).also(::resetCache)
+    }
+
+    private fun checkOwner(lease: Lease) = synchronized(cacheLock) {
+        if (cacheOwner !== lease || state.value.payloadOwner != lease.owner) throw CancellationException()
+    }
+
     private fun weight(message: RemoteMessage) = 256L + 2L * (message.text.length.toLong() +
+        (message.compactDetail?.length ?: 0) +
         (message.activity?.arguments?.length ?: 0) + (message.activity?.result?.length ?: 0) +
         (message.activity?.resultText?.length ?: 0) + (message.activity?.structuredResult?.length ?: 0) +
         (message.activity?.displayName?.length ?: 0) + (message.activity?.target?.length ?: 0)) +
         message.attachmentNames.sumOf { 32L + 2L * it.length } +
             32L * message.streamingTextDeltas.size + message.imageLinks.sumOf { 32L + 2L * it.length } +
         message.inlineImages.entries.sumOf { (link, image) -> 256L + 2L * (link.length + (image.attachment?.path?.length ?: 0)) }
+    internal val retainedRevisionCount: Int get() = synchronized(cacheLock) { revisions.size }
     internal val retainedRecordBytes: Long get() = synchronized(cacheLock) { recordBytes }
     internal val retainedPayloadBytes: Long get() = synchronized(cacheLock) { cache.totalWeightBytes }
+    /** Retire pending reads even when the same owner reopens before a response arrives.
+     * Completed records stay available at their original revision for the first layout. */
     fun resetStreaming() = synchronized(cacheLock) {
+        cacheOwner = cacheOwner?.let { Lease(it.owner) }
         previousRuntime = null
         deltas = RemoteStreamDeltas()
     }
 
-    private fun rememberRecords(owner: String, page: RemoteConversationPage, live: Boolean, preserveImages: Boolean = true) = synchronized(cacheLock) {
-        checkOwner(owner)
+    private fun rememberRecords(lease: Lease, page: RemoteConversationPage, live: Boolean, preserveImages: Boolean = true) = synchronized(cacheLock) {
+        checkOwner(lease)
         val messages = if (live) deltas.apply(if (previousRuntime == null) emptyList() else records.values.map { it.second },
             page.messages, previousRuntime, page.runtime)
             else page.messages
@@ -119,30 +142,43 @@ internal class RemoteMessageHydration(
         // A synchronous Compose read must never cancel, evict, or rebind another screen.
         if (state.value.payloadOwner != owner) return@synchronized null
         if (group.timeline.isEmpty()) return@synchronized group.stub
-        if (cacheOwner != owner) return@synchronized null
+        if (cacheOwner?.owner != owner) return@synchronized null
         cache[group.stub.id]?.takeIf { revisions[group.stub.id] == group.revision }
             ?.copy(status = group.stub.status, parentId = group.stub.parentId, displayPageId = group.stub.displayPageId)
     }
 
-    private fun remember(owner: String, group: RemoteMessageGroup, message: ChatMessage) = synchronized(cacheLock) {
-        checkOwner(owner)
+    private fun remember(lease: Lease, group: RemoteMessageGroup, message: ChatMessage) = synchronized(cacheLock) {
+        checkOwner(lease)
         cache.put(message)
-        revisions[group.stub.id] = group.revision
+        if (cache.contains(group.stub.id)) revisions[group.stub.id] = group.revision
+        else revisions.remove(group.stub.id)
+        // The LRU evicts by weight. Sweep only when stale IDs outnumber resident entries,
+        // keeping revision metadata proportional without a whole-cache scan on every insert.
+        if (revisions.size > cache.size * 2) revisions.keys.removeAll { !cache.contains(it) }
     }
 
-    private fun cachedRecords(owner: String, group: RemoteMessageGroup): List<RemoteMessage>? = synchronized(cacheLock) {
-        checkOwner(owner)
+    private fun cachedRecords(lease: Lease, group: RemoteMessageGroup): List<RemoteMessage>? = synchronized(cacheLock) {
+        checkOwner(lease)
         group.nodes.map { node ->
             records[node.id]?.takeIf { it.first == node.revision }?.second ?: return null
         }
     }
 
     private suspend fun project(owner: String, group: RemoteMessageGroup, messages: List<RemoteMessage>): ChatMessage {
+        val compact = group.nodes.singleOrNull()?.takeIf { it.compaction != null }
+        if (compact != null) {
+            val adapter = state.value.takeIf { it.payloadOwner == owner }?.selectedAdapter ?: throw CancellationException()
+            val body = messages.singleOrNull()
+            return if (adapter.verifiedSource == RemoteSource.AGORA && compact.hasCompactDetail &&
+                body?.id == compact.id && body.turnId == compact.turnId && body.role == "assistant" && body.text.isEmpty())
+                group.stub.copy(text = body.compactDetail.orEmpty()) else group.stub
+        }
         val message = projector.project {
             val details = group.nodes.zip(messages).filter { it.second.activity?.deferred == true }.associate { it.first.id to it.first.revision }
-            val imageKeys = group.nodes.filter { it.activity?.hasImage == true }.associate { it.id to it.revision }
             val display = group.displayMessages(messages)
             val adapter = state.value.takeIf { it.payloadOwner == owner }?.selectedAdapter ?: throw CancellationException()
+            val imageKeys = group.nodes.filter { it.activity?.hasImage == true || it.indexedToolImage(adapter) }
+                .associate { it.id to it.revision }
             val projected = projectRemoteMessages(display, adapterId = adapter.id, formatRetry = formatRetry).firstOrNull()
                 ?.copy(id = group.stub.id, parentId = group.stub.parentId, status = group.stub.status,
                     displayPageId = group.stub.displayPageId) ?: group.stub
@@ -198,21 +234,23 @@ internal class RemoteMessageHydration(
     }
 
     suspend fun accept(owner: String, page: RemoteConversationPage, groups: List<RemoteMessageGroup>, live: Boolean = true) {
+        val lease = admit(owner)
         val firstStream = synchronized(cacheLock) { live && previousRuntime == null }
-        rememberRecords(owner, page, live)
+        rememberRecords(lease, page, live)
         val ids = page.nodes.mapTo(HashSet()) { it.id }
         for (group in groups) {
             if (group.timeline.none { it.id in ids }) continue
             if (!firstStream && cachedMessage(owner, group) != null) continue
-            val body = cachedRecords(owner, group) ?: continue
+            val body = cachedRecords(lease, group) ?: continue
             val message = project(owner, group, body)
             currentCoroutineContext().ensureActive()
-            remember(owner, group, message)
+            remember(lease, group, message)
         }
     }
 
-    private suspend fun loadRecords(owner: String, group: RemoteMessageGroup): List<RemoteMessage> = slots.withPermit {
-        cachedRecords(owner, group)?.let { return@withPermit it }
+    private suspend fun loadRecords(lease: Lease, group: RemoteMessageGroup): List<RemoteMessage> = slots.withPermit {
+        val owner = lease.owner
+        cachedRecords(lease, group)?.let { return@withPermit it }
         // A native page bookmark returns a bounded body batch, never one HTTP call per message.
         var cursor = group.nodes.lastOrNull()?.pageCursor
         val visited = mutableSetOf<String?>()
@@ -222,7 +260,8 @@ internal class RemoteMessageHydration(
             currentCoroutineContext().ensureActive()
             if (state.value.payloadOwner != owner || !state.value.hydrationEnabled) throw CancellationException()
             require(visited.add(cursor)) { "Filo history cursor did not advance" }
-            val page = read(owner, cursor)
+            checkOwner(lease)
+            val page = try { read(owner, cursor) } finally { checkOwner(lease) }
             currentCoroutineContext().ensureActive()
             // Native history can change before its new topology reaches the phone. Never
             // present or share a replacement body under an earlier selection's revision.
@@ -232,7 +271,7 @@ internal class RemoteMessageHydration(
                 require(revisions[message.id] == revision) { "Filo message changed; reload history" }
                 found[message.id] = message
             }
-            rememberRecords(owner, page, live = false)
+            rememberRecords(lease, page, live = false)
             cursor = page.nextCursor
         } while (found.size != wanted.size && cursor != null)
         require(found.size == wanted.size) { "Filo page changed; reload history" }
@@ -244,16 +283,18 @@ internal class RemoteMessageHydration(
             if (target == null) { send(null); return@collectLatest }
             val group = target.group
             if (group.timeline.isEmpty()) { send(group.stub); return@collectLatest }
+            val lease = admit(owner)
             val cached = cachedMessage(owner, group)
             if (cached != null) send(cached)
             try {
-                val needsImages = group.nodes.any { it.imageCount > 0 } &&
+                val inlineCount = group.nodes.sumOf { if (it.activity?.type == "tool") 0 else it.imageCount }
+                val needsImages = inlineCount > 0 &&
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        (group.nodes.sumOf { it.imageCount } > cached?.markdownImages.orEmpty().size) ||
+                        (inlineCount > cached?.markdownImages.orEmpty().size) ||
                             cached?.markdownImages.orEmpty().values.any { it.attachment?.path?.let { path -> java.io.File(path).isFile } != true }
                     }
                 if (cached != null && !needsImages) return@collectLatest
-                val records = loadRecords(owner, group)
+                val records = loadRecords(lease, group)
                 val fresh = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     records.map { message -> message.copy(inlineImages = message.inlineImages.mapValues { (_, value) ->
                         value.takeIf { it.attachment?.path?.let { path -> java.io.File(path).isFile } == true }
@@ -262,13 +303,14 @@ internal class RemoteMessageHydration(
                 }
                 suspend fun publish() {
                     currentCoroutineContext().ensureActive()
+                    checkOwner(lease)
                     if (target(owner, id)?.group?.revision != group.revision) throw CancellationException()
                     val projected = project(owner, group, fresh)
                     currentCoroutineContext().ensureActive()
                     if (target(owner, id)?.group?.revision != group.revision) throw CancellationException()
-                    rememberRecords(owner, RemoteConversationPage(fresh.toList(), null, emptyList(), nodes = group.nodes),
+                    rememberRecords(lease, RemoteConversationPage(fresh.toList(), null, emptyList(), nodes = group.nodes),
                         live = false, preserveImages = false)
-                    remember(owner, group, projected)
+                    remember(lease, group, projected)
                     send(projected)
                 }
                 // Publish pending slots once, before waiting for any authenticated image bytes.
@@ -276,7 +318,7 @@ internal class RemoteMessageHydration(
                 if (image == null) return@collectLatest
                 for (position in fresh.indices) {
                     val message = fresh[position]
-                    if (message.imageLinks.isEmpty()) continue
+                    if (message.imageLinks.isEmpty() || message.activity?.type == "tool") continue
                     // Both record loaders return the native node order, even across wire pages.
                     val node = group.nodes[position]
                     check(node.id == message.id)
@@ -285,32 +327,51 @@ internal class RemoteMessageHydration(
                         if (inline[link]?.attachment != null) continue
                         val request = RemotePayloadRequest(node.id, node.revision, index,
                             link.takeIf { message.role == "assistant" })
+                        checkOwner(lease)
                         val attachment = try {
                             image(owner, request)
                         } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { failed(error); null }
+                        catch (error: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            checkOwner(lease)
+                            if (target(owner, id)?.group?.revision != group.revision) throw CancellationException()
+                            failed(error)
+                            null
+                        }
                         inline[link] = MarkdownImage(attachment, failed = attachment == null)
                         fresh[position] = message.copy(inlineImages = inline.toMap())
                         publish()
                     }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { failed(error); if (cached == null) send(null) }
+            catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                checkOwner(lease)
+                if (target(owner, id)?.group?.revision != group.revision) throw CancellationException()
+                failed(error)
+                if (cached == null) send(null)
+            }
         }
     }
 
     /** Only an expanded preview admits image bytes; topology and text observation never do. */
     suspend fun loadToolImage(owner: String, id: String, revision: String): com.newoether.agora.model.ToolImageAttachment {
-        fun validate() {
+        val lease = admit(owner)
+        fun validate(): RemotePayloadRequest {
+            checkOwner(lease)
             val snapshot = state.value
-            if (snapshot.payloadOwner != owner || !snapshot.hydrationEnabled || snapshot.messageGroups.none { group ->
-                group.nodes.any { it.id == id && it.revision == revision && it.activity?.hasImage == true }
-            }) throw CancellationException()
+            if (snapshot.payloadOwner != owner || !snapshot.hydrationEnabled) throw CancellationException()
+            val node = snapshot.messageGroups.firstNotNullOfOrNull { group ->
+                group.nodes.firstOrNull { it.id == id && it.revision == revision }
+            } ?: throw CancellationException()
+            val indexed = node.indexedToolImage(snapshot.selectedAdapter)
+            if (!indexed && node.activity?.hasImage != true) throw CancellationException()
+            return RemotePayloadRequest(id, revision, imageIndex = if (indexed) 0 else null)
         }
         currentCoroutineContext().ensureActive()
-        validate()
+        val request = validate()
         val attachment = try {
-            image?.invoke(owner, RemotePayloadRequest(id, revision))
+            image?.invoke(owner, request)
                 ?: throw java.io.IOException("Image storage is unavailable")
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) {
@@ -326,14 +387,35 @@ internal class RemoteMessageHydration(
 
     /** Original Search requests bounded batches without downloading image bytes. */
     suspend fun loadMessages(owner: String, ids: List<String>): List<ChatMessage> = buildList {
+        if (ids.isEmpty() || state.value.payloadOwner != owner) return@buildList
+        val lease = admit(owner)
         for (id in ids.distinct()) {
+            checkOwner(lease)
             val group = target(owner, id)?.group ?: continue
             val existing = cachedMessage(owner, group)
             if (existing != null) { add(existing); continue }
-            val message = project(owner, group, loadRecords(owner, group))
+            val message = project(owner, group, loadRecords(lease, group))
             currentCoroutineContext().ensureActive()
-            remember(owner, group, message)
+            if (target(owner, id)?.group?.revision != group.revision) throw CancellationException()
+            remember(lease, group, message)
             add(message)
         }
     }
+}
+
+internal suspend fun loadRemoteToolDetail(
+    state: StateFlow<RemoteState>, owner: String, segment: com.newoether.agora.model.MessageSegment,
+    selectionEpoch: () -> Long, clientFor: (RemoteState) -> FiloClient?,
+    sameSource: (RemoteState, FiloClient) -> Boolean,
+): com.newoether.agora.model.MessageSegment {
+    val snapshot = state.value
+    val id = requireNotNull(segment.toolCallId)
+    val revision = requireNotNull(segment.remoteDetailRevision)
+    require(snapshot.payloadOwner == owner && snapshot.nodes.any { it.id == id && it.revision == revision })
+    val selected = selectionEpoch()
+    val client = requireNotNull(clientFor(snapshot))
+    val activity = client.toolPayload(snapshot.session!!.id, id, revision)
+    if (selected != selectionEpoch() || !sameSource(snapshot, client) || state.value.payloadOwner != owner ||
+        state.value.nodes.none { it.id == id && it.revision == revision }) throw CancellationException()
+    return segment.withRemoteToolContent(activity).copy(remoteDetailRevision = null)
 }

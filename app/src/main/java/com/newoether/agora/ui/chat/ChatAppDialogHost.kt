@@ -10,7 +10,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.withFrameNanos
-import com.newoether.agora.data.CustomProviderConfig
+import com.newoether.agora.data.ConversationDeletionTarget
+import com.newoether.agora.ui.chat.bottombar.ComposerModelCatalog
 import com.newoether.agora.data.replaceCustomProviderIdsForDisplay
 import com.newoether.agora.ui.common.AgoraHaptics
 import com.newoether.agora.viewmodel.ChatViewModel
@@ -136,19 +137,12 @@ internal fun ChatAppDialogHost(
     state: ChatAppDialogState,
     viewModel: ChatViewModel,
     haptics: AgoraHaptics,
-    compactModel: String?,
-    selectedModel: String,
-    compactPrompt: String,
-    compactRetainCount: Int,
-    enabledModels: Set<String>,
-    modelAliases: Map<String, String>,
-    modelProviderNames: Map<String, Boolean>,
-    customProviders: List<CustomProviderConfig>,
-    isCompacting: Boolean,
-    preserveContext: Boolean = false,
+    models: ComposerModelCatalog,
 ) {
+    val selectedModel = models.selected
+    val customProviders = models.providers
     val promptEditorScope = rememberCoroutineScope()
-    val currentConversationId by viewModel.currentConversationId.collectAsState()
+    val currentConversationId by viewModel.selection.currentConversationId.collectAsState()
 
     state.renameConversationId?.let { id ->
         ChatRenameDialog(
@@ -158,7 +152,7 @@ internal fun ChatAppDialogHost(
                 customProviders,
             ),
             onSave = { newName ->
-                viewModel.renameConversation(id, newName)
+                viewModel.conversationCommands.renameConversation(id, newName)
                 state.dismissRename()
             },
             onDismiss = state::dismissRename,
@@ -166,8 +160,8 @@ internal fun ChatAppDialogHost(
     }
 
     state.deleteConversationId?.let { id ->
-        val deleteConversation = {
-            val accepted = viewModel.deleteConversation(id) { deleted ->
+        val deleteConversation = { target: ConversationDeletionTarget ->
+            val accepted = viewModel.conversationCommands.deleteLocalConversation(target) { deleted ->
                 if (deleted) {
                     state.completeDelete(id)
                     haptics.destructiveConfirmed()
@@ -179,19 +173,20 @@ internal fun ChatAppDialogHost(
         }
         ConversationDeleteDialog(
             id = id,
-            viewModel = viewModel,
+            commands = viewModel.peerCommands,
+            deletionTarget = viewModel::deletionTarget,
             onTrashed = {
                 state.completeDelete(id)
                 haptics.destructiveConfirmed()
             },
             phase = state.deleteConversationPhase,
-            onConfirm = {
+            onConfirm = { target ->
                 if (state.beginDelete(id)) {
                     promptEditorScope.launch {
                         // Keep the confirmation window blocking until the result arrives.
                         withFrameNanos { }
                         if (!state.isDeletePending(id)) return@launch
-                        deleteConversation()
+                        deleteConversation(target)
                     }
                 }
             },
@@ -212,16 +207,21 @@ internal fun ChatAppDialogHost(
     }
 
     if (state.manualCompactVisible) {
+        val isCompacting by viewModel.compactUi.isCompacting.collectAsState()
+        val compactModel by viewModel.settings.compaction.contextCompactModel.state.collectAsState()
+        val compactPreserveContext by viewModel.settings.compaction.contextCompactPreserveSystemPrompt.state.collectAsState()
+        val compactPrompt by viewModel.settings.compaction.contextCompactPrompt.state.collectAsState()
+        val compactRetainCount by viewModel.settings.compaction.contextCompactRetainCount.state.collectAsState()
         ChatManualCompactDialog(
-            initialModel = if (preserveContext) selectedModel else compactModel ?: selectedModel,
+            initialModel = if (compactPreserveContext) selectedModel else compactModel ?: selectedModel,
             initialPrompt = compactPrompt,
             initialRetainCount = compactRetainCount,
-            enabledModels = enabledModels,
-            modelAliases = modelAliases,
-            modelProviderNames = modelProviderNames,
+            enabledModels = models.enabled,
+            modelAliases = models.aliases,
+            modelProviderNames = models.showProviders,
             customProviders = customProviders,
             isCompacting = isCompacting,
-            preserveContext = preserveContext,
+            preserveContext = compactPreserveContext,
             onCompact = { model, prompt, retainCount ->
                 state.dismissManualCompact()
                 viewModel.compactUi.startManual(model, prompt, retainCount)

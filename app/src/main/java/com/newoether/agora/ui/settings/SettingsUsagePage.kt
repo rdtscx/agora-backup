@@ -31,11 +31,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cached
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Percent
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -77,11 +77,13 @@ import com.newoether.agora.data.UsageRecorder
 import com.newoether.agora.data.UsageShare
 import com.newoether.agora.data.UsageStats
 import com.newoether.agora.data.modelAliasDisplayName
+import com.newoether.agora.data.repository.ModelSettings
+import com.newoether.agora.data.repository.ProviderSettings
 import com.newoether.agora.ui.chat.bottombar.LegendRow
 import com.newoether.agora.ui.chat.bottombar.SegmentedBar
 import com.newoether.agora.ui.motion.LocalAgoraMotionPolicy
 import com.newoether.agora.util.horizontalEdgeFade
-import com.newoether.agora.viewmodel.ChatViewModel
+import com.newoether.agora.viewmodel.DataControlController
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.ZoneId
@@ -92,7 +94,6 @@ import java.time.temporal.TemporalAdjusters
 import java.time.temporal.WeekFields
 import java.util.Locale
 import kotlin.math.ceil
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 
 private enum class UsageMetric { TOKENS, REQUESTS }
@@ -102,18 +103,23 @@ private enum class UsageMetric { TOKENS, REQUESTS }
  * period's token cards and model breakdown.
  */
 @Composable
-fun SettingsUsagePage(viewModel: ChatViewModel, onBack: () -> Unit) {
-    val rows by viewModel.dataControl.usageRows.collectAsState()
-    val refreshing by viewModel.dataControl.usageRefreshing.collectAsState()
+internal fun SettingsUsagePage(
+    dataControl: DataControlController,
+    models: ModelSettings,
+    providers: ProviderSettings,
+    onBack: () -> Unit,
+) {
+    val rows by dataControl.usageRows.collectAsState()
+    val refreshing by dataControl.usageRefreshing.collectAsState()
     val revision by UsageRecorder.revision.collectAsState()
-    val aliases by viewModel.settings.modelAliases.collectAsState()
-    val customProviders by viewModel.settings.customProviders.collectAsState()
+    val aliases by models.aliases.collectAsState()
+    val customProviders by providers.customProviders.collectAsState()
 
     var metric by rememberSaveable { mutableStateOf(UsageMetric.TOKENS) }
     var period by rememberSaveable { mutableStateOf(UsagePeriod.WEEK) }
 
     // Entry and every ledger write while the page is open reload the rows.
-    LaunchedEffect(revision) { viewModel.dataControl.refreshUsage() }
+    LaunchedEffect(revision) { dataControl.refreshUsage() }
 
     val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
     val compact = remember(locale) { CompactDecimalFormat.getInstance(locale, CompactDecimalFormat.CompactStyle.SHORT) }
@@ -125,21 +131,7 @@ fun SettingsUsagePage(viewModel: ChatViewModel, onBack: () -> Unit) {
     val current = rows
     val overview = remember(current) { current?.let { UsageStats.overview(it, zone, today) } }
     val summary = remember(current, period) { current?.let { UsageStats.period(it, period, zone, today) } }
-    // Every ledger write reloads the rows, so showing the counting state for each fast reload made
-    // the figures blink. It appears only when a scan is slow, and then stays up long enough to read.
-    var countingVisible by remember { mutableStateOf(false) }
-    LaunchedEffect(refreshing) {
-        if (refreshing) {
-            delay(COUNTING_SHOW_DELAY_MS)
-            countingVisible = true
-        }
-    }
-    LaunchedEffect(countingVisible, refreshing) {
-        if (countingVisible && !refreshing) {
-            delay(COUNTING_MIN_VISIBLE_MS)
-            countingVisible = false
-        }
-    }
+    val countingVisible = rememberUsageCountingVisible(refreshing)
     val stale = countingVisible && current != null
     val staleAlpha = statsStaleAlpha(stale)
     val motion = LocalAgoraMotionPolicy.current
@@ -614,7 +606,7 @@ private fun UsageHeatmap(
     val previousMetric = remember(metric) { lastMetric }
     SideEffect { lastMetric = metric }
     val previousThresholds = remember(previousMetric, days) {
-        if (previousMetric == null) emptyList() else thresholdsOf(previousMetric)
+        thresholdsOf(previousMetric)
     }
     // A fresh animatable per metric starts on the outgoing ramp, so the first frame of a switch
     // cannot paint the target colours before the blend begins.
@@ -632,7 +624,7 @@ private fun UsageHeatmap(
     fun dotColor(day: UsageDay?): Color {
         val target = shade(level(valueOf(day, metric), thresholds))
         val from = previousMetric
-        if (from == null || from == metric) return target
+        if (from == metric) return target
         return lerp(shade(level(valueOf(day, from), previousThresholds)), target, blend.value)
     }
     val cell: Dp = 12.dp
@@ -645,7 +637,7 @@ private fun UsageHeatmap(
     // Waiting for the count to finish keeps the fade off a grid that still shows the previous
     // figures: the dots take their new colours only once the new numbers are in, then blend over.
     LaunchedEffect(metric, refreshing) {
-        val switched = previousMetric != null && previousMetric != metric
+        val switched = previousMetric != metric
         if (!switched || refreshing) return@LaunchedEffect
         if (motion.allowSpatialTransitions) {
             blend.animateTo(1f, tween(HEATMAP_METRIC_FADE_MS))
@@ -793,8 +785,6 @@ private const val BAR_CHART_VISIBLE_DAYS = 30
 private const val CHART_PERIOD_FADE_MS = 200
 private val BAR_CHART_BAR_GAP = 3.dp
 private val BAR_CHART_CORNER_RADIUS = 6.dp
-private const val COUNTING_SHOW_DELAY_MS = 200L
-private const val COUNTING_MIN_VISIBLE_MS = 400L
 private val HEATMAP_EDGE_MARGIN = 8.dp
 private const val MAX_SHARES = 6
 private val MONTH_LABEL_HEIGHT = 18.dp

@@ -10,14 +10,17 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 internal fun decodeSelectionMap(raw: String?): MutableMap<String?, String> =
+    decodeSelectionMapOrNull(raw) ?: mutableMapOf()
+
+internal fun decodeSelectionMapOrNull(raw: String?): MutableMap<String?, String>? =
     raw?.let {
         runCatching {
             Json.decodeFromString<Map<String, String>>(it)
                 .mapKeysTo(mutableMapOf()) { entry ->
                     if (entry.key == "null") null else entry.key
                 }
-        }.getOrDefault(mutableMapOf())
-    } ?: mutableMapOf()
+        }.getOrNull()
+    }
 
 internal fun encodeSelectionMap(selections: Map<String?, String>): String =
     Json.encodeToString(selections.mapKeys { it.key ?: "null" })
@@ -32,17 +35,18 @@ data class DrawerConversationRow(
 
 @Dao
 interface ChatDao :
+    RunBranchSelectionDao,
     SyncEditDao,
     ChatProviderIdentityDao,
     ChatContextCompactDao,
-    ChatProviderContextDao,
     ChatSearchDao,
     ChatMediaReferencesDao,
     ChatTodoDao,
     ChatSubagentDao,
-    NewChatPersistDao {
+    ConversationSettingsTransferDao,
+    ConversationDraftDao {
     // Navigation never reads branch payloads; selected-owner observation owns them.
-    @Query("SELECT id, title, systemPromptId, modelId, taskId, origin, graduated, hasUnreadGeneration, isPinned, NULL AS selectedBranchesJson, parentConversationId FROM conversations WHERE taskId IS NULL AND parentConversationId IS NULL AND $VISIBLE_CONVERSATION ORDER BY lastUpdated DESC")
+    @Query("SELECT id, title, systemPromptId, modelId, taskId, origin, graduated, hasUnreadGeneration, isPinned, NULL AS selectedBranchesJson, parentConversationId, createdAt FROM conversations WHERE taskId IS NULL AND parentConversationId IS NULL AND $VISIBLE_CONVERSATION ORDER BY lastUpdated DESC")
     fun getAllConversations(): Flow<List<ChatConversation>>
     @Query("SELECT id, title, hasUnreadGeneration, isPinned FROM conversations WHERE taskId IS NULL AND parentConversationId IS NULL AND $VISIBLE_CONVERSATION ORDER BY isPinned DESC, lastUpdated DESC, id LIMIT :limit")
     fun observeDrawerConversations(limit: Int): Flow<List<DrawerConversationRow>>
@@ -55,35 +59,17 @@ interface ChatDao :
     @Query("SELECT * FROM conversations WHERE id = :conversationId AND $VISIBLE_CONVERSATION")
     fun observeConversation(conversationId: String): Flow<ChatEntity?>
 
-    @Query("SELECT * FROM conversation_settings_transfer WHERE conversationId = :conversationId")
-    suspend fun getConversationSettingsTransfer(
-        conversationId: String,
-    ): ConversationSettingsTransferEntity?
-
-    @Query("SELECT * FROM conversation_settings_transfer ORDER BY conversationId")
-    suspend fun getPendingConversationSettingsTransfers(): List<ConversationSettingsTransferEntity>
-
     @Upsert
     suspend fun upsertConversationSettingsTransfer(entity: ConversationSettingsTransferEntity)
 
+    /** Native graph import supersedes any older per-conversation transfer in its write transaction. */
     @Query("DELETE FROM conversation_settings_transfer WHERE conversationId = :conversationId")
     suspend fun deleteConversationSettingsTransfer(conversationId: String): Int
-
-    @Query("SELECT * FROM conversation_settings_import_transfer WHERE id = 0")
-    suspend fun getConversationSettingsImportTransfer(): ConversationSettingsImportTransferEntity?
 
     @Upsert
     suspend fun upsertConversationSettingsImportTransfer(
         entity: ConversationSettingsImportTransferEntity,
     )
-
-    @Query(
-        """
-        DELETE FROM conversation_settings_import_transfer
-        WHERE id = 0 AND transferId = :transferId
-        """
-    )
-    suspend fun deleteConversationSettingsImportTransfer(transferId: String): Int
 
     @Query("SELECT * FROM messages WHERE id = :messageId")
     fun observeMessage(messageId: String): Flow<MessageEntity?>
@@ -128,6 +114,30 @@ interface ChatDao :
         upsertLoopRow(loop)
         touchConversationData(loop.conversationId, System.currentTimeMillis())
     }
+    @Transaction
+    suspend fun updateLoopTimerIfCurrent(
+        expected: LoopEntity,
+        active: Boolean,
+        revision: Long,
+        maxCycles: Int?,
+        nextFireAt: Long?,
+    ): Boolean {
+        val changed = updateLoopTimerRowIfCurrent(
+            conversationId = expected.conversationId,
+            expectedRevision = expected.revision,
+            expectedCycleCount = expected.cycleCount,
+            expectedIntervalMs = expected.intervalMs,
+            expectedMaxCycles = expected.maxCycles,
+            expectedNextFireAt = expected.nextFireAt,
+            active = active,
+            revision = revision,
+            maxCycles = maxCycles,
+            nextFireAt = nextFireAt,
+        ) == 1
+        if (changed) touchConversationData(expected.conversationId, System.currentTimeMillis())
+        return changed
+    }
+
     @Transaction
     suspend fun deactivateLoopIfUnchanged(
         conversationId: String,
@@ -218,11 +228,24 @@ interface ChatDao :
         newModelId: String?,
     ): Int
 
+    // A response can outlive its conversation. Verify the selected creation,
+    // ownership and source messages in the write itself, without loading bodies.
     @Query(
         """
         UPDATE conversations
-        SET title = :newTitle, dataChangedAt = :at
+        SET title = :newTitle, dataChangedAt = MAX(dataChangedAt + 1, :at)
         WHERE id = :conversationId AND title = :expectedTitle AND $VISIBLE_CONVERSATION
+          AND createdAt = :createdAt AND taskId IS :taskId AND parentConversationId IS :parentId
+          AND (:promptId IS NOT NULL OR :replyId IS NOT NULL)
+          AND (:promptId IS NULL OR EXISTS (
+              SELECT 1 FROM messages
+              WHERE id = :promptId AND conversationId = :conversationId AND participant = 'USER'
+          ))
+          AND (:replyId IS NULL OR EXISTS (
+              SELECT 1 FROM messages
+              WHERE id = :replyId AND conversationId = :conversationId
+                AND participant = 'MODEL' AND status = 'SUCCESS'
+          ))
         """
     )
     suspend fun updateConversationTitleIfUnchanged(
@@ -230,6 +253,11 @@ interface ChatDao :
         expectedTitle: String,
         newTitle: String,
         at: Long,
+        createdAt: Long,
+        taskId: String?,
+        parentId: String?,
+        promptId: String?,
+        replyId: String?,
     ): Int
 
     // Runs
@@ -683,34 +711,22 @@ interface ChatDao :
     @Query("SELECT e.* FROM embeddings e WHERE $CURRENT_EMBEDDING")
     suspend fun getAllEmbeddings(): List<EmbeddingEntity>
 
-    @Query("SELECT * FROM messages WHERE id IN (:ids)")
-    suspend fun getMessagesByIds(ids: List<String>): List<MessageEntity>
-
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND id IN (:ids)")
     fun observeMessagesByIds(conversationId: String, ids: List<String>): Flow<List<MessageEntity>>
-
-    @Query("""SELECT c.id AS conversationId,c.dataChangedAt AS backupAt,
-        coalesce(d.sharedAt,c.dataChangedAt) AS sharedAt FROM conversations c LEFT JOIN sync_draft_clock d
-        ON d.conversationId=c.id AND d.backupAt=c.dataChangedAt WHERE c.id=:id""")
-    suspend fun sharedClock(id: String): SyncDraftClock?
-
-    @Upsert
-    suspend fun saveDraftClock(clock: SyncDraftClock)
-
-    @Query("UPDATE conversations SET draftText = :text, draftAttachments = :attachments, dataChangedAt = :at WHERE id = :id")
-    suspend fun writeDraft(id: String, text: String, attachments: String?, at: Long)
-
-    @Transaction
-    suspend fun updateDraft(id: String, text: String, attachments: String?, at: Long) {
-        val clock = sharedClock(id) ?: return
-        val next = maxOf(at, clock.backupAt + 1)
-        writeDraft(id, text, attachments, next)
-        saveDraftClock(clock.copy(backupAt = next))
-    }
 
     // Bulk export/import
     @Query("SELECT * FROM conversations WHERE $VISIBLE_CONVERSATION")
     suspend fun getAllConversationsList(): List<ChatEntity>
+
+    @Query("SELECT COUNT(*) FROM conversations WHERE $VISIBLE_CONVERSATION")
+    suspend fun visibleConversationCount(): Int
+
+    /** An empty UI placeholder is not evidence that older user history survived. */
+    @Query("SELECT EXISTS(SELECT 1 FROM messages LIMIT 1)")
+    suspend fun hasBackupHistory(): Boolean
+
+    @Query("SELECT id FROM conversations WHERE $VISIBLE_CONVERSATION")
+    suspend fun visibleConversationIds(): List<String>
 
     /** Repairs derived Run-selection metadata without making the conversation look newly edited. */
     @Query(

@@ -1,5 +1,6 @@
 package com.newoether.agora.viewmodel
 
+import com.newoether.agora.data.ProviderRequestDefaults
 import com.newoether.agora.api.GenerationError
 import com.newoether.agora.api.LlmProvider
 import com.newoether.agora.api.ProviderConfig
@@ -9,6 +10,7 @@ import com.newoether.agora.data.local.ChatEntity
 import com.newoether.agora.data.local.MessageContextTopology
 import com.newoether.agora.data.local.MessageEntity
 import com.newoether.agora.data.repository.ConversationRepository
+import com.newoether.agora.data.repository.failOnMaintenance
 import com.newoether.agora.data.repository.SettingsRepository
 import com.newoether.agora.model.AttachmentItem
 import com.newoether.agora.model.AttachmentMeta
@@ -99,14 +101,15 @@ class ConversationTitleSnapshotTest {
         val user = message("user", text = "First input", role = Participant.USER)
         val model = message("answer", parent = user.id, text = "Stored answer")
         val valid = live(model, "Unrelated secret")
+        val streaming = requireNotNull(valid.streamingMessage)
         val candidates = listOf(
             valid.copy(conversationId = "other"),
             valid.copy(isGenerating = false),
-            valid.copy(streamingMessage = valid.streamingMessage!!.copy(id = "other-message")),
-            valid.copy(streamingMessage = valid.streamingMessage!!.copy(parentId = "other-parent")),
-            valid.copy(streamingMessage = valid.streamingMessage!!.copy(runId = "other-run")),
-            valid.copy(streamingMessage = valid.streamingMessage!!.copy(runSequence = 99L)),
-            valid.copy(streamingMessage = valid.streamingMessage!!.copy(participant = Participant.USER)),
+            valid.copy(streamingMessage = streaming.copy(id = "other-message")),
+            valid.copy(streamingMessage = streaming.copy(parentId = "other-parent")),
+            valid.copy(streamingMessage = streaming.copy(runId = "other-run")),
+            valid.copy(streamingMessage = streaming.copy(runSequence = 99L)),
+            valid.copy(streamingMessage = streaming.copy(participant = Participant.USER)),
         )
         for (snapshot in candidates) {
             val fixture = Fixture(listOf(user, model))
@@ -140,6 +143,7 @@ class ConversationTitleSnapshotTest {
         assertFalse(prompt.contains("Unselected"))
         assertFalse(prompt.contains("Later input"))
         assertFalse(prompt.contains("Off branch"))
+        coVerify(exactly = 1) { fixture.dao.getConversation("conversation") }
         coVerify(exactly = 1) { fixture.dao.getMessage(any()) }
         coVerify(exactly = 1) { fixture.dao.getMessage("user") }
         coVerify(exactly = 1) { fixture.dao.getMessageContextTopology("conversation") }
@@ -158,7 +162,7 @@ class ConversationTitleSnapshotTest {
         assertEquals(ConversationTitleGenerator.Result.Failure("Conversation has no usable text"), result)
         assertTrue(fixture.prompts.isEmpty())
         coVerify(exactly = 0) { fixture.settings.awaitInitialLoad() }
-        coVerify(exactly = 0) { fixture.dao.updateConversationTitleIfUnchanged(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { fixture.dao.updateConversationTitleIfUnchanged(any(), any(), any(), any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
@@ -301,7 +305,7 @@ class ConversationTitleSnapshotTest {
 
     private class Fixture(initialMessages: List<MessageEntity>) {
         val dao = mockk<ChatDao>(relaxed = true)
-        val repository = ConversationRepository(dao, database = null)
+        val repository = ConversationRepository(dao, database = null, scheduleMaintenance = failOnMaintenance)
         val settings = mockk<SettingsRepository>(relaxed = true)
         val registry = mockk<ProviderRegistry>(relaxed = true)
         val provider = mockk<LlmProvider>()
@@ -327,7 +331,7 @@ class ConversationTitleSnapshotTest {
                 val id = firstArg<String>()
                 messages.singleOrNull { it.id == id }
             }
-            coEvery { dao.updateConversationTitleIfUnchanged(any(), any(), any(), any()) } answers {
+            coEvery { dao.updateConversationTitleIfUnchanged(any(), any(), any(), any(), any(), any(), any(), any(), any()) } answers {
                 writeAttempts++
                 val current = header
                 if (current != null && current.title == secondArg<String>()) {
@@ -337,18 +341,21 @@ class ConversationTitleSnapshotTest {
                     0
                 }
             }
-            every { settings.titleGenerationModel } returns MutableStateFlow(null)
-            every { settings.providerCertificates } returns MutableStateFlow(emptyMap())
-            every { settings.generationRetries } returns MutableStateFlow(com.newoether.agora.api.GenerationRetries())
-            every { settings.titleGenerationPrompt } returns MutableStateFlow("Title prompt")
-            every { settings.anthropicCacheEnabled } returns MutableStateFlow(false)
-            every { settings.anthropicCacheTtl } returns MutableStateFlow("5m")
-            every { settings.customProviders } returns MutableStateFlow(emptyList())
-            every { registry.providerForModel(any()) } returns "Fake"
-            every { registry.canonicalModelId(any()) } answers { firstArg() }
-            every { registry.isConfigured(any(), any()) } returns true
-            every { registry.getInstanceOrNull("Fake") } returns provider
-            every { registry.getEffectiveBaseUrl(any()) } returns null
+            every { settings.titles.titleGenerationModel.state } returns MutableStateFlow(null)
+            val directory = mockk<ProviderDirectory>()
+            coEvery { registry.capture() } returns directory
+            every { directory.activeKey(any()) } returns ""
+            every { directory.userCaFor(any()) } returns null
+            every { directory.customProviders } answers { settings.providers.customProviders.value }
+            every { settings.generation.retries } returns MutableStateFlow(com.newoether.agora.api.GenerationRetries())
+            every { settings.titles.titleGenerationPrompt.state } returns MutableStateFlow("Title prompt")
+            every { directory.defaults } returns ProviderRequestDefaults(promptCache = false, cacheTtl = "5m")
+            every { settings.providers.customProviders } returns MutableStateFlow(emptyList())
+            every { directory.providerForModel(any()) } returns "Fake"
+            every { directory.canonicalModelId(any()) } answers { firstArg() }
+            every { directory.isConfigured(any()) } returns true
+            every { directory.instances } returns mapOf("Fake" to provider)
+            every { directory.getEffectiveBaseUrl(any()) } returns null
             every { provider.generateResponse(any(), any<ProviderConfig>()) } answers {
                 prompts += firstArg<List<ChatMessage>>().single().text
                 events

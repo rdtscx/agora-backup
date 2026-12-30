@@ -48,8 +48,9 @@ class SemanticIndexMutationSourceContractTest {
         val maintain = metadata.section("suspend fun maintainSemanticSource(",
             "suspend fun removeSemanticSource(")
         assertTrue(metadata.contains("@Transaction\n    suspend fun maintainSemanticSource("))
-        assertTrue(maintain.contains("previous?.sourceFingerprint != source.sourceFingerprint"))
-        assertTrue(maintain.contains("previous?.eligible != source.eligible"))
+        assertOrdered(maintain, "val changed = previous?.eligible != source.eligible ||",
+            "previous.sourceFingerprint != source.sourceFingerprint ||",
+            "previous.conversationId != source.conversationId")
         assertTrue(maintain.contains("val semanticChanged = changed && (previous?.eligible == true || source.eligible)"))
         assertOrdered(maintain, "getSemanticSource(source.messageId)",
             "if (semanticChanged)", "adjustSourceEmbeddingCounts(previous, -1)",
@@ -197,9 +198,10 @@ class SemanticIndexMutationSourceContractTest {
         ).substringBefore("if (memDecision != null && memDecision != ImportStrategy.SKIP) {")
         assertOrdered(
             conversations,
+            "val embeddings = settingsManager.search.embeddingCatalog.first()",
             "val semanticSnapshot = semanticModelSnapshot(",
-            "activeEmbeddingModelId.first()",
-            "embeddingModels.first()",
+            "activeModelId = embeddings.activeId",
+            "configuredModelIds = embeddings.models.map { it.id }",
             "conversationGraphImporter.importConversationGraph(",
             "semanticSnapshot = semanticSnapshot",
         )
@@ -227,9 +229,10 @@ class SemanticIndexMutationSourceContractTest {
         assertOrdered(
             provider,
             "settingsRepository.awaitInitialLoad()",
+            "val catalog = settingsRepository.search.embeddingCatalog.value",
             "semanticModelSnapshot(",
-            "activeEmbeddingModelId.value",
-            "embeddingModels.value.map { it.id }",
+            "activeModelId = catalog.activeId",
+            "configuredModelIds = catalog.models.map { it.id }",
         )
     }
 
@@ -266,10 +269,10 @@ class SemanticIndexMutationSourceContractTest {
             "private suspend fun emitUncachedReminder(",
             "// -- Embedding-model CRUD",
         )
-        assertOrdered(reminder, "val shouldNotify = EmbeddingCacheLocks.forModel(modelId).withLock",
-            "settings.embeddingModels.value.any { it.id == modelId }",
-            "ledgerState != SemanticIndexLedgerEntity.STATE_CURRENT", "if (shouldNotify) {", "emitSnackbar(")
-        assertTrue(reminder.contains("\n        }\n        if (shouldNotify) {"))
+        assertOrdered(reminder, "val target = EmbeddingCacheLocks.forModel(modelId).withLock",
+            "settings.search.modelEdits.current().active?.takeIf",
+            "ledgerState != SemanticIndexLedgerEntity.STATE_CURRENT", "if (target != null) {", "emitSnackbar(")
+        assertTrue(reminder.contains("\n        }\n        if (target != null) {"))
         assertFalse(reminder.contains("getEmbeddingCacheCounts("))
         assertFalse(reminder.contains("requestCacheCountRefresh("))
         assertFalse(reminder.contains("cachedByModel"))
@@ -280,7 +283,7 @@ class SemanticIndexMutationSourceContractTest {
         assertOrdered(
             manualCache,
             "EmbeddingCacheLocks.forModel(modelId).withLock",
-            "settings.embeddingModels.value.none { it.id == modelId }",
+            "settings.search.modelEdits.current().models.singleOrNull { it.id == modelId } != expected",
             "conversations.getOrAdmitSemanticLedgerState(modelId)",
             "scheduleCacheWork(modelId, manual = true)",
         )
@@ -291,13 +294,13 @@ class SemanticIndexMutationSourceContractTest {
         assertOrdered(
             admission,
             "EmbeddingCacheLocks.forModel(modelId).withLock",
-            "settings.embeddingModels.value.none { it.id == modelId }",
+            "settings.search.modelEdits.current().active?.id != modelId",
             "conversations.getOrAdmitSemanticLedgerState(modelId)",
             "scheduleCacheWork(modelId)",
         )
         val incremental = rag.section(
             "fun indexMessageForRag(",
-            "fun resolveEmbeddingApiKey(): String? {",
+            "internal fun resolveEmbeddingKeyForProviderExact(",
         )
         assertTrue(incremental.contains("scheduleCacheWork(modelId)"))
         assertFalse(incremental.contains("computeEmbedding"))
@@ -478,9 +481,9 @@ class SemanticIndexMutationSourceContractTest {
         assertOrdered(
             reconciliation,
             "val previousById =",
-            "val importedModelIds = settingsManager.embeddingModels.first()",
+            "val importedById = change.after.models.associateBy",
             "EmbeddingCacheLocks.forModel(modelId).withLock",
-            "val current = settingsManager.embeddingModels.first()",
+            "val current = settingsManager.search.embeddingModels.first()",
             "current == null ->",
             "database.deleteSemanticModel(modelId)",
             "embeddingModelSemanticsChanged(previous, current)",
@@ -493,11 +496,16 @@ class SemanticIndexMutationSourceContractTest {
         ).substringBefore("if (keysDecision != null && keysDecision != ImportStrategy.SKIP) {")
         assertOrdered(
             settingsImport,
-            "val previousEmbeddingModels = settingsManager.embeddingModels.first()",
             "PortableSettingsArchive.restoreFromJsonObject(",
-            "finally {",
+            "onEmbeddingChange = { change ->",
+            "reconcileImportedEmbeddingModels(change)",
+        )
+        val archive = source("app/src/main/java/com/newoether/agora/data/PortableSettingsArchive.kt")
+        assertOrdered(
+            archive,
             "withContext(NonCancellable)",
-            "reconcileImportedEmbeddingModels(previousEmbeddingModels)",
+            "sm.search.embeddings.restore(request, warnings)",
+            "onEmbeddingChange(it)",
         )
     }
 

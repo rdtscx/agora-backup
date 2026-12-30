@@ -10,7 +10,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,13 +19,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Label
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Label
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
@@ -45,10 +45,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
@@ -56,28 +57,31 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.newoether.agora.R
-import com.newoether.agora.ui.motion.LocalAgoraMotionPolicy
 import com.newoether.agora.data.McpServerConfig
 import com.newoether.agora.data.McpTransportType
-import com.newoether.agora.data.repository.setMcpToolsEnabled
+import com.newoether.agora.data.repository.McpSettings
 import com.newoether.agora.mcp.McpConnectionStatus
 import com.newoether.agora.mcp.McpServerSnapshot
-import com.newoether.agora.util.noOpBringIntoView
-import com.newoether.agora.viewmodel.ChatViewModel
-import java.util.UUID
+import com.newoether.agora.ui.common.LocalSnackbarMessage
 import com.newoether.agora.ui.components.AgoraDropdownMenu
 import com.newoether.agora.ui.components.AgoraDropdownMenuItem
 import com.newoether.agora.ui.components.SecretVisibilityToggle
 import com.newoether.agora.ui.components.rememberSecretVisible
 import com.newoether.agora.ui.components.rememberUnsavedChangesBack
 import com.newoether.agora.ui.components.secretVisualTransformation
+import com.newoether.agora.ui.motion.LocalAgoraMotionPolicy
+import com.newoether.agora.util.noOpBringIntoView
+import java.util.UUID
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
-private data class McpEditorRoute(
+private class McpEditorRoute(
     val initial: McpServerConfig,
     val isNew: Boolean,
 )
@@ -90,20 +94,30 @@ internal data class McpHeaderDraft(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsMcpPage(
-    viewModel: ChatViewModel,
+internal fun SettingsMcpPage(
+    mcp: McpSettings,
+    mcpServerSnapshots: StateFlow<Map<String, McpServerSnapshot>>,
+    refreshMcpServer: (String) -> Unit,
+    refreshMcpServersOnPageEntry: () -> Unit,
+    documentation: StateFlow<Boolean>,
     onBack: () -> Unit,
 ) {
-    val mcpToolsEnabled by viewModel.settings.mcpToolsEnabled.collectAsState()
-    val servers by viewModel.settings.mcpServers.collectAsState()
-    val snapshots by viewModel.mcpServerSnapshots.collectAsState()
-    val showDocFab by viewModel.settings.showDocumentationFab.collectAsState()
+    val emitSnackbar = LocalSnackbarMessage.current
+    val mcpToolsEnabled by mcp.enabled.state.collectAsState()
+    val servers by mcp.servers.collectAsState()
+    val snapshots by mcpServerSnapshots.collectAsState()
+    val showDocFab by documentation.collectAsState()
     var editorRoute by remember { mutableStateOf<McpEditorRoute?>(null) }
-    var deleteId by remember { mutableStateOf<String?>(null) }
+    var deleting by remember { mutableStateOf<McpServerConfig?>(null) }
+    val scope = rememberCoroutineScope()
+    val failure = stringResource(R.string.img_save_failed)
+    fun observe(edit: Deferred<Boolean>) {
+        scope.launch { if (!edit.await()) emitSnackbar(failure) }
+    }
 
     LaunchedEffect(mcpToolsEnabled) {
         if (mcpToolsEnabled) {
-            viewModel.refreshMcpServersOnPageEntry()
+            refreshMcpServersOnPageEntry()
         }
     }
 
@@ -119,20 +133,26 @@ fun SettingsMcpPage(
         if (route != null) {
             SettingsSecondaryPane {
                 val target = route.initial
+                var saving by remember(route) { mutableStateOf(false) }
                 McpServerEditor(
                     initial = target,
                     snapshot = snapshots[target.id],
                     isNew = route.isNew,
-                    onBack = { editorRoute = null },
+                    saving = saving,
+                    onBack = { if (editorRoute === route) editorRoute = null },
                     onSave = { saved ->
-                        if (route.isNew) {
-                            viewModel.settings.addMcpServer(saved)
-                        } else {
-                            viewModel.settings.updateMcpServer(saved)
+                        if (editorRoute === route && !saving) {
+                            saving = true
+                            val edit = mcp.save(target.takeUnless { route.isNew }, saved)
+                            scope.launch {
+                                val savedNow = edit.await()
+                                if (editorRoute !== route) return@launch
+                                saving = false
+                                if (savedNow) editorRoute = null else emitSnackbar(failure)
+                            }
                         }
-                        editorRoute = null
                     },
-                    onRefresh = { viewModel.refreshMcpServer(target.id) },
+                    onRefresh = { refreshMcpServer(target.id) },
                     showDocFab = showDocFab,
                 )
             }
@@ -163,169 +183,18 @@ fun SettingsMcpPage(
                                 modifier = Modifier.toggleable(
                                     value = mcpToolsEnabled,
                                     role = Role.Switch,
-                                    onValueChange = viewModel.settings::setMcpToolsEnabled,
+                                    onValueChange = mcp.enabled::set,
                                 ),
                             )
                         },
                     )
                     if (mcpToolsEnabled) {
-                        SettingsGroup(
-                            title = stringResource(R.string.mcp_servers),
-                        items = buildList {
-                            if (servers.isEmpty()) {
-                                add {
-                                    SettingsItem(
-                                        headlineContent = {
-                                            Text(
-                                                stringResource(R.string.mcp_no_servers),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        },
-                                        supportingContent = {
-                                            Text(stringResource(R.string.mcp_no_servers_desc))
-                                        },
-                                        leadingContent = {
-                                            Icon(
-                                                painter = painterResource(R.drawable.ic_mcp),
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        },
-                                    )
-                                }
-                            } else {
-                                servers.forEach { server ->
-                                    add {
-                                        val snapshot = snapshots[server.id]
-                                        var menuExpanded by remember(server.id) {
-                                            mutableStateOf(false)
-                                        }
-                                        SettingsItem(
-                                            headlineContent = {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                ) {
-                                                    Text(
-                                                        text = server.name.ifBlank { server.url },
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.weight(1f, fill = false),
-                                                    )
-                                                    Spacer(Modifier.width(8.dp))
-                                                    McpStatusDot(
-                                                        status = if (server.enabled) {
-                                                            snapshot?.status ?: McpConnectionStatus.IDLE
-                                                        } else {
-                                                            McpConnectionStatus.IDLE
-                                                        },
-                                                    )
-                                                }
-                                            },
-                                            supportingContent = {
-                                                Text(
-                                                    stringResource(
-                                                        R.string.mcp_tools_enabled,
-                                                        snapshot?.tools?.count { it.enabled } ?: 0,
-                                                    ),
-                                                )
-                                            },
-                                            leadingContent = {
-                                                Icon(
-                                                    painter = painterResource(R.drawable.ic_mcp),
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            },
-                                            trailingContent = {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Switch(
-                                                        checked = server.enabled,
-                                                        onCheckedChange = {
-                                                            viewModel.settings.updateMcpServer(
-                                                                server.copy(enabled = it),
-                                                            )
-                                                        },
-                                                        modifier = Modifier.padding(end = 2.dp),
-                                                    )
-                                                    Box {
-                                                        IconButton(
-                                                            onClick = { menuExpanded = true },
-                                                        ) {
-                                                            Icon(
-                                                                Icons.Rounded.MoreVert,
-                                                                stringResource(R.string.options),
-                                                            )
-                                                        }
-                                                        AgoraDropdownMenu(
-                                                            expanded = menuExpanded,
-                                                            onDismissRequest = {
-                                                                menuExpanded = false
-                                                            },
-                                                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                                            tonalElevation = 16.dp,
-                                                        ) {
-                                                            AgoraDropdownMenuItem(
-                                                                text = {
-                                                                    Text(stringResource(R.string.mcp_refresh))
-                                                                },
-                                                                leadingIcon = {
-                                                                    Icon(
-                                                                        Icons.Rounded.Refresh,
-                                                                        null,
-                                                                    )
-                                                                },
-                                                                onClick = {
-                                                                    menuExpanded = false
-                                                                    viewModel.refreshMcpServer(server.id)
-                                                                },
-                                                            )
-                                                            AgoraDropdownMenuItem(
-                                                                text = {
-                                                                    Text(
-                                                                        stringResource(R.string.delete),
-                                                                        color = MaterialTheme.colorScheme.error,
-                                                                    )
-                                                                },
-                                                                leadingIcon = {
-                                                                    Icon(
-                                                                        Icons.Rounded.Delete,
-                                                                        null,
-                                                                        tint = MaterialTheme.colorScheme.error,
-                                                                    )
-                                                                },
-                                                                onClick = {
-                                                                    menuExpanded = false
-                                                                    deleteId = server.id
-                                                                },
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                            modifier = Modifier.clickable {
-                                                editorRoute = McpEditorRoute(
-                                                    initial = server,
-                                                    isNew = false,
-                                                )
-                                            },
-                                            endPadding = 6.dp,
-                                        )
-                                    }
-                                }
-                            }
-                            add {
-                                SettingsAddItem(
-                                    label = stringResource(R.string.mcp_add_server),
-                                    onClick = {
-                                        editorRoute = McpEditorRoute(
-                                            initial = McpServerConfig(),
-                                            isNew = true,
-                                        )
-                                    },
-                                )
-                            }
-                        },
+                        McpServerGroup(
+                            servers, snapshots,
+                            onEnabled = { server, enabled -> observe(mcp.setEnabled(server, enabled)) },
+                            onRefresh = { refreshMcpServer(it) },
+                            onDelete = { deleting = it },
+                            onEdit = { editorRoute = it },
                         )
                     }
                 }
@@ -333,10 +202,9 @@ fun SettingsMcpPage(
         }
     }
 
-    deleteId?.let { id ->
-        val server = servers.firstOrNull { it.id == id }
+    deleting?.let { server ->
         AlertDialog(
-            onDismissRequest = { deleteId = null },
+            onDismissRequest = { deleting = null },
             title = {
                 Text(
                     text = stringResource(R.string.mcp_delete_title),
@@ -347,15 +215,15 @@ fun SettingsMcpPage(
                 Text(
                     stringResource(
                         R.string.mcp_delete_message,
-                        server?.name?.ifBlank { server.url }.orEmpty(),
+                        server.name.ifBlank { server.url },
                     ),
                 )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        viewModel.settings.removeMcpServer(id)
-                        deleteId = null
+                        observe(mcp.remove(server))
+                        deleting = null
                     },
                 ) {
                     Text(
@@ -365,7 +233,7 @@ fun SettingsMcpPage(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteId = null }) {
+                TextButton(onClick = { deleting = null }) {
                     Text(stringResource(R.string.cancel))
                 }
             },
@@ -379,6 +247,7 @@ private fun McpServerEditor(
     initial: McpServerConfig,
     snapshot: McpServerSnapshot?,
     isNew: Boolean,
+    saving: Boolean,
     onBack: () -> Unit,
     onSave: (McpServerConfig) -> Unit,
     onRefresh: () -> Unit,
@@ -394,7 +263,7 @@ private fun McpServerEditor(
     }
     val parsedHeaders = remember(headerRows) { buildMcpHeaders(headerRows) }
     val validUrl = remember(draft.url) { isValidMcpUrl(draft.url) }
-    val canSave = draft.name.isNotBlank() && validUrl
+    val canSave = !saving && draft.name.isNotBlank() && validUrl
     val hasUnsavedChanges = draft != initial || parsedHeaders != initial.headers
     val guardedBack = rememberUnsavedChangesBack(
         hasUnsavedChanges = hasUnsavedChanges,
@@ -451,18 +320,18 @@ private fun McpServerEditor(
                                 selectedIndex = transports.indexOf(draft.transport).coerceAtLeast(0),
                                 onSelect = { index ->
                                     transports.getOrNull(index)?.let { selected ->
-                                        draft = draft.copy(transport = selected)
+                                        if (!saving) draft = draft.copy(transport = selected)
                                     }
                                 },
                             )
                         }
                     },
                     {
-                        SettingsIconContent(icon = Icons.Rounded.Label) {
+                        SettingsIconContent(icon = Icons.AutoMirrored.Rounded.Label) {
                             McpLabeledField(
                                 label = stringResource(R.string.mcp_name),
                                 value = draft.name,
-                                onValueChange = { draft = draft.copy(name = it) },
+                                onValueChange = { if (!saving) draft = draft.copy(name = it) },
                             )
                         }
                     },
@@ -471,7 +340,7 @@ private fun McpServerEditor(
                             McpLabeledField(
                                 label = stringResource(R.string.mcp_url),
                                 value = draft.url,
-                                onValueChange = { draft = draft.copy(url = it) },
+                                onValueChange = { if (!saving) draft = draft.copy(url = it) },
                                 isError = draft.url.isNotBlank() && !validUrl,
                                 supportingText = if (draft.url.isNotBlank() && !validUrl) {
                                     stringResource(R.string.mcp_url_error)
@@ -484,7 +353,7 @@ private fun McpServerEditor(
                     },
                 ),
             )
-            McpHeadersGroup(headerRows) { headerRows = it }
+            McpHeadersGroup(headerRows) { if (!saving) headerRows = it }
             if (!isNew) {
                 SettingsGroup(
                     title = stringResource(R.string.mcp_status),
@@ -515,7 +384,7 @@ private fun McpServerEditor(
                         {
                             val enabled = tool.remote.name !in draft.disabledTools
                             fun setEnabled(checked: Boolean) {
-                                draft = draft.copy(
+                                if (!saving) draft = draft.copy(
                                     disabledTools = if (checked) {
                                         draft.disabledTools - tool.remote.name
                                     } else {
@@ -758,4 +627,165 @@ private fun isValidMcpUrl(value: String): Boolean {
         uri.host != null &&
         uri.userInfo == null &&
         uri.fragment == null
+}
+
+@Composable
+private fun McpServerGroup(
+    servers: List<McpServerConfig>,
+    snapshots: Map<String, McpServerSnapshot>,
+    onEnabled: (McpServerConfig, Boolean) -> Unit,
+    onRefresh: (String) -> Unit,
+    onDelete: (McpServerConfig) -> Unit,
+    onEdit: (McpEditorRoute) -> Unit,
+) {
+    SettingsGroup(
+        title = stringResource(R.string.mcp_servers),
+        items = buildList {
+            if (servers.isEmpty()) {
+                add {
+                    SettingsItem(
+                        headlineContent = {
+                            Text(
+                                stringResource(R.string.mcp_no_servers),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        },
+                        supportingContent = {
+                            Text(stringResource(R.string.mcp_no_servers_desc))
+                        },
+                        leadingContent = {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_mcp),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        },
+                    )
+                }
+            } else {
+                servers.forEach { server ->
+                    add {
+                        val snapshot = snapshots[server.id]
+                        var menuExpanded by remember(server.id) {
+                            mutableStateOf(false)
+                        }
+                        SettingsItem(
+                            headlineContent = {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = server.name.ifBlank { server.url },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    McpStatusDot(
+                                        status = if (server.enabled) {
+                                            snapshot?.status ?: McpConnectionStatus.IDLE
+                                        } else {
+                                            McpConnectionStatus.IDLE
+                                        },
+                                    )
+                                }
+                            },
+                            supportingContent = {
+                                Text(
+                                    stringResource(
+                                        R.string.mcp_tools_enabled,
+                                        snapshot?.tools?.count { it.enabled } ?: 0,
+                                    ),
+                                )
+                            },
+                            leadingContent = {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_mcp),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            },
+                            trailingContent = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Switch(
+                                        checked = server.enabled,
+                                        onCheckedChange = {
+                                            onEnabled(server, it)
+                                        },
+                                        modifier = Modifier.padding(end = 2.dp),
+                                    )
+                                    Box {
+                                        IconButton(
+                                            onClick = { menuExpanded = true },
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.MoreVert,
+                                                stringResource(R.string.options),
+                                            )
+                                        }
+                                        AgoraDropdownMenu(
+                                            expanded = menuExpanded,
+                                            onDismissRequest = {
+                                                menuExpanded = false
+                                            },
+                                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                            tonalElevation = 16.dp,
+                                        ) {
+                                            AgoraDropdownMenuItem(
+                                                text = {
+                                                    Text(stringResource(R.string.mcp_refresh))
+                                                },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Rounded.Refresh,
+                                                        null,
+                                                    )
+                                                },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onRefresh(server.id)
+                                                },
+                                            )
+                                            AgoraDropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        stringResource(R.string.delete),
+                                                        color = MaterialTheme.colorScheme.error,
+                                                    )
+                                                },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        Icons.Rounded.Delete,
+                                                        null,
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                    )
+                                                },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onDelete(server)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.clickable {
+                                onEdit(McpEditorRoute(initial = server, isNew = false))
+                            },
+                            endPadding = 6.dp,
+                        )
+                    }
+                }
+            }
+            add {
+                SettingsAddItem(
+                    label = stringResource(R.string.mcp_add_server),
+                    onClick = {
+                        onEdit(McpEditorRoute(initial = McpServerConfig(), isNew = true))
+                    },
+                )
+            }
+        },
+    )
 }

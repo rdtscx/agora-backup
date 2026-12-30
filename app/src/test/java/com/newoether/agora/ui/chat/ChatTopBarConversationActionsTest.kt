@@ -393,17 +393,18 @@ class ChatTopBarConversationActionsTest {
         val running = MutableStateFlow(true)
         val submitting = MutableStateFlow<Set<String>>(emptySet())
         val viewModel = mockk<ChatViewModel>()
+        every { viewModel.peerCommands } returns mockk(relaxed = true)
         val settings = mockk<SettingsRepository>()
         val submission = mockk<ConversationComposerSubmissionController>()
-        every { viewModel.currentConversationId } returns owner
+        every { viewModel.selection.currentConversationId } returns owner
         every { viewModel.currentConversation } returns current
-        every { viewModel.loadedMessagesConversationId } returns loadedOwner
-        every { viewModel.isNewChatMode } returns MutableStateFlow(false)
-        every { viewModel.isSwitching } returns switching
-        every { viewModel.isTransitioningToNewChat } returns MutableStateFlow(false)
-        every { viewModel.isLoading } returns running
+        every { viewModel.indicators.loadedMessagesConversationId } returns loadedOwner
+        every { viewModel.selection.isNewChatMode } returns MutableStateFlow(false)
+        every { viewModel.selection.isSwitching } returns switching
+        every { viewModel.selection.isTransitioningToNewChat } returns MutableStateFlow(false)
+        every { viewModel.content.isLoading } returns running
         every { viewModel.settings } returns settings
-        every { settings.customProviders } returns MutableStateFlow(emptyList<CustomProviderConfig>())
+        every { settings.providers.customProviders } returns MutableStateFlow(emptyList<CustomProviderConfig>())
         every { viewModel.conversationComposerSubmission } returns submission
         every { submission.activeOwnerIds } returns submitting
         every { viewModel.isConversationDeleteLocked(any()) } answers { firstArg<String>() in submitting.value }

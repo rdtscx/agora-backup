@@ -11,10 +11,7 @@ import com.newoether.agora.MainActivity
 import com.newoether.agora.R
 import com.newoether.agora.util.DebugLog
 import androidx.core.app.NotificationCompat
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -25,20 +22,25 @@ import java.util.Locale
 
 enum class BackupResult { NOT_DUE, SUCCESS, FAILED }
 
+internal fun shouldInspectBackupHistory(config: BackupSettingsSnapshot, history: Boolean): Boolean =
+    config.lastBackup == 0L || (!history && config.hadHistory != false && "conversations" in config.categories.split(','))
+
+internal fun canPruneBackup(config: BackupSettingsSnapshot, history: Boolean, conversations: Int): Boolean =
+    config.review.isEmpty() && ("conversations" !in config.categories.split(',') || (history && conversations > 0))
+
 class AutoBackupManager(
     private val context: Context,
     private val settingsManager: SettingsManager,
     private val memoryManager: MemoryManager,
     private val skillManager: SkillManager,
+    private val hasHistory: suspend () -> Boolean = { error("Missing backup history probe") },
 ) {
     companion object {
-        /** Cross-instance Mutex — ensures Worker and ChatViewModel instances don't race. */
+        /** Startup and periodic workers must recheck eligibility under the same lock. */
         private val backupMutex = Mutex()
         private const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "auto_backup"
     }
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // ── Public API ────────────────────────────────────────────
 
@@ -58,30 +60,80 @@ class AutoBackupManager(
         }
         val now = System.currentTimeMillis()
         if (!config.due(now)) return BackupResult.NOT_DUE
+        val history = try {
+            val present = hasHistory()
+            if (needsReview(config, present)) return BackupResult.NOT_DUE
+            present
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            DebugLog.e("AutoBackup", "Cannot verify backup history", error)
+            return BackupResult.FAILED
+        }
         val backup = performBackup(config) ?: return BackupResult.FAILED
-        runCatching { settingsManager.saveLastBackupTimestamp(now) }
-            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+        try {
+            if (config.hadHome && backup.export.homeFiles == 0 && config.review.isEmpty()) {
+                // Keep the new chat snapshot, but do not rotate out the last populated workspace.
+                settingsManager.backupPreferenceStore.updateRecoveryReview("", "paused")
+                return BackupResult.SUCCESS
+            }
+            settingsManager.backupPreferenceStore.saveLastBackupTimestamp(now, history, backup.export.homeFiles)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            // The file is already published. Preserve previous backups until a recorded success.
+            DebugLog.e("AutoBackup", "Could not record the completed backup", error)
+            return BackupResult.FAILED
+        }
         if (backup.export.missingResourceCount > 0) {
             sendMissingResourceNotification(backup.export.missingResourceCount)
-        } else {
-            withContext(Dispatchers.IO) { cleanupOldBackups(backup.target, config) }
+        } else if (canPruneBackup(config, history, backup.export.totalConversations)) {
+            withContext(Dispatchers.IO) { cleanupOldBackups(backup, config) }
         }
         BackupResult.SUCCESS
     }
 
+    /** Shared by the launcher and the worker. A detected reset stays latched across restarts. */
+    internal suspend fun recoveryPending(): Boolean = withContext(Dispatchers.IO) {
+        backupMutex.withLock {
+            val config = settingsManager.backupPreferenceStore.snapshot()
+            needsReview(config, hasHistory())
+        }
+    }
+
+    private suspend fun needsReview(config: BackupSettingsSnapshot, history: Boolean): Boolean {
+        if (config.review.isNotEmpty()) return config.review == "paused"
+        if (!shouldInspectBackupHistory(config, history)) return false
+        val found = withContext(Dispatchers.IO) {
+            val stored = config.directory.trim()
+            val entries = when {
+                stored.startsWith("content://") -> SafBackupTarget(context, Uri.parse(stored)).entries()
+                stored.isEmpty() || stored == SettingsBackupPreferenceStore.DEFAULT_DIRECTORY ->
+                    FileBackupTarget(defaultBackupDir()).entries()
+                else -> FileBackupTarget(File(stored)).entries()
+            }
+            newestCompleteBackup(entries) != null || (stored.isNotEmpty() &&
+                stored != SettingsBackupPreferenceStore.DEFAULT_DIRECTORY &&
+                newestCompleteBackup(FileBackupTarget(defaultBackupDir()).entries()) != null)
+        }
+        if (found) settingsManager.backupPreferenceStore.updateRecoveryReview("", "paused")
+        return found
+    }
+
+    internal suspend fun resumeAfterReview() = backupMutex.withLock {
+        settingsManager.backupPreferenceStore.updateRecoveryReview("paused", "reviewed")
+    }
+
     // Worker preflight only. Read failures propagate so WorkManager can retry.
     suspend fun isBackupDue(): Boolean =
-        settingsManager.backupPreferenceStore.snapshot().due(System.currentTimeMillis())
-
-    fun destroy() {
-        scope.cancel()
-    }
+        settingsManager.backupPreferenceStore.snapshot().let { it.review != "paused" && it.due(System.currentTimeMillis()) }
 
     // ── Private ───────────────────────────────────────────────
 
     private data class BackupOutcome(
         val export: DataExporter.ExportResult,
         val target: AutoBackupTarget,
+        val filename: String,
     )
 
     private suspend fun performBackup(config: BackupSettingsSnapshot): BackupOutcome? =
@@ -160,7 +212,7 @@ class AutoBackupManager(
                 "(candidate=${baseline != null}, accepted=${export.baselineAccepted}, " +
                 "reused=${export.reusedConversations}/${export.totalConversations})",
         )
-        return BackupOutcome(export, target)
+        return BackupOutcome(export, target, filename)
     }
 
     private fun resolveBackupTarget(stored: String): AutoBackupTarget? {
@@ -172,7 +224,7 @@ class AutoBackupManager(
         }
 
         // Filesystem path
-        if (stored.isNotEmpty()) {
+        if (stored.isNotEmpty() && stored != SettingsBackupPreferenceStore.DEFAULT_DIRECTORY) {
             val target = FileBackupTarget(File(stored))
             if (target.prepare()) return target
         }
@@ -196,24 +248,13 @@ class AutoBackupManager(
         )
     }
 
-    private fun cleanupOldBackups(target: AutoBackupTarget, config: BackupSettingsSnapshot) {
-        if (!config.deleteEnabled || config.deletePeriodHours <= config.periodHours) return
-        val entries = runCatching { target.entries() }.getOrElse { error ->
+    private fun cleanupOldBackups(backup: BackupOutcome, config: BackupSettingsSnapshot) {
+        if (!config.deleteEnabled || config.maxCount <= 0) return
+        val entries = runCatching { backup.target.entries() }.getOrElse { error ->
             DebugLog.e("AutoBackup", "Failed to list backups for cleanup", error)
             return
         }
-
-        entries.filter { isTemporaryBackupName(it.name) && it.lastModified != null }.forEach(target::delete)
-        val cutoffTime = System.currentTimeMillis() - config.deletePeriodHours * 3600_000L
-
-        // One backup always survives: an expired retention window must never empty the directory.
-        val kept = newestCompleteBackup(entries)?.name
-
-        // Providers may withhold the modified time; such files are kept rather than guessed at.
-        entries.filter { isCompleteBackupName(it.name) }
-            .filter { it.name != kept }
-            .filter { entry -> entry.lastModified != null && entry.lastModified < cutoffTime }
-            .forEach(target::delete)
+        backupCleanupCandidates(entries, backup.filename, config.maxCount).forEach(backup.target::delete)
     }
 
     private fun sendFailureNotification(message: String) {

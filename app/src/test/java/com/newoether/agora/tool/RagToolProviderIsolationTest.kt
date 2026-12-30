@@ -1,5 +1,6 @@
 package com.newoether.agora.tool
 
+import com.newoether.agora.viewmodel.SemanticSearchInput
 import com.newoether.agora.api.EmbeddingClient
 import com.newoether.agora.data.EmbeddingModelConfig
 import com.newoether.agora.data.EmbeddingModelType
@@ -12,7 +13,6 @@ import com.newoether.agora.model.MessageStatus
 import com.newoether.agora.model.Participant
 import com.newoether.agora.util.Constants
 import com.newoether.agora.util.DebugLog
-import com.newoether.agora.viewmodel.GenerationContext
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -32,7 +32,7 @@ import org.junit.Test
 class RagToolProviderIsolationTest {
     private val conversations = mockk<ConversationRepository>()
     private val provider = RagToolProvider(conversations)
-    private val context = GenerationContext(accessPastConversations = true)
+    private val context = HistorySearchAccess(accessPastConversations = true)
 
     @Test
     fun listConversations_readsOnlySearchableConversationSource() = runTest {
@@ -59,7 +59,8 @@ class RagToolProviderIsolationTest {
         coVerify(exactly = 1) {
             conversations.getSearchableConversationsPage(0, 20, descending = true)
         }
-        coVerify(exactly = 0) { conversations.getAllConversationsList() }
+        coVerify(exactly = 0) { conversations.visibleConversationIds() }
+        coVerify(exactly = 0) { conversations.visibleConversationCount() }
     }
 
     @Test
@@ -92,7 +93,8 @@ class RagToolProviderIsolationTest {
         assertEquals(3, snapshotReads)
         coVerify(exactly = 0) { conversations.getMessageTopologySnapshot(any()) }
         coVerify(exactly = 0) { conversations.getMessagesByIds(any()) }
-        coVerify(exactly = 0) { conversations.getAllConversationsList() }
+        coVerify(exactly = 0) { conversations.visibleConversationIds() }
+        coVerify(exactly = 0) { conversations.visibleConversationCount() }
     }
 
     @Test
@@ -149,7 +151,7 @@ class RagToolProviderIsolationTest {
     }
 
     @Test
-    fun conversationSearchUsesEmbeddingCredentialEvenWithoutMatchingChatCredential() = runTest {
+    fun conversationSearchUsesOnlyTheAdmittedEmbeddingCredentialOrAnExplicitKeylessEndpoint() = runTest {
         val model = EmbeddingModelConfig(
             id = "cache", name = "Embedding", type = EmbeddingModelType.REMOTE,
             remoteModelName = "vector", remoteBaseUrl = "https://model.invalid/v1", remoteApiKey = "model-key",
@@ -171,16 +173,19 @@ class RagToolProviderIsolationTest {
         try {
             every { DebugLog.d(any(), any()) } returns Unit
             coEvery { EmbeddingClient.computeEmbedding(any(), any(), any(), any()) } returns null
-            coEvery {
-                EmbeddingClient.computeEmbedding("target", "model-key", "vector", model.remoteBaseUrl)
-            } returns floatArrayOf(1f)
-            for (chatKey in listOf("", "unrelated-chat-key")) {
+            for (key in listOf("model-key", "")) {
+                coEvery {
+                    EmbeddingClient.computeEmbedding("target", key, "vector", model.remoteBaseUrl)
+                } returns floatArrayOf(1f)
                 val ctx = context.copy(
-                    modelSearchMethod = Constants.SEARCH_METHOD_RAG, ragThreshold = 0.5f,
-                    activeEmbeddingConfig = model, embeddingApiKey = chatKey,
+                    modelSearchMethod = Constants.SEARCH_METHOD_RAG,
+                    semantic = SemanticSearchInput(model.copy(remoteApiKey = key), 0.5f),
                 )
                 val response = provider.execute("conversation_search", """{"query":"target"}""", ctx)
                 assertEquals(response, 1, Json.parseToJsonElement(response).jsonObject["results"]?.jsonArray?.size)
+                coVerify(exactly = 1) {
+                    EmbeddingClient.computeEmbedding("target", key, "vector", model.remoteBaseUrl)
+                }
             }
         } finally {
             unmockkObject(EmbeddingClient, DebugLog)

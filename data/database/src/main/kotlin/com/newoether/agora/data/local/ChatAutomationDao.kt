@@ -42,19 +42,26 @@ interface ChatAutomationDao {
         newProvider: String,
     ): Int
 
-    /** Clock-change CAS: never overwrite a concurrent edit/disable/execution advancement. */
+    // Model-reference edits do not take the task execution lock. Never replace their fields
+    // when only the enabled state, next occurrence or execution timestamp is changing.
     @Query(
         """
-        UPDATE tasks SET nextRunAt = :replacementNextRunAt
-        WHERE id = :id AND enabled = 1 AND cronExpr = :expectedCronExpr
-          AND nextRunAt = :expectedNextRunAt
+        UPDATE tasks SET enabled = :enabled, nextRunAt = :nextRunAt,
+                         lastRunAt = COALESCE(:finishedAt, lastRunAt)
+        WHERE id = :id AND createdAt = :createdAt AND enabled = :expectedEnabled
+          AND cronExpr = :cronExpr AND runAt IS :runAt AND nextRunAt = :expectedNextRunAt
         """
     )
-    suspend fun updateTaskNextRunAtIfUnchanged(
+    suspend fun updateTaskScheduleIfCurrent(
         id: String,
-        expectedCronExpr: String,
+        createdAt: Long,
+        expectedEnabled: Boolean,
+        cronExpr: String,
+        runAt: Long?,
         expectedNextRunAt: Long,
-        replacementNextRunAt: Long,
+        enabled: Boolean,
+        nextRunAt: Long,
+        finishedAt: Long?,
     ): Int
 
     @Query("DELETE FROM tasks WHERE id = :id")
@@ -80,6 +87,31 @@ interface ChatAutomationDao {
     /** Raw row write; callers use [ChatDao.upsertLoop], which also marks the conversation changed. */
     @Upsert
     suspend fun upsertLoopRow(loop: LoopEntity)
+
+    /** A Stop preserves the last scheduled time. A repair can only move its own occurrence. */
+    @Query(
+        """
+        UPDATE loops
+        SET active = :active, revision = :revision, maxCycles = :maxCycles,
+            nextFireAt = COALESCE(:nextFireAt, nextFireAt)
+        WHERE conversationId = :conversationId AND active = 1
+          AND revision = :expectedRevision AND cycleCount = :expectedCycleCount
+          AND intervalMs = :expectedIntervalMs AND maxCycles IS :expectedMaxCycles
+          AND (:nextFireAt IS NULL OR nextFireAt = :expectedNextFireAt)
+        """
+    )
+    suspend fun updateLoopTimerRowIfCurrent(
+        conversationId: String,
+        expectedRevision: Long,
+        expectedCycleCount: Int,
+        expectedIntervalMs: Long,
+        expectedMaxCycles: Int?,
+        expectedNextFireAt: Long,
+        active: Boolean,
+        revision: Long,
+        maxCycles: Int?,
+        nextFireAt: Long?,
+    ): Int
 
     /** Clock-change CAS: only the observed active loop revision/cycle may be moved. */
     @Query(

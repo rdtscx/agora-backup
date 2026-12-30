@@ -75,7 +75,7 @@ class PhoneUseRuntimeCancellationTest {
     private fun TestScope.runtime(): PhoneUseRuntime {
         val settings = mockk<SettingsRepository>()
         every { settings.phoneUse } returns MutableStateFlow(PhoneUseSettings(enabled = true))
-        every { settings.appLanguage } returns MutableStateFlow("en")
+        every { settings.application.appLanguage } returns MutableStateFlow("en")
         val lease = PhoneControlLease { SystemClock.elapsedRealtime() }
         val claim = lease.claim(identity, "Title") as PhoneControlLease.Decision.Granted
         // Keep the real collector running with a held, paused lease so it cannot restore for us.
@@ -130,7 +130,7 @@ class PhoneUseRuntimeCancellationTest {
         every { SystemClock.elapsedRealtime() } answers { testScheduler.currentTime }
         val settings = mockk<SettingsRepository>()
         every { settings.phoneUse } returns MutableStateFlow(PhoneUseSettings(enabled = true))
-        every { settings.appLanguage } returns language
+        every { settings.application.appLanguage } returns language
         val state = mockk<ConversationGenerationState>()
         every { state.streamingMessage } returns messages
         every { state.generating } returns MutableStateFlow(true)
@@ -145,6 +145,7 @@ class PhoneUseRuntimeCancellationTest {
     }
 
     /** Hold an already captured notification while .value continues to expose the live source. */
+    @OptIn(kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi::class)
     private class DelayedSnapshots<T>(private val source: MutableStateFlow<T>) : StateFlow<T> by source {
         var beforeEmit: suspend (T) -> Unit = {}
 

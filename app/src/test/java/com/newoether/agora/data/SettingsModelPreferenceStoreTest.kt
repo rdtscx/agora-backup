@@ -25,15 +25,15 @@ class SettingsModelPreferenceStoreTest {
     fun cacheDefaultsAndIndependentFieldsSurviveRestart() = runTest {
         val dataStore = InMemoryPreferencesDataStore()
         val store = SettingsModelPreferenceStore(dataStore, testJson)
-        assertTrue(store.anthropicCacheEnabled.first())
-        assertEquals("1h", store.anthropicCacheTtl.first())
+        assertTrue(ProviderCatalogStore(dataStore, testJson).read().defaults.promptCache)
+        assertEquals("1h", ProviderCatalogStore(dataStore, testJson).read().defaults.cacheTtl)
         store.saveAnthropicCacheTtl("5m")
         store.saveAnthropicCacheEnabled(false)
         val restarted = SettingsModelPreferenceStore(dataStore, testJson)
-        assertFalse(restarted.anthropicCacheEnabled.first())
-        assertEquals("5m", restarted.anthropicCacheTtl.first())
+        assertFalse(ProviderCatalogStore(dataStore, testJson).read().defaults.promptCache)
+        assertEquals("5m", ProviderCatalogStore(dataStore, testJson).read().defaults.cacheTtl)
         restarted.saveAnthropicCacheEnabled(true)
-        assertEquals("5m", restarted.anthropicCacheTtl.first())
+        assertEquals("5m", ProviderCatalogStore(dataStore, testJson).read().defaults.cacheTtl)
         val before = dataStore.data.first()
         assertTrue(runCatching { restarted.saveAnthropicCacheTtl("invalid") }.isFailure)
         assertEquals(before, dataStore.data.first())
@@ -42,31 +42,39 @@ class SettingsModelPreferenceStoreTest {
     fun customCacheUpdatesUseStableIdentityPreserveOtherFieldsAndNeverRecreateDeletedProviders() = runTest {
         val dataStore = InMemoryPreferencesDataStore()
         val store = SettingsModelPreferenceStore(dataStore, testJson)
-        store.saveCustomProviders(listOf(
-            CustomProviderConfig("Relay", CustomEndpointProtocol.ANTHROPIC),
-            CustomProviderConfig("Other", CustomEndpointProtocol.ANTHROPIC),
-        ))
+        val editor = ProviderEditorStore(dataStore, testJson, ProviderListStore(dataStore, testJson))
+        val draft = newProviderEditorDraft("1h").copy(
+            name = "Relay",
+            protocol = CustomEndpointProtocol.ANTHROPIC,
+            baseUrl = "https://relay.example/v1",
+        )
+        assertEquals(ProviderEditorCommitResult.SAVED, editor.create(draft))
+        assertEquals(ProviderEditorCommitResult.SAVED, editor.create(draft.copy(name = "Other")))
         val original = store.customProviders.first()
-        val id = original.first().providerId
-        store.updateCustomProviderCache(id, ttl = "5m")
-        store.updateCustomProviderCache(id, enabled = false)
+        val start = draft.copy(providerId = original.first().providerId)
+        val shorter = start.copy(cacheTtl = "5m")
+        assertEquals(ProviderEditorCommitResult.SAVED, editor.commit(start, shorter))
+        val disabled = shorter.copy(cacheEnabled = false)
+        assertEquals(ProviderEditorCommitResult.SAVED, editor.commit(shorter, disabled))
         val saved = store.customProviders.first()
         assertFalse(saved.first().anthropicCacheEnabled)
         assertEquals("5m", saved.first().anthropicCacheTtl)
         assertEquals(original.last(), saved.last())
-        store.saveCustomProviders(saved.map { it.copy(name = it.name + " renamed", protocol = CustomEndpointProtocol.OPENAI) })
-        store.updateCustomProviderCache(id, enabled = true)
+        val renamed = disabled.copy(name = "Renamed", protocol = CustomEndpointProtocol.OPENAI, cacheEnabled = true)
+        assertEquals(ProviderEditorCommitResult.SAVED, editor.commit(disabled, renamed))
         val restarted = SettingsModelPreferenceStore(dataStore, testJson)
-        assertEquals("5m", restarted.customProviders.first().first().anthropicCacheTtl)
-        assertTrue(restarted.customProviders.first().first().anthropicCacheEnabled)
-        assertEquals(CustomEndpointProtocol.OPENAI, restarted.customProviders.first().first().protocol)
-        store.saveCustomProviders(emptyList())
-        store.updateCustomProviderCache(id, enabled = false)
-        assertTrue(store.customProviders.first().isEmpty())
+        val updated = restarted.customProviders.first().first()
+        assertEquals("5m", updated.anthropicCacheTtl)
+        assertTrue(updated.anthropicCacheEnabled)
+        assertEquals(CustomEndpointProtocol.OPENAI, updated.protocol)
+        assertEquals(ProviderEditorCommitResult.FAILED, editor.commit(renamed, renamed.copy(cacheTtl = "invalid")))
+        assertEquals(ProviderEditorCommitResult.SAVED, editor.delete(updated))
         val before = dataStore.data.first()
-        assertTrue(runCatching { store.updateCustomProviderCache(id, ttl = "invalid") }.isFailure)
+        assertEquals(ProviderEditorCommitResult.MISSING, editor.commit(renamed, renamed.copy(cacheEnabled = false)))
+        assertEquals(listOf(original.last()), store.customProviders.first())
         assertEquals(before, dataStore.data.first())
     }
+
     @Test
     fun providerNameMigrationPreservesExistingPresentationOnceWithoutChangingAliases() = runTest {
         val dataStore = InMemoryPreferencesDataStore()
@@ -151,9 +159,9 @@ class SettingsModelPreferenceStoreTest {
         )
         reloaded.replaceCustomModel("Gateway:new", "Gateway:new", "", contextEdit = ModelContextEdit(null))
         assertEquals(mapOf("Direct:old" to 90_005), store.modelContextWindows.first())
-        store.renameProviderModelReferences("Direct", "Renamed")
+        disk.edit { it.renameProviderModelReferences(testJson, "Direct", "Renamed") }
         assertEquals(mapOf("Renamed:old" to 90_005), store.modelContextWindows.first())
-        store.removeModelAliasesForProvider("Renamed")
+        disk.edit { it.removeProviderDisplayPreferences(testJson, "Renamed") }
         assertTrue(store.modelContextWindows.first().isEmpty())
         store.updateModelAlias("Gateway:new", "", contextEdit = ModelContextEdit(256_000))
         store.replaceCustomModel("Gateway:new", null, "")
@@ -216,18 +224,18 @@ class SettingsModelPreferenceStoreTest {
         val dataStore = InMemoryPreferencesDataStore()
         val store = SettingsModelPreferenceStore(dataStore, testJson)
         val id = "custom-provider-00000000-0000-4000-8000-000000000001"
-        store.saveCustomProviders(
+        dataStore.seedCustomProviders(
             listOf(CustomProviderConfig("Relay", id = id, legacyNames = setOf("Relay"))),
         )
         store.saveModelProviderNames(mapOf("Relay:a" to false, "Relay:b" to false, "$id:b" to true))
         store.normalizeCustomProviderIdentities()
         assertEquals(mapOf("$id:a" to false, "$id:b" to true), store.modelProviderNames.first())
         val restarted = SettingsModelPreferenceStore(dataStore, testJson)
-        restarted.saveCustomProviders(listOf(CustomProviderConfig("Renamed", id = id)))
+        dataStore.seedCustomProviders(listOf(CustomProviderConfig("Renamed", id = id)))
         restarted.normalizeCustomProviderIdentities()
         assertEquals(store.modelProviderNames.first(), restarted.modelProviderNames.first())
         restarted.saveModelProviderNames(mapOf("Other:c" to false), replace = false)
-        restarted.removeModelAliasesForProvider(id)
+        dataStore.edit { it.removeProviderDisplayPreferences(testJson, id) }
         assertEquals(mapOf("Other:c" to false), restarted.modelProviderNames.first())
     }
 
@@ -236,36 +244,37 @@ class SettingsModelPreferenceStoreTest {
         val dataStore = InMemoryPreferencesDataStore()
         val store = SettingsModelPreferenceStore(dataStore, testJson)
         store.saveModelProviderNames(emptyMap())
-        store.saveModelAliases(mapOf("OpenAI:model" to "Imported old alias"))
+        store.restoreSelection(replace = true, aliases = mapOf("OpenAI:model" to "Imported old alias"))
         assertFalse(modelProviderNamesMigration.shouldMigrate(dataStore.data.first()))
         assertTrue(store.modelProviderNames.first()["OpenAI:model"] != false)
     }
 
     @Test
     fun localModelIdentityChangesCarryVisibilityAndDeletionRestoresNewModelDefault() = runTest {
-        val store = SettingsModelPreferenceStore(InMemoryPreferencesDataStore(), testJson)
+        val dataStore = InMemoryPreferencesDataStore()
+        val store = SettingsModelPreferenceStore(dataStore, testJson)
+        val local = LocalModelCatalog(dataStore, testJson) { error("no files") }
         val model = LocalChatModelConfig(id = "device-model", modelId = "old", alias = "Local alias")
-        store.saveLocalChatModels(listOf(model))
+        local.add(model)
         store.saveModelProviderNames(mapOf("Local:old" to false, "OpenAI:keep" to false))
-        store.saveLocalChatModels(listOf(model.copy(modelId = "new")))
+        val new = model.copy(modelId = "new")
+        local.update(model, new)
         assertEquals(mapOf("Local:new" to false, "OpenAI:keep" to false), store.modelProviderNames.first())
-        store.saveLocalChatModels(emptyList())
+        local.remove(new)
         assertEquals(mapOf("OpenAI:keep" to false), store.modelProviderNames.first())
     }
 
     @Test
     fun blankProviderBaseUrlRestoresDefaultByRemovingOverride() = runTest {
         val dataStore = InMemoryPreferencesDataStore()
-        val store = SettingsModelPreferenceStore(dataStore, testJson)
-
-        store.saveProviderBaseUrl("Anthropic", "https://relay.example/v1")
-        assertEquals(
-            mapOf("Anthropic" to "https://relay.example/v1"),
-            store.providerBaseUrls.first(),
-        )
-
-        store.saveProviderBaseUrl("Anthropic", "  ")
-        assertTrue(store.providerBaseUrls.first().isEmpty())
+        val editor = ProviderEditorStore(dataStore, testJson, ProviderListStore(dataStore, testJson))
+        val start = newProviderEditorDraft("1h").copy(name = "Anthropic", protocol = null)
+        val changed = start.copy(baseUrl = "https://relay.example/v1")
+        assertEquals(ProviderEditorCommitResult.SAVED, editor.commit(start, changed))
+        val catalog = ProviderCatalogStore(dataStore, testJson)
+        assertEquals(mapOf("Anthropic" to "https://relay.example/v1"), catalog.read().urls)
+        assertEquals(ProviderEditorCommitResult.SAVED, editor.commit(changed, changed.copy(baseUrl = "  ")))
+        assertTrue(catalog.read().urls.isEmpty())
         assertEquals("{}", dataStore.data.first()[PROVIDER_BASE_URLS])
     }
 
@@ -313,22 +322,20 @@ class SettingsModelPreferenceStoreTest {
     fun invalidatingModelCachesClearsDerivedModelsEndpointsAndFingerprint() = runTest {
         val dataStore = InMemoryPreferencesDataStore()
         val store = SettingsModelPreferenceStore(dataStore, testJson)
-        store.saveAvailableModels("Anthropic", listOf("claude"))
-        store.saveCustomEndpointResolution(
-            provider = "Gateway",
-            resolution = CustomEndpointResolution(
-                protocol = CustomEndpointProtocol.OPENAI,
-                configuredBaseUrl = "https://gateway.example",
-                effectiveBaseUrl = "https://gateway.example/v1",
-            ),
+        dataStore.seedCatalog("Anthropic", listOf("claude"))
+        val endpoint = CustomEndpointResolution(
+            protocol = CustomEndpointProtocol.OPENAI,
+            configuredBaseUrl = "https://gateway.example",
+            effectiveBaseUrl = "https://gateway.example/v1",
         )
-        store.saveLastModelsFetchFingerprint("fingerprint")
+        dataStore.edit { it[CUSTOM_ENDPOINT_RESOLUTIONS_JSON] = testJson.encodeToString(mapOf("Gateway" to endpoint)) }
+        dataStore.edit { it[LAST_MODELS_FETCH_FINGERPRINT] = "fingerprint" }
 
         store.invalidatePortableModelCaches()
 
         assertTrue(store.availableModels.first().isEmpty())
-        assertTrue(store.customEndpointResolutions.first().isEmpty())
-        assertEquals("", store.lastModelsFetchFingerprint.first())
+        assertTrue(CUSTOM_ENDPOINT_RESOLUTIONS_JSON !in dataStore.data.first())
+        assertTrue(LAST_MODELS_FETCH_FINGERPRINT !in dataStore.data.first())
     }
 
     @Test
@@ -377,7 +384,7 @@ class SettingsModelPreferenceStoreTest {
         )
         assertEquals(
             mapOf("Relay X" to "https://relay.invalid"),
-            store.providerBaseUrls.first(),
+            ProviderCatalogStore(dataStore, testJson).read().urls,
         )
 
         store.clearLegacyCustomProviderNames(migrations)
@@ -400,7 +407,7 @@ class SettingsModelPreferenceStoreTest {
 
         store.normalizeCustomProviderIdentities()
         val firstId = store.customProviders.first().single().id
-        store.saveCustomProviders(listOf(CustomProviderConfig("Relay X")))
+        dataStore.seedCustomProviders(listOf(CustomProviderConfig("Relay X")))
         store.normalizeCustomProviderIdentities()
 
         assertEquals(firstId, store.customProviders.first().single().id)
@@ -454,14 +461,15 @@ class SettingsModelPreferenceStoreTest {
         val dataStore = InMemoryPreferencesDataStore()
         val store = SettingsModelPreferenceStore(dataStore, testJson)
         val providerId = "custom-provider-00000000-0000-4000-8000-000000000002"
-        store.saveModelAliases(
-            mapOf(
+        store.restoreSelection(replace = true, aliases = mapOf(
                 "$providerId:model" to "Custom alias",
                 "Local:old" to "Old local alias",
             ),
         )
 
-        store.synchronizeLocalModelAliases(mapOf("Local:new" to "New local alias"))
+        val local = LocalModelCatalog(dataStore, testJson) { error("no files") }
+        local.add(LocalChatModelConfig(modelId = "new", alias = "New local alias"))
+        local.reconcile()
 
         assertEquals(
             mapOf(
@@ -478,7 +486,7 @@ class SettingsModelPreferenceStoreTest {
         val dataStore = InMemoryPreferencesDataStore()
         val store = SettingsModelPreferenceStore(dataStore, testJson)
         val providerId = "custom-provider-00000000-0000-4000-8000-000000000002"
-        store.saveModelAliases(mapOf("$providerId:model" to "Preserved"))
+        store.restoreSelection(replace = true, aliases = mapOf("$providerId:model" to "Preserved"))
 
         store.updateModelAlias("OpenAI:gpt-5", "Work")
 
@@ -504,7 +512,7 @@ class SettingsModelPreferenceStoreTest {
             preferences[MODEL_ALIASES_JSON] = testJson.encodeToString(mapOf("Relay:a" to "Work"))
         }
 
-        store.renameProviderModelReferences("Relay", "Relay 2")
+        dataStore.edit { it.renameProviderModelReferences(testJson, "Relay", "Relay 2") }
 
         val catalog = store.availableModels.first()
         assertEquals(listOf("a", "b"), catalog["Relay 2"])
@@ -521,14 +529,16 @@ class SettingsModelPreferenceStoreTest {
             val dataStore = InMemoryPreferencesDataStore()
             val store = SettingsModelPreferenceStore(dataStore, testJson)
             val providerId = "custom-provider-00000000-0000-4000-8000-000000000002"
-            store.saveCustomProviders(
+            dataStore.seedCustomProviders(
                 listOf(CustomProviderConfig(name = "Relay X", id = providerId)),
             )
             store.addCustomModel("$providerId:model", "My alias")
 
-            store.synchronizeLocalModelAliases(mapOf("Local:device" to "On device"))
+            val local = LocalModelCatalog(dataStore, testJson) { error("no files") }
+            local.add(LocalChatModelConfig(modelId = "device", alias = "On device"))
+            local.reconcile()
             store.normalizeCustomProviderIdentities()
-            store.saveCustomProviders(
+            dataStore.seedCustomProviders(
                 listOf(CustomProviderConfig(name = "Renamed relay", id = providerId)),
             )
             store.normalizeCustomProviderIdentities()
@@ -541,6 +551,32 @@ class SettingsModelPreferenceStoreTest {
                 store.modelAliases.first(),
             )
         }
+
+    @Test
+    fun staleModelFormsCannotRecreateDeletedMetadataOrCollapseTwoExistingModels() = runTest {
+        val store = SettingsModelPreferenceStore(InMemoryPreferencesDataStore(), testJson)
+        store.addCustomModel("Relay:one", "One")
+        store.addCustomModel("Relay:two", "Two")
+        store.replaceCustomModel("Relay:one", "Relay:two", "Lost")
+        assertEquals(setOf("Relay:one", "Relay:two"), store.customModels.first())
+        store.replaceCustomModel("Relay:one", null, "")
+        store.replaceCustomModel("Relay:one", "Relay:one", "Ghost", false, ModelContextEdit(9000))
+        assertEquals(mapOf("Relay:two" to "Two"), store.modelAliases.first())
+        assertTrue("Relay:one" !in store.modelProviderNames.first())
+        assertTrue(store.modelContextWindows.first().isEmpty())
+    }
+
+    @Test
+    fun unreadableAliasMapCannotBeOverwrittenByAddOrRename() = runTest {
+        val disk = InMemoryPreferencesDataStore()
+        val store = SettingsModelPreferenceStore(disk, testJson)
+        store.addCustomModel("Relay:one", "One")
+        disk.edit { it[MODEL_ALIASES_JSON] = "{broken" }
+        store.replaceCustomModel("Relay:one", "Relay:two", "")
+        store.addCustomModel("Relay:three", "Three")
+        assertEquals("{broken", disk.data.first()[MODEL_ALIASES_JSON])
+        assertEquals(setOf("Relay:one"), store.customModels.first())
+    }
 
     private class InMemoryPreferencesDataStore(
         initial: Preferences = emptyPreferences(),

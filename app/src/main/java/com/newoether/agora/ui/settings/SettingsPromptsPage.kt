@@ -1,7 +1,5 @@
 package com.newoether.agora.ui.settings
 
-import com.newoether.agora.ui.components.DialogWindowEdgeToEdge
-
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -12,11 +10,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,30 +30,46 @@ import com.newoether.agora.R
 import com.newoether.agora.data.DefaultSystemPrompt
 import com.newoether.agora.data.PromptTemplateItem
 import com.newoether.agora.data.SystemPromptEntry
-import com.newoether.agora.ui.motion.LocalAgoraMotionPolicy
-import com.newoether.agora.ui.motion.MotionAwareModalBottomSheet as ModalBottomSheet
-import com.newoether.agora.viewmodel.ChatViewModel
-import kotlinx.coroutines.launch
-import java.util.UUID
+import com.newoether.agora.data.repository.PromptSave
+import com.newoether.agora.data.repository.SystemPromptSettings
+import com.newoether.agora.ui.common.LocalSnackbarMessage
 import com.newoether.agora.ui.components.AgoraDropdownMenu
 import com.newoether.agora.ui.components.AgoraDropdownMenuItem
+import com.newoether.agora.ui.components.DialogWindowEdgeToEdge
 import com.newoether.agora.ui.components.sheetOptionClickable
+import com.newoether.agora.ui.motion.LocalAgoraMotionPolicy
+import com.newoether.agora.ui.motion.MotionAwareModalBottomSheet as ModalBottomSheet
+import java.util.UUID
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+private class PromptEditor(val entry: SystemPromptEntry, val creating: Boolean)
 
 private const val DUPLICATE_TITLE_TOKEN = "__AGORA_PROMPT_TITLE__"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsPromptsPage(viewModel: ChatViewModel, onBack: () -> Unit) {
-    val systemPrompts by viewModel.settings.systemPrompts.collectAsState()
-    val activeSystemPromptId by viewModel.settings.activeSystemPromptId.collectAsState()
-    val showDocFab by viewModel.settings.showDocumentationFab.collectAsState()
-    var editingEntry by remember { mutableStateOf<SystemPromptEntry?>(null) }
+internal fun SettingsPromptsPage(
+    prompts: SystemPromptSettings,
+    documentation: StateFlow<Boolean>,
+    onBack: () -> Unit,
+) {
+    val emitSnackbar = LocalSnackbarMessage.current
+    val (systemPrompts, activeSystemPromptId) = prompts.catalog.collectAsState().value
+    var saving by remember { mutableStateOf(false) }
+    val showDocFab by documentation.collectAsState()
+    var editingEntry by remember { mutableStateOf<PromptEditor?>(null) }
     var showDeletePromptConfirm by remember { mutableStateOf<SystemPromptEntry?>(null) }
     var showTemplatePicker by remember { mutableStateOf(false) }
     var templateActionInFlight by remember { mutableStateOf(false) }
     var templateActionGeneration by remember { mutableIntStateOf(0) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    fun report(result: PromptSave) {
+        if (result != PromptSave.SAVED) emitSnackbar(
+            context.getString(if (result == PromptSave.STALE) R.string.lib_stale else R.string.img_save_failed),
+        )
+    }
     val motionPolicy = LocalAgoraMotionPolicy.current
     val templateSheetState = rememberModalBottomSheetState()
     val duplicateTitleTemplate = stringResource(
@@ -69,7 +83,7 @@ fun SettingsPromptsPage(viewModel: ChatViewModel, onBack: () -> Unit) {
         if (!templateActionInFlight) {
             templateActionInFlight = true
             val actionGeneration = ++templateActionGeneration
-            editingEntry = entry
+            editingEntry = PromptEditor(entry, creating = true)
             if (motionPolicy.allowSpatialTransitions) {
                 scope.launch {
                     try {
@@ -89,38 +103,40 @@ fun SettingsPromptsPage(viewModel: ChatViewModel, onBack: () -> Unit) {
     }
 
     BackHandler(enabled = editingEntry != null) {
-        editingEntry = null
+        if (!saving) editingEntry = null
     }
 
     GuardedAnimatedContent(
         targetState = editingEntry,
         forward = editingEntry != null,
-        contentKey = { entry -> entry?.id },
-    ) { currentEntry ->
-        if (currentEntry != null) {
+        contentKey = { editor -> editor?.entry?.id },
+    ) { editor ->
+        if (editor != null) {
             SettingsSecondaryPane {
                 SystemPromptEditorPage(
-                    entry = currentEntry,
+                    entry = editor.entry,
+                    isNew = editor.creating,
+                    saveEnabled = !saving,
                     onSave = { title, systemItems, userItems, assistantItems ->
-                        if (systemPrompts.any { it.id == currentEntry.id }) {
-                            viewModel.settings.updateSystemPrompt(
-                                currentEntry.id,
-                                title,
-                                systemItems,
-                                userItems,
-                                assistantItems,
+                        if (!saving && editingEntry === editor) {
+                            saving = true
+                            val pending = prompts.save(
+                                editor.entry, editor.creating, title, systemItems, userItems, assistantItems,
                             )
-                        } else {
-                            viewModel.settings.addSystemPrompt(
-                                title,
-                                systemItems,
-                                userItems,
-                                assistantItems,
-                            )
+                            scope.launch {
+                                try {
+                                    val result = pending.await()
+                                    if (editingEntry === editor) {
+                                        report(result)
+                                        if (result == PromptSave.SAVED) editingEntry = null
+                                    }
+                                } finally {
+                                    saving = false
+                                }
+                            }
                         }
-                        editingEntry = null
                     },
-                    onBack = { editingEntry = null },
+                    onBack = { if (!saving && editingEntry === editor) editingEntry = null },
                     showDocFab = showDocFab,
                 )
             }
@@ -128,14 +144,17 @@ fun SettingsPromptsPage(viewModel: ChatViewModel, onBack: () -> Unit) {
             PromptList(
                 systemPrompts = systemPrompts,
                 activeSystemPromptId = activeSystemPromptId,
-                onSelectPrompt = { viewModel.settings.setActiveSystemPrompt(it) },
-                onEdit = { editingEntry = it },
+                onSelectPrompt = { entry ->
+                    val pending = prompts.select(entry)
+                    scope.launch { report(pending.await()) }
+                },
+                onEdit = { editingEntry = PromptEditor(it, creating = false) },
                 onDuplicate = { entry ->
                     val copyTitle = duplicateTitleTemplate.replace(
                         DUPLICATE_TITLE_TOKEN,
                         entry.title,
                     )
-                    editingEntry = entry.duplicateAsDraft(copyTitle)
+                    editingEntry = PromptEditor(entry.duplicateAsDraft(copyTitle), creating = true)
                 },
                 onAdd = {
                     templateActionGeneration += 1
@@ -209,8 +228,11 @@ fun SettingsPromptsPage(viewModel: ChatViewModel, onBack: () -> Unit) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        viewModel.settings.deleteSystemPrompt(entry.id)
-                        showDeletePromptConfirm = null
+                        if (showDeletePromptConfirm === entry) {
+                            showDeletePromptConfirm = null
+                            val pending = prompts.delete(entry)
+                            scope.launch { report(pending.await()) }
+                        }
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
                 ) { Text(stringResource(R.string.provider_delete)) }
@@ -240,7 +262,7 @@ private fun List<PromptTemplateItem>.copyWithNewIds(): List<PromptTemplateItem> 
 private fun PromptList(
     systemPrompts: List<SystemPromptEntry>,
     activeSystemPromptId: String?,
-    onSelectPrompt: (String) -> Unit,
+    onSelectPrompt: (SystemPromptEntry) -> Unit,
     onEdit: (SystemPromptEntry) -> Unit,
     onDuplicate: (SystemPromptEntry) -> Unit,
     onAdd: () -> Unit,
@@ -276,7 +298,7 @@ private fun PromptList(
                                 Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             },
                             leadingContent = {
-                                RadioButton(selected = entry.id == activeSystemPromptId, onClick = { onSelectPrompt(entry.id) }, modifier = Modifier.size(24.dp))
+                                RadioButton(selected = entry.id == activeSystemPromptId, onClick = { onSelectPrompt(entry) }, modifier = Modifier.size(24.dp))
                             },
                             trailingContent = {
                                 Box {
@@ -291,7 +313,7 @@ private fun PromptList(
                                 }
                             },
                             leadingSpacing = 16.dp,
-                            modifier = Modifier.clickable { onSelectPrompt(entry.id) }.padding(start = 8.dp)
+                            modifier = Modifier.clickable { onSelectPrompt(entry) }.padding(start = 8.dp)
                         )
                     }
                 }

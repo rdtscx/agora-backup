@@ -70,9 +70,8 @@ class SemanticMetadataWorker(
     }
 
     private suspend fun wakeActiveCache(database: ChatDatabase, settings: SettingsManager) {
-        if (!settings.autoCacheEnabled.first()) return
-        val modelId = settings.activeEmbeddingModelId.first()
-        if (modelId.isBlank() || settings.embeddingModels.first().none { it.id == modelId }) return
+        if (!settings.application.autoCacheEnabled.first()) return
+        val modelId = settings.search.embeddingCatalog.first().active?.id ?: return
         val ledger = database.semanticIndexDao().getLedger(modelId) ?: return
         if (ledger.state != SemanticIndexLedgerEntity.STATE_CURRENT) {
             EmbeddingCacheGate.admit(applicationContext, modelId) {
@@ -87,7 +86,7 @@ class SemanticMetadataWorker(
         internal const val PAGE_SIZE = 16
 
         /** Callers check the durable completion row before requesting this one-time worker. */
-        suspend fun schedule(workManager: WorkManager = WorkManager.getInstance()) {
+        suspend fun schedule(workManager: WorkManager) {
             val request = OneTimeWorkRequestBuilder<SemanticMetadataWorker>()
                 .addTag(TAG)
                 .build()

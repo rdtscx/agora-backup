@@ -1,10 +1,19 @@
 package com.newoether.agora.data
 
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.JsonObject
 
 internal object NativeBackupSecretsPolicy {
-    suspend fun capture(sm: SettingsManager): NativeBackupSecrets {
-        val shellSecrets = sm.shellDevices.first()
+    suspend fun capture(
+        sm: SettingsManager,
+        embeddingModels: List<EmbeddingModelConfig>? = null,
+        providerCredentials: ProviderCredentials? = null,
+        tools: ToolArchiveSnapshot? = null,
+        speech: SpeechBackup? = null,
+    ): NativeBackupSecrets {
+        val credentials = providerCredentials ?: sm.providerCatalog.archive.capture().credentials
+        val archiveTools = tools ?: sm.tools.archive.capture()
+        val shellSecrets = archiveTools.devices
             .mapNotNull { device ->
                 ShellDeviceSecrets(
                     apiKey = device.apiKey,
@@ -18,21 +27,22 @@ internal object NativeBackupSecretsPolicy {
                     ?.let { device.id to it }
             }
             .toMap()
-        val embeddingSecrets = sm.embeddingModels.first()
-            .filter { it.type == EmbeddingModelType.REMOTE && it.remoteApiKey.isNotBlank() }
-            .associate { it.id to it.remoteApiKey }
-        val mcpSecrets = sm.mcpServers.first()
+        val embeddingSecrets = (embeddingModels ?: sm.search.embeddingModels.first()).uniqueRemoteModels()
+            .filterValues { it.remoteApiKey.isNotBlank() }
+            .mapValues { it.value.remoteApiKey }
+        val mcpSecrets = archiveTools.servers
             .filter { it.headers.isNotEmpty() }
             .associate { it.id to it.headers }
+        val voice = speech ?: SpeechBackup.capture(sm)
         return NativeBackupSecrets(
-            apiKeys = sm.apiKeys.first(),
-            activeApiKeyIds = sm.activeApiKeyIds.first(),
-            webSearchApiKeys = sm.webSearchApiKeys.first(),
-            proxyPassword = sm.proxyPassword.first(),
+            apiKeys = credentials.keys,
+            activeApiKeyIds = credentials.activeIds,
+            webSearchApiKeys = sm.webSearch.captureKeys(),
+            proxyPassword = sm.proxy.proxyPassword.first(),
             shellDevices = shellSecrets,
             embeddingApiKeys = embeddingSecrets,
-            speechRecognitionApiKeys = SpeechRecognitionPortableSettings.captureSecrets(sm.speechRecognition),
-            textToSpeechApiKeys = TextToSpeechPortableSettings.captureSecrets(sm.textToSpeech),
+            speechRecognitionApiKeys = voice.input.configs.cloudKeys(),
+            textToSpeechApiKeys = voice.output.configs.cloudKeys(),
             mcpHeaders = mcpSecrets,
         )
     }
@@ -41,148 +51,44 @@ internal object NativeBackupSecretsPolicy {
         data: NativeBackupSecrets,
         sm: SettingsManager,
         replace: Boolean,
+        archiveSettings: JsonObject? = null,
+        bindingsHandledBySettings: Boolean = false,
     ): List<String> {
         val warnings = mutableListOf<String>()
 
-        val importedIdMap = mutableMapOf<String, String>()
-        val finalKeys = if (replace) {
-            data.apiKeys
-        } else {
-            val merged = sm.apiKeys.first().toMutableList()
-            for (imported in data.apiKeys) {
-                val sameId = merged.indexOfFirst { it.id == imported.id }
-                when {
-                    sameId >= 0 -> {
-                        merged[sameId] = imported
-                        importedIdMap[imported.id] = imported.id
-                    }
-                    else -> {
-                        val semanticMatch = merged.firstOrNull {
-                            it.provider == imported.provider && it.key == imported.key
-                        }
-                        if (semanticMatch != null) {
-                            importedIdMap[imported.id] = semanticMatch.id
-                        } else {
-                            merged += imported
-                            importedIdMap[imported.id] = imported.id
-                        }
-                    }
-                }
-            }
-            merged
+        if (!bindingsHandledBySettings && (replace || data.apiKeys.isNotEmpty() || data.activeApiKeyIds.isNotEmpty())) {
+            sm.providerCatalog.archive.restore(archiveSettings, null, ProviderKeyImport(data, replace), warnings)
         }
-        if (replace) data.apiKeys.forEach { importedIdMap[it.id] = it.id }
-        sm.saveApiKeys(finalKeys)
 
-        val importedActiveIds = data.activeApiKeyIds.mapValues { (_, id) ->
-            importedIdMap[id] ?: id
-        }.filterValues { id -> finalKeys.any { it.id == id } }
-        val finalActiveIds = if (replace) {
-            importedActiveIds
-        } else {
-            sm.activeApiKeyIds.first() + importedActiveIds
+        if (!bindingsHandledBySettings) {
+            sm.tools.archive.restore(archiveSettings, null, false, ToolKeyImport(data, replace), warnings)
         }
-        sm.saveActiveApiKeyIds(finalActiveIds)
 
-        val finalWebKeys = if (replace) {
-            data.webSearchApiKeys
-        } else {
-            sm.webSearchApiKeys.first() + data.webSearchApiKeys
+        if (!sm.webSearch.restoreKeys(data.webSearchApiKeys, replace)) {
+            warnings += "skipped Web Search key merge because the existing credential record could not be read"
         }
-        sm.saveWebSearchApiKeys(finalWebKeys)
 
         if (replace || data.proxyPassword.isNotBlank()) {
-            sm.saveProxyPassword(data.proxyPassword)
+            sm.proxy.saveProxyPassword(data.proxyPassword)
         }
 
-        val shellDevices = sm.shellDevices.first()
-        val shellById = data.shellDevices
-        var orphanShellSecrets = 0
-        val restoredShell = shellDevices.map { device ->
-            val byId = shellById[device.id]
-            val legacyApiKey = data.shellApiKeys[device.name]
-            when {
-                byId != null -> device.copy(
-                    apiKey = byId.apiKey,
-                    sshPassword = byId.sshPassword,
-                    sshPrivateKey = byId.sshPrivateKey ?: if (replace) "" else device.sshPrivateKey,
-                    sshKeyPassphrase = byId.sshKeyPassphrase ?: if (replace) "" else device.sshKeyPassphrase,
-                )
-                legacyApiKey != null -> device.copy(
-                    apiKey = legacyApiKey,
-                    sshPassword = if (replace) "" else device.sshPassword,
-                    sshPrivateKey = if (replace) "" else device.sshPrivateKey,
-                    sshKeyPassphrase = if (replace) "" else device.sshKeyPassphrase,
-                )
-                replace -> device.withoutSecrets()
-                else -> device
-            }
-        }
-        orphanShellSecrets += shellById.keys.count { id -> shellDevices.none { it.id == id } }
-        orphanShellSecrets += data.shellApiKeys.keys.count { name ->
-            shellDevices.none { it.name == name }
-        }
-        if (orphanShellSecrets > 0) {
-            warnings += "ignored $orphanShellSecrets shell credential record(s) without a matching device"
-        }
-        sm.saveShellDevices(restoredShell)
-
-        val embeddingModels = sm.embeddingModels.first()
-        val embeddingIds = embeddingModels.mapTo(mutableSetOf()) { it.id }
-        val orphanEmbeddingSecrets = data.embeddingApiKeys.keys.count { it !in embeddingIds }
-        if (orphanEmbeddingSecrets > 0) {
-            warnings +=
-                "ignored $orphanEmbeddingSecrets embedding credential record(s) without a matching model"
-        }
-        sm.saveEmbeddingModels(
-            embeddingModels.map { model ->
-                if (model.type != EmbeddingModelType.REMOTE) {
-                    model
-                } else {
-                    val imported = data.embeddingApiKeys[model.id]
-                    when {
-                        imported != null -> model.copy(remoteApiKey = imported)
-                        replace -> model.copy(remoteApiKey = "")
-                        else -> model
-                    }
-                }
-            },
-        )
-
-        val orphanSpeechSecrets = SpeechRecognitionPortableSettings.restoreSecrets(
-            data.speechRecognitionApiKeys,
-            sm.speechRecognition,
-            replace,
-        )
-        if (orphanSpeechSecrets > 0) {
-            warnings += "ignored $orphanSpeechSecrets speech recognition credential record(s) without a matching config"
+        if (!bindingsHandledBySettings && (replace || data.embeddingApiKeys.isNotEmpty())) {
+            sm.search.embeddings.restore(
+                EmbeddingImport(
+                    settings = archiveSettings,
+                    replace = null,
+                    legacySecrets = false,
+                    keys = EmbeddingKeys(data.embeddingApiKeys, replace),
+                ),
+                warnings,
+            )
         }
 
-        val orphanTtsSecrets = TextToSpeechPortableSettings.restoreSecrets(
-            data.textToSpeechApiKeys,
-            sm.textToSpeech,
-            replace,
-        )
-        if (orphanTtsSecrets > 0) {
-            warnings += "ignored $orphanTtsSecrets text-to-speech credential record(s) without a matching config"
+        if (!bindingsHandledBySettings) {
+            val keys = SpeechBackupKeys(data, replace)
+            sm.speechRecognition.restore(archiveSettings, null, keys.input, warnings)
+            sm.textToSpeech.restore(archiveSettings, null, keys.output, warnings)
         }
-
-        val mcpServers = sm.mcpServers.first()
-        val mcpIds = mcpServers.mapTo(mutableSetOf()) { it.id }
-        val orphanMcpSecrets = data.mcpHeaders.keys.count { it !in mcpIds }
-        if (orphanMcpSecrets > 0) {
-            warnings += "ignored $orphanMcpSecrets MCP header record(s) without a matching server"
-        }
-        sm.saveMcpServers(
-            mcpServers.map { server ->
-                val imported = data.mcpHeaders[server.id]
-                when {
-                    imported != null -> server.copy(headers = imported)
-                    replace -> server.copy(headers = emptyMap())
-                    else -> server
-                }
-            },
-        )
 
         return warnings
     }

@@ -30,6 +30,7 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkObject
+import io.mockk.slot
 import io.mockk.unmockkObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -282,7 +283,7 @@ class TaskGenerationTransitionsTest {
 
         init {
             coEvery { conversations.getMessage(any()) } answers { messages[firstArg<String>()] }
-            coEvery { conversations.restoreBranchSelections("conversation") } returns emptyMap()
+            coEvery { conversations.branchSelections.restoreBranchSelections("conversation") } returns emptyMap()
             coEvery {
                 conversations.createRunWithMessages(any(), any(), any(), any(), any(), any())
             } answers {
@@ -292,18 +293,21 @@ class TaskGenerationTransitionsTest {
             }
             coEvery { manager.resolvedFixedContextTokenCost(any(), any()) } returns 0
             every { manager.includesAssistantReasoning(any(), any()) } returns false
+            val callbackSlot = slot<GenerationCallbacks>()
             coEvery {
                 manager.generate(
-                    any(), any(), any(), any(), any(), any(), any(),
-                    any(), any(), any(), any(), any(), any(), any(),
+                    request = any(),
+                    generationJob = any(), callbacks = capture(callbackSlot),
+                    streamScope = any(), requestTrace = any(),
                 )
             } coAnswers {
+                val request = arg<com.newoether.agora.viewmodel.BoundRunGenerationRequest>(0)
                 val identity = RunEffectIdentity(
-                    conversationId = arg(0), ownerToken = arg(6), runId = arg(4),
-                    pass = arg(5), effectId = "finalize-${arg<String>(4)}-0",
+                    conversationId = request.conversationId, ownerToken = request.uiToken, runId = request.runId,
+                    pass = request.pass, effectId = "finalize-${request.runId}-0",
                 )
-                val callbacks = arg<GenerationCallbacks>(11)
-                checkNotNull(callbacks.onRunFinalizationRequested(
+                val callbacks = callbackSlot.captured
+                checkNotNull(callbacks.effects.onRunFinalizationRequested(
                     identity, RunStatus.COMPLETED, RunEndReason.CONTINUATION_PENDING, false,
                 ))
                 val assistant = Assistant(identity, requireNotNull(currentCoroutineContext()[Job]))
@@ -317,7 +321,7 @@ class TaskGenerationTransitionsTest {
                 // Model an already chosen terminal write that survives cancellation and returns late.
                 withContext(NonCancellable) {
                     returnGeneration.await()
-                    if (!deferPersistence) check(callbacks.onRunFinalizationCompleted(identity, true))
+                    if (!deferPersistence) check(callbacks.effects.onRunFinalizationCompleted(identity, true))
                 }
                 // The production BoundRun launcher, not the fixture, retains and publishes the request.
                 GenerationExecutionResult(followUpParentMessageId = "next-tool-boundary")
@@ -411,8 +415,9 @@ class TaskGenerationTransitionsTest {
             }
             coVerify(exactly = 1) {
                 manager.generate(
-                    any(), any(), any(), any(), any(), any(), any(),
-                    any(), any(), any(), any(), any(), any(), any(),
+                    request = any(),
+                    generationJob = any(), callbacks = any(),
+                    streamScope = any(), requestTrace = any(),
                 )
             }
         }

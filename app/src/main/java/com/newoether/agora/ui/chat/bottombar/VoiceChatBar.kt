@@ -70,16 +70,12 @@ import com.newoether.agora.ui.common.LocalAgoraHaptics
 import com.newoether.agora.ui.components.AgoraDropdownMenuItem
 import com.newoether.agora.ui.components.AgoraExposedDropdownMenu
 import com.newoether.agora.ui.theme.chatCompactWidth
-import com.newoether.agora.viewmodel.ConversationComposerController
-import com.newoether.agora.viewmodel.ConversationComposerSubmissionController
 import com.newoether.agora.viewmodel.VoiceChatController
 import com.newoether.agora.viewmodel.VoiceChatPhase
 import com.newoether.agora.viewmodel.VoiceChatUiState
 import com.newoether.agora.viewmodel.VoiceTurnDetail
 import com.newoether.agora.ui.motion.LocalAgoraMotionPolicy
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -118,27 +114,13 @@ internal class ComposerAttachmentIngress(
 )
 
 @Composable
-internal fun rememberComposerAttachmentIngress(
-    composer: ChatComposerState,
-    composerController: ConversationComposerController,
-    submissionController: ConversationComposerSubmissionController,
-): ComposerAttachmentIngress {
+internal fun rememberComposerAttachmentIngress(draft: ComposerDraft): ComposerAttachmentIngress {
     val context = LocalContext.current
     val haptics = LocalAgoraHaptics.current
     val scope = rememberCoroutineScope()
-
-    suspend fun withOwner(ownerId: String, action: suspend () -> Unit): Boolean {
-        if (submissionController.snapshot(ownerId).isFrozen) return false
-        composerController.load(ownerId)
-        return try {
-            if (submissionController.snapshot(ownerId).isFrozen) false else {
-                action()
-                true
-            }
-        } finally {
-            withContext(NonCancellable) { composerController.release(ownerId) }
-        }
-    }
+    val composer = draft.dialogs
+    val composerController = draft.controller
+    val submissionController = draft.submissions
 
     fun importUris(ownerId: String, uris: List<Uri>, forcedType: String? = null, emitSuccessHaptic: Boolean = true) {
         if (uris.isEmpty() || submissionController.snapshot(ownerId).isFrozen) return
@@ -153,12 +135,13 @@ internal fun rememberComposerAttachmentIngress(
             composer.reportUnsupportedFiles(rejected)
             if (attachments.isEmpty()) return@launch
             var imported = false
-            if (withOwner(ownerId) {
+            editComposerAttachments(ownerId, composerController, submissionController) {
                 for (attachment in attachments) {
                     if (submissionController.snapshot(ownerId).isFrozen) break
                     imported = composerController.importAttachment(ownerId, attachment) || imported
                 }
-            } && imported && emitSuccessHaptic) haptics.selection()
+            }
+            if (imported && emitSuccessHaptic) haptics.selection()
         }
     }
 
@@ -292,11 +275,19 @@ internal fun rememberVoiceChatLaunchers(
     val context = LocalContext.current
     val latestOwnerId by rememberUpdatedState(ownerId)
     val latestVoiceChat by rememberUpdatedState(voiceChat)
+    var audioRequestOwner by rememberSaveable { mutableStateOf<String?>(null) }
+    var cameraRequestCall by rememberSaveable { mutableStateOf<String?>(null) }
+    var screenRequestCall by rememberSaveable { mutableStateOf<String?>(null) }
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        val requestedBy = audioRequestOwner
+        audioRequestOwner = null
         val controller = latestVoiceChat ?: return@rememberLauncherForActivityResult
+        if (requestedBy != latestOwnerId || controller.uiState.value.isSessionOpen) {
+            return@rememberLauncherForActivityResult
+        }
         if (granted) {
             controller.start(latestOwnerId)
         } else {
@@ -307,7 +298,10 @@ internal fun rememberVoiceChatLaunchers(
     val liveCameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        val requestedBy = cameraRequestCall
+        cameraRequestCall = null
         val controller = latestVoiceChat ?: return@rememberLauncherForActivityResult
+        if (!controller.uiState.value.ownsVisionPermission(requestedBy)) return@rememberLauncherForActivityResult
         if (granted) {
             controller.enableLiveCamera(front = false)
         } else {
@@ -318,9 +312,13 @@ internal fun rememberVoiceChatLaunchers(
     val screenCaptureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
+        val requestedBy = screenRequestCall
+        screenRequestCall = null
+        val controller = latestVoiceChat ?: return@rememberLauncherForActivityResult
+        if (!controller.uiState.value.ownsVisionPermission(requestedBy)) return@rememberLauncherForActivityResult
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            latestVoiceChat?.startScreenShare(result.resultCode, data)
+            controller.startScreenShare(result.resultCode, data)
         }
     }
 
@@ -334,7 +332,8 @@ internal fun rememberVoiceChatLaunchers(
                 ) == PackageManager.PERMISSION_GRANTED
                 if (granted) {
                     controller.start(latestOwnerId)
-                } else {
+                } else if (audioRequestOwner == null) {
+                    audioRequestOwner = latestOwnerId
                     audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             },
@@ -346,16 +345,19 @@ internal fun rememberVoiceChatLaunchers(
                 ) == PackageManager.PERMISSION_GRANTED
                 if (granted) {
                     controller.enableLiveCamera(front = false)
-                } else {
+                } else if (cameraRequestCall == null) {
+                    cameraRequestCall = controller.uiState.value.callId ?: return@VoiceChatActionLaunchers
                     liveCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                 }
             },
             startScreenShare = {
                 val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
                     ?: return@VoiceChatActionLaunchers
+                if (screenRequestCall != null) return@VoiceChatActionLaunchers
+                screenRequestCall = latestVoiceChat?.uiState?.value?.callId ?: return@VoiceChatActionLaunchers
                 runCatching {
                     screenCaptureLauncher.launch(manager.createScreenCaptureIntent())
-                }
+                }.onFailure { screenRequestCall = null }
             },
         )
     }

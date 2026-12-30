@@ -31,29 +31,17 @@ class BoundRunGenerationLauncherTest {
     @Test
     fun launchesOnePassWithLoadedKeyAndIdentifiedRuntimeCallbacks() = runBlocking {
         val fixture = Fixture()
-        var generationJob: Job? = null
+        val generationJob = slot<Job>()
         val callbacks = slot<GenerationCallbacks>()
         coEvery {
             fixture.manager.generate(
-                conversationId = "conversation",
-                modelMessageId = "model-message",
-                startTime = 100L,
-                modelName = "provider:model",
-                runId = "run",
-                pass = 3,
-                ownerToken = fixture.uiToken,
-                config = fixture.config,
-                ctx = fixture.generationContext,
-                providerInstances = fixture.snapshot.providerInstances,
-                generationJob = any(),
+                request = fixture.request,
+                generationJob = capture(generationJob),
                 callbacks = capture(callbacks),
                 streamScope = fixture.state.streamScope,
                 requestTrace = any(),
             )
-        } coAnswers {
-            generationJob = arg(10)
-            GenerationExecutionResult()
-        }
+        } returns GenerationExecutionResult()
         mockDebugLog()
         try {
             fixture.launcher.launch(fixture.request, fixture.state)
@@ -62,14 +50,16 @@ class BoundRunGenerationLauncherTest {
             unmockkObject(DebugLog, CloudDebugLog)
         }
 
-        assertSame(currentCoroutineContext()[Job], generationJob)
+        assertSame(currentCoroutineContext()[Job], generationJob.captured)
         coVerify(exactly = 1) {
             fixture.compactController.automaticNeeded(
                 conversationId = "conversation",
                 contextLimit = 4096,
                 // The threshold measures the main request, so it carries the main model id.
                 config = fixture.snapshot.automaticCompact.copy(
-                    mainModelId = fixture.config.modelId,
+                    accounting = fixture.snapshot.automaticCompact.accounting.copy(
+                        mainModelId = fixture.config.modelId,
+                    ),
                 ),
             )
         }
@@ -84,8 +74,7 @@ class BoundRunGenerationLauncherTest {
             val callbacks = slot<GenerationCallbacks>()
             coEvery {
                 fixture.manager.generate(
-                    any(), any(), any(), any(), any(), any(), any(),
-                    any(), any(), any(), any(), capture(callbacks), any(), any(),
+                    any(), any(), capture(callbacks), any(), any(),
                 )
             } returns GenerationExecutionResult()
             mockDebugLog()
@@ -110,16 +99,15 @@ class BoundRunGenerationLauncherTest {
         coEvery {
             fixture.compactController.automaticNeeded(any(), any(), any())
         } returns true
+        val callbacks = slot<GenerationCallbacks>()
         coEvery {
             fixture.manager.generate(
-                any(), any(), any(), any(), any(), any(), any(),
-                any(), any(), any(), any(), any(), any(), any(),
+                any(), any(), capture(callbacks), any(), any(),
             )
         } coAnswers {
-            val callbacks = arg<GenerationCallbacks>(11)
             assertEquals(
                 ToolRoundBoundaryDecision.CompleteForFollowUp,
-                callbacks.onToolRoundPersisted(),
+                callbacks.captured.onToolRoundPersisted(),
             )
             GenerationExecutionResult(
                 followUpParentMessageId = "result-boundary",
@@ -145,16 +133,7 @@ class BoundRunGenerationLauncherTest {
         val fixture = Fixture()
         coEvery {
             fixture.manager.generate(
-                conversationId = any(),
-                modelMessageId = any(),
-                startTime = any(),
-                modelName = any(),
-                runId = any(),
-                pass = any(),
-                ownerToken = any(),
-                config = any(),
-                ctx = any(),
-                providerInstances = any(),
+                request = any(),
                 generationJob = any(),
                 callbacks = any(),
                 streamScope = any(),
@@ -188,16 +167,7 @@ class BoundRunGenerationLauncherTest {
         assertEquals("Error: configuration failed", failedMessage.captured.text)
         coVerify(exactly = 1) {
             fixture.manager.generate(
-                conversationId = any(),
-                modelMessageId = any(),
-                startTime = any(),
-                modelName = any(),
-                runId = any(),
-                pass = any(),
-                ownerToken = any(),
-                config = any(),
-                ctx = any(),
-                providerInstances = any(),
+                request = any(),
                 generationJob = any(),
                 callbacks = any(),
                 streamScope = any(),
@@ -213,8 +183,7 @@ class BoundRunGenerationLauncherTest {
         val fixture = Fixture()
         coEvery {
             fixture.manager.generate(
-                any(), any(), any(), any(), any(), any(), any(),
-                any(), any(), any(), any(), any(), any(), any(),
+                any(), any(), any(), any(), any(),
             )
         } throws
             CancellationException("stop")

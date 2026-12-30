@@ -1,8 +1,13 @@
 package com.newoether.agora.data
 
+import com.newoether.agora.data.repository.decodeStoredSelections
+import com.newoether.agora.data.repository.encodeStoredSelections
 import com.newoether.agora.data.NativeExportChatEntity as ExportChatEntity
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import android.util.JsonReader
 import com.newoether.agora.automation.LoopPolicy
 import com.newoether.agora.data.DataImporter.ImportStrategy
@@ -29,7 +34,6 @@ import com.newoether.agora.model.MessageSource
 import com.newoether.agora.model.MessageStatus
 import com.newoether.agora.model.Participant
 import com.newoether.agora.model.RunEndReason
-import com.newoether.agora.service.MaintenanceDebtWorker
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -38,23 +42,12 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.util.UUID
 
-internal fun decodeStoredSelections(raw: String?): Map<String?, String> {
-    if (raw.isNullOrBlank()) return emptyMap()
-    return runCatching {
-        Json.decodeFromString<Map<String, String>>(raw)
-            .mapKeys { if (it.key == "null") null else it.key }
-    }.getOrDefault(emptyMap())
-}
-
-internal fun encodeStoredSelections(selections: Map<String?, String>): String =
-    Json.encodeToString(selections.mapKeys { it.key ?: "null" })
-
 internal class NativeConversationGraphImporter(
     private val database: ChatDatabase,
     private val chatDao: ChatDao,
     private val importJson: Json,
     private val mediaRestorer: NativeConversationMediaRestorer,
-    private val scheduleMaintenance: () -> Unit = { MaintenanceDebtWorker.schedule() },
+    private val scheduleMaintenance: () -> Unit,
 ) {
     private companion object {
         const val IMPORT_MESSAGE_BATCH_SIZE = 64
@@ -644,49 +637,70 @@ internal class NativeConversationGraphImporter(
             onProgress(PROGRESS_PREPARED)
             var writtenCount = 0
             val at = System.currentTimeMillis()
-            database.withSemanticGraphMutation(
-                snapshot = semanticSnapshot,
-                clearMessageIds = plannedRunGraph.assignments.keys,
-                clearAllEmbeddings = strategy == ImportStrategy.REPLACE,
-                updatedAt = at,
-            ) {
-                if (strategy == ImportStrategy.REPLACE) {
-                    chatDao.deleteAllLoops()
-                    chatDao.deleteAllConversations()
-                    chatDao.deleteAllTasks()
-                }
-                headers.tasks.forEach { chatDao.upsertTask(it) }
-                conversations.forEach { chatDao.upsertConversation(it) }
-                for (run in plannedRunGraph.runs) {
-                    if (chatDao.getRun(run.id) == null) chatDao.insertRun(run)
-                }
-                for (batch in prepared.chunked(IMPORT_MESSAGE_BATCH_SIZE)) {
-                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    val existingIds = if (strategy == ImportStrategy.MERGE) {
-                        chatDao.findExistingMessageIds(batch.map { it.id }).toSet()
-                    } else emptySet()
-                    batch.forEach { message ->
-                        if (message.id !in existingIds || message.images.isNotEmpty()) chatDao.upsertMessage(message)
+            // Keep Room's return and media adoption together. The caller can still cancel
+            // the transaction at each batch and at the last boundary before Room commits.
+            val caller = currentCoroutineContext()
+            caller.ensureActive()
+            withContext(NonCancellable) {
+                database.withSemanticGraphMutation(
+                    snapshot = semanticSnapshot,
+                    clearMessageIds = plannedRunGraph.assignments.keys,
+                    clearAllEmbeddings = strategy == ImportStrategy.REPLACE,
+                    updatedAt = at,
+                ) {
+                    caller.ensureActive()
+                    if (strategy == ImportStrategy.REPLACE) {
+                        chatDao.deleteAllLoops()
+                        chatDao.deleteAllConversations()
+                        chatDao.deleteAllTasks()
                     }
-                    writtenCount += batch.size
-                    onProgress(
-                        PROGRESS_PREPARED + (PROGRESS_WRITTEN - PROGRESS_PREPARED) *
-                            (writtenCount.toFloat() / preparedCount.coerceAtLeast(1)).coerceAtMost(1f),
-                    )
+                    for (task in headers.tasks) {
+                        caller.ensureActive()
+                        chatDao.upsertTask(task)
+                    }
+                    for (conversation in conversations) {
+                        caller.ensureActive()
+                        chatDao.upsertConversation(conversation)
+                    }
+                    for (run in plannedRunGraph.runs) {
+                        caller.ensureActive()
+                        if (chatDao.getRun(run.id) == null) chatDao.insertRun(run)
+                    }
+                    for (batch in prepared.chunked(IMPORT_MESSAGE_BATCH_SIZE)) {
+                        caller.ensureActive()
+                        val existingIds = if (strategy == ImportStrategy.MERGE) {
+                            chatDao.findExistingMessageIds(batch.map { it.id }).toSet()
+                        } else emptySet()
+                        batch.forEach { message ->
+                            if (message.id !in existingIds || message.images.isNotEmpty()) chatDao.upsertMessage(message)
+                        }
+                        writtenCount += batch.size
+                        onProgress(
+                            PROGRESS_PREPARED + (PROGRESS_WRITTEN - PROGRESS_PREPARED) *
+                                (writtenCount.toFloat() / preparedCount.coerceAtLeast(1)).coerceAtMost(1f),
+                        )
+                    }
+                    for (loop in headers.loops) {
+                        caller.ensureActive()
+                        chatDao.upsertLoop(loop)
+                    }
+                    importedSettings.keys.forEach { conversationId ->
+                        caller.ensureActive()
+                        chatDao.deleteConversationSettingsTransfer(conversationId)
+                    }
+                    chatDao.upsertConversationSettingsImportTransfer(settingsTransfer)
+                    MaintenanceDebtEntity.RECONCILE_KINDS.forEach { kind ->
+                        database.maintenanceDebtDao().enqueue(
+                            kind,
+                            MaintenanceDebtEntity.RECONCILE_IDENTITY,
+                            at,
+                        )
+                    }
+                    caller.ensureActive()
                 }
-                headers.loops.forEach { chatDao.upsertLoop(it) }
-                importedSettings.keys.forEach { conversationId ->
-                    chatDao.deleteConversationSettingsTransfer(conversationId)
-                }
-                chatDao.upsertConversationSettingsImportTransfer(settingsTransfer)
-                MaintenanceDebtEntity.RECONCILE_KINDS.forEach { kind ->
-                    database.maintenanceDebtDao().enqueue(
-                        kind,
-                        MaintenanceDebtEntity.RECONCILE_IDENTITY,
-                        at,
-                    )
-                }
+                restoredMedia.adopt()
             }
+            caller.ensureActive()
         }
         scheduleMaintenance()
         onProgress(1f)

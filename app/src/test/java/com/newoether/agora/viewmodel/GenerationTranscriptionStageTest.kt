@@ -23,7 +23,7 @@ class GenerationTranscriptionStageTest {
         val manager = mockk<TranscriptionManager>()
         val execution = GenerationTranscriptionStage(manager).newExecution()
 
-        val outcome = execution.execute(request(GenerationContext())) { _, _ ->
+        val outcome = execution.execute(request(ImageTranscription())) { _, _ ->
             fail("No snapshot expected")
         }
 
@@ -45,21 +45,14 @@ class GenerationTranscriptionStageTest {
                 "conversation",
                 "run",
                 2,
-                "provider",
-                "model",
-                "key",
-                null,
-                "prompt",
+                enabledContext(),
                 null,
                 "assistant",
                 10L,
-                false,
-                "5m",
-                null,
                 any(),
             )
         } coAnswers {
-            val progress = arg<suspend (ChatMessage) -> Unit>(15)
+            val progress = arg<suspend (ChatMessage) -> Unit>(8)
             progress(snapshot)
             listOf(transcriptionSegment) to null
         }
@@ -90,21 +83,14 @@ class GenerationTranscriptionStageTest {
                 "conversation",
                 "run",
                 2,
-                "provider",
-                "model",
-                "key",
-                null,
-                "prompt",
+                enabledContext(),
                 null,
                 "assistant",
                 10L,
-                false,
-                "5m",
-                null,
                 any(),
             )
         } coAnswers {
-            arg<suspend (ChatMessage) -> Unit>(15)(snapshot)
+            arg<suspend (ChatMessage) -> Unit>(8)(snapshot)
             throw expected
         }
         val execution = GenerationTranscriptionStage(manager).newExecution()
@@ -133,7 +119,7 @@ class GenerationTranscriptionStageTest {
         assertTrue(outcome.error!!.contains("no transcription model"))
     }
 
-    private fun request(context: GenerationContext) = GenerationTranscriptionStageRequest(
+    private fun request(context: ImageTranscription) = GenerationTranscriptionStageRequest(
         conversationId = "conversation",
         runId = "run",
         pass = 2,
@@ -144,7 +130,7 @@ class GenerationTranscriptionStageTest {
         startTime = 10L,
     )
 
-    private fun enabledContext() = GenerationContext(
+    private fun enabledContext() = ImageTranscription(
         imageTranscriptionEnabled = true,
         transcriptionProviderName = "provider",
         transcriptionModelId = "model",

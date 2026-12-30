@@ -74,7 +74,7 @@ class ConversationGenerationState(
     private val guidanceLeases = GuidanceLeaseStore(reclaimQueuedAttachments)
 
     /** Read-only process-resource projection observed by the UI and effect runners. */
-    val streamScope = resources.streamScope
+    val streamScope get() = resources.streamScope
     val streamingMessage = resources.streamingMessage
     val isLoading = resources.isLoading
     val generating = resources.generating
@@ -457,18 +457,20 @@ class ConversationGenerationState(
         onLoadingChange = { loadingChange(uiToken, it) },
         onStreamClear = { streamClear(uiToken) },
         isLatestPersist = { isLatestPersist(persistId) },
-        onProviderPassRequested = commands::requestProviderPass,
-        onProviderPassCompleted = commands::finishProviderPass,
-        onRunFinalizationRequested = commands::requestRunFinalization,
-        onRunFinalizationCompleted = { identity, success ->
-            finishRunFinalization(identity, success).accepted
-        },
+        effects = RunEffectCallbacks(
+            onProviderPassRequested = commands::requestProviderPass,
+            onProviderPassCompleted = commands::finishProviderPass,
+            onRunFinalizationRequested = commands::requestRunFinalization,
+            onRunFinalizationCompleted = { identity, success ->
+                finishRunFinalization(identity, success).accepted
+            },
+            onToolBatchRequested = commands::requestToolBatch,
+            onToolBatchCompleted = commands::completeToolBatch,
+            onToolRoundCommitted = commands::finishToolRoundCommit,
+        ),
         // Steering: lets the tool loop see a mid-generation queued send and end at the next
         // round boundary, so the queue flushes without waiting out the whole tool loop.
         hasQueuedSends = { queuedSends.value.isNotEmpty() },
-        onToolBatchRequested = commands::requestToolBatch,
-        onToolBatchCompleted = commands::completeToolBatch,
-        onToolRoundCommitted = commands::finishToolRoundCommit,
     )
 
     // ── Stop / finalization ───────────────────────────────────────────────
@@ -479,7 +481,8 @@ class ConversationGenerationState(
      * Regenerate/edit never call Stop; they can claim only an idle slot through
      * [tryAcquireForReplacement].
      */
-    internal suspend fun stop(): StopResult = withContext(NonCancellable) {
+    internal suspend fun stop(expectedOwner: Long? = null): StopResult = withContext(NonCancellable) {
+        val previousStreams = AtomicReference<StreamScope>()
         val previousJob = AtomicReference<Job?>()
         val requestedIdentity = AtomicReference<RuntimeRunIdentity>()
         val stoppedMessage = AtomicReference<ChatMessage?>()
@@ -487,15 +490,18 @@ class ConversationGenerationState(
         val transition = commandMailbox.submit(
             ConversationCommandFactory {
                 val currentState = runState
+                // Keep the admitted owner across a mailbox wait, even if a newer Run is now active.
                 val identity = currentState.identityOrNull()
+                    ?.takeIf { expectedOwner == null || it.ownerToken == expectedOwner }
                     ?: RuntimeRunIdentity(
                         conversationId = conversationId,
-                        ownerToken = resources.nextUiToken().coerceAtLeast(1),
+                        ownerToken = expectedOwner ?: resources.nextUiToken().coerceAtLeast(1),
                     )
+                previousStreams.set(resources.streamScope)
                 previousJob.set(resources.currentGenerationJob())
                 requestedIdentity.set(identity)
-                duplicateStoppingRequest.set(currentState is RunState.Stopping)
-                stoppedMessage.set(resources.stoppableOverlay(currentState))
+                duplicateStoppingRequest.set(currentState is RunState.Stopping && currentState.identity == identity)
+                if (identity == currentState.identityOrNull()) stoppedMessage.set(resources.stoppableOverlay(currentState))
                 val requiresPersistence = identity.runId != null
                 val effectId = when {
                     !requiresPersistence -> null
@@ -514,7 +520,7 @@ class ConversationGenerationState(
         if (transition.accepted || duplicateStoppingRequest.get()) {
             // Hard kill after the mailbox-owned cutoff: synchronous handle cancellation wakes
             // blocking HTTP/native reads, then Job cancellation unwinds every remaining child.
-            resources.cancelStreamsAnd(previousJob.get())
+            resources.cancelStreamsAnd(previousJob.get(), previousStreams.get())
         }
         StopResult(
             stoppedMessage = stoppedMessage.get(),
@@ -527,11 +533,11 @@ class ConversationGenerationState(
     }
 
     /** Enqueue Stop immediately, but keep accepted-effect handling on the conversation scope. */
-    internal fun requestStop(onResult: (StopResult) -> Unit): Job = scope.launch(
+    internal fun requestStop(expectedOwner: Long? = null, onResult: (StopResult) -> Unit): Job = scope.launch(
         start = CoroutineStart.UNDISPATCHED,
     ) {
         withContext(NonCancellable) {
-            onResult(stop())
+            onResult(stop(expectedOwner))
         }
     }
 
@@ -560,13 +566,14 @@ class ConversationGenerationState(
      * Clears a lingering STOPPED streaming snapshot. [stop] deliberately leaves the STOPPED
      * overlay in place until Room has persisted it (see [streamClear]); this is the matching
      * release, invoked once stop-finalization has written the row. Without it the stale overlay
-     * survives indefinitely and [ConversationUiState.resolvePath] can re-append it as a ghost
+     * survives indefinitely and [com.newoether.agora.ui.chat.resolveVisibleMessagePath] can re-append it as a ghost
      * after the persisted message is deleted.
      */
-    fun clearStoppedOverlay() {
+    internal fun clearStoppedOverlay(identity: RunEffectIdentity) {
         synchronized(genLock) {
-            resources.clearStoppedOverlay()
-            resources.publishGenerationSnapshot(runState)
+            if (resources.clearStoppedOverlay(identity.runIdentity())) {
+                resources.publishGenerationSnapshot(runState)
+            }
         }
     }
 
@@ -592,6 +599,8 @@ class ConversationGenerationState(
 
     /** Stable evidence for orchestration that a queued batch already crossed into generation. */
     fun guidanceClaimRevision(): Long = guidanceLeases.currentClaimRevision()
+
+    internal fun hasPendingOrClaimedGuidance(): Boolean = guidanceLeases.hasPendingOrClaimed()
 
     fun hasPendingOrClaimedGuidanceSince(revision: Long): Boolean =
         guidanceLeases.hasPendingOrClaimedSince(revision)

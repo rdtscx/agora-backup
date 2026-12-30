@@ -5,16 +5,16 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Compress
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -23,29 +23,34 @@ import com.newoether.agora.data.modelAliasDisplayName
 import com.newoether.agora.data.modelDisplayName
 import com.newoether.agora.data.modelProviderNameShown
 import com.newoether.agora.data.providerDisplayName
-import com.newoether.agora.model.ModelId
+import com.newoether.agora.data.repository.CompactionSettings
+import com.newoether.agora.data.repository.GenerationSettings
+import com.newoether.agora.data.repository.ModelSettings
+import com.newoether.agora.data.repository.ProviderSettings
 import com.newoether.agora.model.ContextBudget
+import com.newoether.agora.model.ModelId
 import com.newoether.agora.ui.common.PersistedSliderFeedbackGate
 import com.newoether.agora.ui.components.optionClickable
-import com.newoether.agora.viewmodel.ChatViewModel
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsContextPage(viewModel: ChatViewModel, onBack: () -> Unit) {
-    val window by viewModel.settings.maxContextWindow.collectAsState()
-    val visualize by viewModel.settings.visualizeContextRollout.collectAsState()
-    val compact by viewModel.settings.contextCompactEnabled.collectAsState()
-    val thresholdPercent by
-        viewModel.settings.contextCompactThresholdPercent.collectAsState()
-    val compactModel by viewModel.settings.contextCompactModel.collectAsState()
-    val compactPrompt by viewModel.settings.contextCompactPrompt.collectAsState()
-    val preserveSystemPrompt by viewModel.settings.contextCompactPreserveSystemPrompt.collectAsState()
-    val retainCount by viewModel.settings.contextCompactRetainCount.collectAsState()
-    val enabledModels by viewModel.settings.enabledModels.collectAsState()
-    val aliases by viewModel.settings.modelAliases.collectAsState()
-    val modelProviderNames by viewModel.settings.modelProviderNames.collectAsState()
-    val customProviders by viewModel.settings.customProviders.collectAsState()
-    val showDocFab by viewModel.settings.showDocumentationFab.collectAsState()
+internal fun SettingsContextPage(
+    generation: GenerationSettings,
+    compaction: CompactionSettings,
+    models: ModelSettings,
+    providers: ProviderSettings,
+    documentation: StateFlow<Boolean>,
+    onBack: () -> Unit,
+) {
+    val window by generation.maxContextWindow.state.collectAsState()
+    val visualize by generation.visualizeContextRollout.state.collectAsState()
+    val compactModel by compaction.contextCompactModel.state.collectAsState()
+    val compactPrompt by compaction.contextCompactPrompt.state.collectAsState()
+    val enabledModels by models.enabled.collectAsState()
+    val aliases by models.aliases.collectAsState()
+    val customProviders by providers.customProviders.collectAsState()
+    val showDocFab by documentation.collectAsState()
     var modelDialog by remember { mutableStateOf(false) }
     var promptDialog by remember { mutableStateOf(false) }
 
@@ -86,7 +91,7 @@ fun SettingsContextPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                             onValueChangeFinished = {
                                 if (draft != window) {
                                     sliderGate.expectPersisted(draft, draftIndex)
-                                    viewModel.settings.setMaxContextWindow(draft)
+                                    generation.maxContextWindow.set(draft)
                                 } else {
                                     sliderGate.settleWithoutWrite(window, draftIndex)
                                 }
@@ -107,180 +112,21 @@ fun SettingsContextPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                             trailingContent = {
                                 Switch(
                                     checked = visualize,
-                                    onCheckedChange = viewModel.settings::setVisualizeContextRollout,
+                                    onCheckedChange = generation.visualizeContextRollout::set,
                                 )
                             },
                             modifier = Modifier.clickable {
-                                viewModel.settings.setVisualizeContextRollout(!visualize)
+                                generation.visualizeContextRollout.set(!visualize)
                             },
                         )
                     },
                 ),
             )
-            SettingsGroup(
-                title = stringResource(R.string.context_compact),
-                items = buildList {
-                    add {
-                        SettingsItem(
-                            headlineContent = { Text(stringResource(R.string.context_compact_model)) },
-                            supportingContent = {
-                                Text(
-                                    if (preserveSystemPrompt) {
-                                        stringResource(R.string.context_compact_model_preserved)
-                                    } else compactModel?.let {
-                                        modelDisplayName(it, aliases, customProviders, modelProviderNameShown(it, modelProviderNames))
-                                    } ?: stringResource(R.string.title_gen_current_model)
-                                )
-                            },
-                            leadingContent = {
-                                Icon(
-                                    Icons.Rounded.Layers,
-                                    null,
-                                    tint = if (preserveSystemPrompt) {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    } else {
-                                        MaterialTheme.colorScheme.primary
-                                    },
-                                )
-                            },
-                            // Preserve Context fixes the model to the conversation's own one, so
-                            // this row only documents the choice until the toggle is switched off.
-                            modifier = if (preserveSystemPrompt) {
-                                Modifier.alpha(0.6f)
-                            } else {
-                                Modifier.clickable { modelDialog = true }
-                            },
-                        )
-                    }
-                    add {
-                        SettingsItem(
-                            headlineContent = { Text(stringResource(R.string.context_compact_auto)) },
-                            supportingContent = { Text(stringResource(R.string.context_compact_auto_desc)) },
-                            leadingContent = {
-                                Icon(
-                                    Icons.Rounded.Compress,
-                                    null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            },
-                            trailingContent = {
-                                Switch(
-                                    checked = compact,
-                                    onCheckedChange = viewModel.settings::setContextCompactEnabled,
-                                )
-                            },
-                            modifier = Modifier.clickable {
-                                viewModel.settings.setContextCompactEnabled(!compact)
-                            },
-                        )
-                    }
-                    if (compact) {
-                        add {
-                            val sliderGate = remember {
-                                PersistedSliderFeedbackGate(
-                                    initialPersisted = thresholdPercent,
-                                    toDisplay = { it.toFloat() },
-                                )
-                            }
-                            LaunchedEffect(thresholdPercent) {
-                                sliderGate.reconcile(thresholdPercent)
-                            }
-                            val draft = sliderGate.displayed
-                            ContextSliderItem(
-                                icon = Icons.Rounded.Compress,
-                                label = stringResource(R.string.context_compact_threshold),
-                                description = stringResource(
-                                    R.string.context_compact_threshold_desc,
-                                ),
-                                displayValue = "${draft.toInt()}%",
-                                sliderValue = draft,
-                                valueRange = 50f..100f,
-                                steps = 0,
-                                onValueChange = { sliderGate.updateFromGesture(kotlin.math.round(it)) },
-                                onValueChangeFinished = {
-                                    val committed = draft.toInt().coerceIn(50, 100)
-                                    if (committed != thresholdPercent) {
-                                        sliderGate.expectPersisted(
-                                            committed,
-                                            committed.toFloat(),
-                                        )
-                                        viewModel.settings
-                                            .setContextCompactThresholdPercent(committed)
-                                    } else {
-                                        sliderGate.settleWithoutWrite(
-                                            thresholdPercent,
-                                            committed.toFloat(),
-                                        )
-                                    }
-                                },
-                            )
-                        }
-                    }
-                    add {
-                        val sliderGate = remember {
-                            PersistedSliderFeedbackGate(
-                                initialPersisted = retainCount,
-                                toDisplay = { it.toFloat() },
-                            )
-                        }
-                        LaunchedEffect(retainCount) { sliderGate.reconcile(retainCount) }
-                        val draft = sliderGate.displayed
-                        ContextSliderItem(
-                            icon = Icons.Rounded.Memory,
-                            label = stringResource(R.string.context_compact_retain),
-                            description = stringResource(R.string.context_compact_retain_desc),
-                            displayValue = draft.toInt().toString(),
-                            sliderValue = draft,
-                            valueRange = 0f..20f,
-                            steps = 19,
-                            onValueChange = sliderGate::updateFromGesture,
-                            onValueChangeFinished = {
-                                val committed = draft.toInt()
-                                if (committed != retainCount) {
-                                    sliderGate.expectPersisted(committed, committed.toFloat())
-                                    viewModel.settings.setContextCompactRetainCount(committed)
-                                } else {
-                                    sliderGate.settleWithoutWrite(retainCount, committed.toFloat())
-                                }
-                            },
-                        )
-                    }
-                    add {
-                        SettingsItem(
-                            headlineContent = {
-                                Text(stringResource(R.string.context_compact_preserve_system))
-                            },
-                            supportingContent = {
-                                Text(stringResource(R.string.context_compact_preserve_system_desc))
-                            },
-                            leadingContent = {
-                                Icon(
-                                    Icons.Rounded.Compress,
-                                    null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            },
-                            trailingContent = {
-                                Switch(
-                                    checked = preserveSystemPrompt,
-                                    onCheckedChange = viewModel.settings::setContextCompactPreserveSystemPrompt,
-                                )
-                            },
-                            modifier = Modifier.clickable {
-                                viewModel.settings
-                                    .setContextCompactPreserveSystemPrompt(!preserveSystemPrompt)
-                            },
-                        )
-                    }
-                    add {
-                        PromptSettingItem(
-                            title = stringResource(R.string.context_compact_prompt),
-                            description = stringResource(R.string.context_compact_prompt_desc),
-                            prompt = compactPrompt,
-                            onClick = { promptDialog = true },
-                        )
-                    }
-                },
+            ContextCompactionGroup(
+                compaction, models, compactModel, compactPrompt,
+                ModelCatalog(enabledModels, aliases, customProviders),
+                onChooseModel = { modelDialog = true },
+                onEditPrompt = { promptDialog = true },
             )
         }
         if (showDocFab) { Spacer(modifier = Modifier.height(80.dp)) }
@@ -304,7 +150,7 @@ fun SettingsContextPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                             provider = null,
                             selected = compactModel == null,
                             onClick = {
-                                viewModel.settings.setContextCompactModel(null)
+                                compaction.contextCompactModel.set(null)
                                 modelDialog = false
                             },
                         )
@@ -320,7 +166,7 @@ fun SettingsContextPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                             provider = providerDisplayName(parsed.providerName, customProviders),
                             selected = compactModel == model,
                             onClick = {
-                                viewModel.settings.setContextCompactModel(model)
+                                compaction.contextCompactModel.set(model)
                                 modelDialog = false
                             },
                         )
@@ -339,7 +185,7 @@ fun SettingsContextPage(viewModel: ChatViewModel, onBack: () -> Unit) {
             title = stringResource(R.string.context_compact_prompt),
             initialPrompt = compactPrompt,
             onDismiss = { promptDialog = false },
-            onSave = viewModel.settings::setContextCompactPrompt,
+            onSave = compaction.contextCompactPrompt::set,
         )
     }
 }
@@ -432,4 +278,187 @@ private fun ContextSliderItem(
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ContextCompactionGroup(
+    compaction: CompactionSettings,
+    models: ModelSettings,
+    compactModel: String?,
+    compactPrompt: String,
+    catalog: ModelCatalog,
+    onChooseModel: () -> Unit,
+    onEditPrompt: () -> Unit,
+) {
+    val (_, aliases, customProviders) = catalog
+    val compact by compaction.contextCompactEnabled.state.collectAsState()
+    val thresholdPercent by
+        compaction.contextCompactThresholdPercent.state.collectAsState()
+    val preserveSystemPrompt by compaction.contextCompactPreserveSystemPrompt.state.collectAsState()
+    val retainCount by compaction.contextCompactRetainCount.state.collectAsState()
+    val modelProviderNames by models.providerNames.collectAsState()
+    SettingsGroup(
+        title = stringResource(R.string.context_compact),
+        items = buildList {
+            add {
+                SettingsItem(
+                    headlineContent = { Text(stringResource(R.string.context_compact_model)) },
+                    supportingContent = {
+                        Text(
+                            if (preserveSystemPrompt) {
+                                stringResource(R.string.context_compact_model_preserved)
+                            } else compactModel?.let {
+                                modelDisplayName(it, aliases, customProviders, modelProviderNameShown(it, modelProviderNames))
+                            } ?: stringResource(R.string.title_gen_current_model)
+                        )
+                    },
+                    leadingContent = {
+                        Icon(
+                            Icons.Rounded.Layers,
+                            null,
+                            tint = if (preserveSystemPrompt) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                        )
+                    },
+                    // Preserve Context fixes the model to the conversation's own one, so
+                    // this row only documents the choice until the toggle is switched off.
+                    modifier = if (preserveSystemPrompt) {
+                        Modifier.alpha(0.6f)
+                    } else {
+                        Modifier.clickable { onChooseModel() }
+                    },
+                )
+            }
+            add {
+                SettingsItem(
+                    headlineContent = { Text(stringResource(R.string.context_compact_auto)) },
+                    supportingContent = { Text(stringResource(R.string.context_compact_auto_desc)) },
+                    leadingContent = {
+                        Icon(
+                            Icons.Rounded.Compress,
+                            null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    },
+                    trailingContent = {
+                        Switch(
+                            checked = compact,
+                            onCheckedChange = compaction.contextCompactEnabled::set,
+                        )
+                    },
+                    modifier = Modifier.clickable {
+                        compaction.contextCompactEnabled.set(!compact)
+                    },
+                )
+            }
+            if (compact) {
+                add {
+                    val sliderGate = remember {
+                        PersistedSliderFeedbackGate(
+                            initialPersisted = thresholdPercent,
+                            toDisplay = { it.toFloat() },
+                        )
+                    }
+                    LaunchedEffect(thresholdPercent) {
+                        sliderGate.reconcile(thresholdPercent)
+                    }
+                    val draft = sliderGate.displayed
+                    ContextSliderItem(
+                        icon = Icons.Rounded.Compress,
+                        label = stringResource(R.string.context_compact_threshold),
+                        description = stringResource(
+                            R.string.context_compact_threshold_desc,
+                        ),
+                        displayValue = "${draft.toInt()}%",
+                        sliderValue = draft,
+                        valueRange = 50f..100f,
+                        steps = 0,
+                        onValueChange = { sliderGate.updateFromGesture(kotlin.math.round(it)) },
+                        onValueChangeFinished = {
+                            val committed = draft.toInt().coerceIn(50, 100)
+                            if (committed != thresholdPercent) {
+                                sliderGate.expectPersisted(
+                                    committed,
+                                    committed.toFloat(),
+                                )
+                                compaction.contextCompactThresholdPercent.set(committed)
+                            } else {
+                                sliderGate.settleWithoutWrite(
+                                    thresholdPercent,
+                                    committed.toFloat(),
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+            add {
+                val sliderGate = remember {
+                    PersistedSliderFeedbackGate(
+                        initialPersisted = retainCount,
+                        toDisplay = { it.toFloat() },
+                    )
+                }
+                LaunchedEffect(retainCount) { sliderGate.reconcile(retainCount) }
+                val draft = sliderGate.displayed
+                ContextSliderItem(
+                    icon = Icons.Rounded.Memory,
+                    label = stringResource(R.string.context_compact_retain),
+                    description = stringResource(R.string.context_compact_retain_desc),
+                    displayValue = draft.toInt().toString(),
+                    sliderValue = draft,
+                    valueRange = 0f..20f,
+                    steps = 19,
+                    onValueChange = sliderGate::updateFromGesture,
+                    onValueChangeFinished = {
+                        val committed = draft.toInt()
+                        if (committed != retainCount) {
+                            sliderGate.expectPersisted(committed, committed.toFloat())
+                            compaction.contextCompactRetainCount.set(committed)
+                        } else {
+                            sliderGate.settleWithoutWrite(retainCount, committed.toFloat())
+                        }
+                    },
+                )
+            }
+            add {
+                SettingsItem(
+                    headlineContent = {
+                        Text(stringResource(R.string.context_compact_preserve_system))
+                    },
+                    supportingContent = {
+                        Text(stringResource(R.string.context_compact_preserve_system_desc))
+                    },
+                    leadingContent = {
+                        Icon(
+                            Icons.Rounded.Compress,
+                            null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    },
+                    trailingContent = {
+                        Switch(
+                            checked = preserveSystemPrompt,
+                            onCheckedChange = compaction.contextCompactPreserveSystemPrompt::set,
+                        )
+                    },
+                    modifier = Modifier.clickable {
+                        compaction.contextCompactPreserveSystemPrompt.set(!preserveSystemPrompt)
+                    },
+                )
+            }
+            add {
+                PromptSettingItem(
+                    title = stringResource(R.string.context_compact_prompt),
+                    description = stringResource(R.string.context_compact_prompt_desc),
+                    prompt = compactPrompt,
+                    onClick = { onEditPrompt() },
+                )
+            }
+        },
+    )
 }

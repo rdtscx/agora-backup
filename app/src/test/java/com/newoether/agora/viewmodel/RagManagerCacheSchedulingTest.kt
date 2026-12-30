@@ -1,10 +1,12 @@
 package com.newoether.agora.viewmodel
 
+import com.newoether.agora.data.ProviderConnections
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Data
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import com.newoether.agora.data.EmbeddingCatalog
 import com.newoether.agora.data.EmbeddingModelConfig
 import com.newoether.agora.data.EmbeddingModelType
 import com.newoether.agora.data.local.EmbeddingCacheCounts
@@ -52,7 +54,7 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], application = Application::class)
 class RagManagerCacheSchedulingTest {
     private val model = EmbeddingModelConfig(id = "model", name = "Model", type = EmbeddingModelType.REMOTE)
-    private val models = MutableStateFlow(listOf(model))
+    private val catalog = MutableStateFlow(EmbeddingCatalog(listOf(model), model.id))
     private val work = MutableStateFlow<List<WorkInfo>>(emptyList())
     private val repository = mockk<ConversationRepository>()
     private val settings = mockk<SettingsRepository>(relaxed = true)
@@ -66,9 +68,9 @@ class RagManagerCacheSchedulingTest {
         mockkObject(WorkManager.Companion)
         every { WorkManager.getInstance(any()) } returns workManager
         every { workManager.getWorkInfosForUniqueWorkFlow(any()) } returns work
-        every { settings.embeddingModels } returns models
-        every { settings.activeEmbeddingModelId } returns MutableStateFlow(model.id)
-        every { settings.providerBaseUrls } returns MutableStateFlow(emptyMap())
+        every { settings.search.embeddingCatalog } returns catalog
+        coEvery { settings.search.modelEdits.current() } coAnswers { catalog.value }
+        every { settings.providers.connections } returns MutableStateFlow(ProviderConnections.Unavailable)
         coEvery { settings.awaitInitialLoad() } returns Unit
         every { repository.database } returns null
         coEvery { repository.getEmbeddingCacheCounts(any()) } answers {
@@ -114,7 +116,7 @@ class RagManagerCacheSchedulingTest {
         coEvery { EmbeddingCacheWorker.repairLegacyChain(any(), any()) } returns Unit
         val scheduled = CompletableDeferred<Unit>()
         coEvery { EmbeddingCacheWorker.schedule(any(), any(), any()) } coAnswers { scheduled.complete(Unit) }
-        coEvery { settings.getAutoCacheEnabled() } returns true
+        coEvery { settings.application.getAutoCacheEnabled() } returns true
         coEvery { repository.getOrAdmitSemanticLedgerState(model.id) } returns
             SemanticIndexLedgerEntity.STATE_CURRENT
         coEvery { repository.getSemanticLedgers(any()) } returns listOf(
@@ -133,7 +135,7 @@ class RagManagerCacheSchedulingTest {
         coEvery { EmbeddingCacheWorker.repairLegacyChain(any(), any()) } returns Unit
         val scheduled = CompletableDeferred<Unit>()
         coEvery { EmbeddingCacheWorker.schedule(any(), any(), any()) } coAnswers { scheduled.complete(Unit) }
-        coEvery { settings.getAutoCacheEnabled() } returns true
+        coEvery { settings.application.getAutoCacheEnabled() } returns true
         coEvery { repository.getSemanticLedgers(any()) } returns listOf(
             SemanticIndexLedgerEntity(model.id, state = SemanticIndexLedgerEntity.STATE_PENDING, updatedAt = 0),
         )
@@ -151,7 +153,7 @@ class RagManagerCacheSchedulingTest {
         mockkObject(EmbeddingCacheWorker.Companion)
         coEvery { EmbeddingCacheWorker.repairLegacyChain(any(), any()) } returns Unit
         coEvery { EmbeddingCacheWorker.schedule(any(), any(), any()) } returns Unit
-        coEvery { settings.getAutoCacheEnabled() } returns true
+        coEvery { settings.application.getAutoCacheEnabled() } returns true
         coEvery { repository.getSemanticLedgers(any()) } returns listOf(
             SemanticIndexLedgerEntity(model.id, state = SemanticIndexLedgerEntity.STATE_PENDING, updatedAt = 0),
         )

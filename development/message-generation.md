@@ -174,7 +174,13 @@ using their externally managed WorkManager foreground execution. Process death d
 coroutine or Provider stream. During interactive App startup, orphaned durable Runs remain dormant:
 Agora must not enumerate conversations or Runs, instantiate per-conversation runtime state, or run
 recovery validation. The ordinary orphaned-Run recovery contract begins only after the user explicitly
-opens a conversation. `ConversationOpenRecovery` owns that shared Native/WebUI admission boundary:
+opens a conversation. A client's selection can advance while its previous graph remains under
+the switch cover. Only a matching graph or an unbound new graph may receive a Stop handoff.
+Capture its identity before persistence and verify that identity under the render lock at commit.
+Clearing or reopening the same conversation invalidates the captured identity. Fallback Stop
+reads in-flight rows from the same snapshot it checked for ownership and skips empty clients.
+
+`ConversationOpenRecovery` owns the shared Native/WebUI admission boundary:
 recover the selected owner first, then validate all indexed children of its proven parent family one
 at a time through the same ordinary recovery transaction. Narrow parent and child-ID reads establish
 scope; no child payload mass load or runtime-session creation is permitted. Recheck child membership
@@ -281,6 +287,24 @@ durable message identity and cannot become a parallel message graph.
 ## 8. Binding module behavior
 
 ### 8.1 Ordinary Send and queue drain
+
+- Serialize draft hydration and persistence per owner. A text edit keeps the exact original
+  attachment JSON. If decoding fails, keep the raw payload and file ownership and reject
+  attachment replacement, submission and accepted clear. Valid individual failed or unavailable
+  imports retain their normal readiness rules. Verify the original text and attachment fields in
+  the same transaction as a write. Reopening an evicted owner cannot reuse its prior revision.
+  Browser sessions own separate memory drafts and file protections. Closing the New Chat worker
+  must settle all pending writes and tap-time barriers. `ConversationDraftPersistence` holds
+  the draft-only `ConversationDraftDao` view. Its checked write and orphan-debt claim share
+  the graph owner's existing Room transaction mechanism. Schedule maintenance after commit.
+  Browser and composer cleanup callbacks cannot write the phone draft.
+
+- New Chat and subagent creation enqueue conversation settings in the graph transaction.
+  Replay persists the captured settings before acknowledging the exact pair of conversation
+  ID and raw settings JSON, including a null payload for inherited defaults. A replacement
+  during the write stays pending for the next replay. Only a successful acknowledgment
+  counts as completed. The graph import transaction has a separate supersession rule in
+  [Import and export](import-export.md).
 
 - Composer pre-acceptance work freezes an immutable draft-owner, destination, tap-ordered
   model/settings snapshot, accepted text, and ordered `READY` attachment membership before it invokes
@@ -661,7 +685,7 @@ Stop-before-write, unrelated-owner isolation, selected-only observation and arch
 ### 8.13a Ask User waiting
 
 `AskUserController` remains the exact-request waiter and answer owner. Blocking calls use one
-configured timeout for the whole question set, captured in `GenerationContext` at admission.
+configured timeout for the whole question set, captured in `AskUserGrant` at admission.
 `AskUserToolProvider` delegates that wait to the controller. The default is five minutes; Settings
 provides 1, 2, 5, 10, 15, 30 and 60 minute presets. The generic tool execution deadline does not
 shorten this budget. Expiry returns already submitted answers in question order and marks all
@@ -672,6 +696,16 @@ holds that lock. Stop/cancellation propagates normally and cleans
 all questions in the call without delivering a tool result or queued message. Non-blocking calls
 return immediately and retain their existing deferred-answer delivery without this timer. Settings
 changes affect future captured contexts only; no global timer, request state owner or restart is added.
+
+### Tool inputs and selection
+
+The [generation tool input map](generation-tool-inputs.md) records admission sources,
+readers and live checks. Shell, history, Web and image generation receive separate
+per-call inputs. Keep Shell authorization live through confirmation, including both
+endpoints of a file transfer. Request and selector use the same low-context definitions.
+Preview may list disabled groups so users can restore them. Only the request filters out
+disabled groups before authorization. Ignore progress and repeated results after a
+tool's first completion. Cancellation and ownership checks remain active.
 
 ### 8.13b Built-in tool name compatibility
 
@@ -711,6 +745,11 @@ Child context contains only its explicit task and its own subsequent messages. C
 children so they cannot read the parent's history indirectly. Other tool access and conversation
 settings inherit the parent's admitted access, subject to current global permission switches.
 `SubagentManager` owns launch/cancellation and completion-outbox delivery, never Run state.
+`ConversationSubagentLifecycle` publishes read-only job membership for recovery, the drawer and the
+WebUI. A successful registration protects the child before lazy start and until completion, including
+cancellation cleanup. A competing registration cannot replace or release the first job. Completion
+removes only its own entry before releasing admission. The execution coordinator still owns generation
+capacity. Deletion and terminal callbacks bind as one manager, independently of committed wait delivery.
 Per-parent total capacity defaults to 16 (range 1–16); simultaneous child generation defaults to 4
 (range 1–16, no greater than total). Neither has an unlimited value. Total counts all currently linked
 children, including completed, failed and stopped children, and is checked in the same Room transaction
@@ -772,8 +811,10 @@ receipt for an instruction. It never
 interrupts or injects into an active Provider/tool pass. Idle acceptance requests the ordinary drain;
 busy acceptance waits for the canonical Run boundary. Queue removal/send-now, separate FIFO messages,
 fresh-Run batch admission, failure rollback and Stop/Compact ownership follow the ordinary queue rules. Child tool isolation
-and the parent's admitted permission restrictions apply to the queued generation, not just direct
-launch. No manager-owned second queue, polling worker, direct-send fallback or startup restart is
+and the parent's admitted permission restrictions apply to direct launch and queued generation.
+[Tool admission](generation-tool-inputs.md) also intersects allowed Subagent model IDs and merges
+non-linked group denials for every captured input of a new batch. Web and Shell retain their linked
+switches. An earlier input cannot replace the selected request's model, credentials or endpoints. No manager-owned second queue, polling worker, direct-send fallback or startup restart is
 introduced. Stop cancels actual work and waits for ordinary terminal settlement. A wait
 that returns a result acknowledges that exact completion through its committed ordinary tool result,
 so it cannot also be automatically delivered. Otherwise completed results enter the parent's existing
@@ -830,6 +871,10 @@ reachable safe prefix. It must never jump to a Compact on another branch.
 ### 9.1 Immutable materialization and single rollout ownership
 
 The Room read side may optimize payload materialization, but it may not select a different context.
+`ConversationRepository.withReadSnapshot` supplies the read-only `ChatProviderContextDao` view
+of the existing Room DAO. Title generation decodes the branch selections from the header it
+already read in this snapshot. Recovery, title generation and selected-context loading use the
+same transaction for topology and the selected message payloads.
 An independent Room pool and executor own a DEFERRED WAL read snapshot; context, title input,
 and task-recovery reads never enter the foreground write transaction lane. Export reuses that same
 read boundary with background priority. Actual read/modify/write recovery and queue decisions retain
@@ -1064,6 +1109,20 @@ retained-message calculation.
 
 ## 10. Concurrency and failure-safety principles
 
+Native and WebUI clients enter the shared MessageGenerationController through their own
+composer submission. AppContainer gives ChatRuntime and TaskExecutionEngine the same
+ConversationStateRegistry and ConversationExecutionCoordinator. A visible automation turn
+uses the current foreground bridge and accepts only the exact Run's MODEL row. Only
+NotDelegated may proceed to headless admission. Both direct-only paths check pending and
+claimed guidance under the queue mutex before requesting placement from the mailbox.
+A disposed instance must never retire a new instance of the same conversation.
+
+StreamingCheckpointWriter assigns the sequence, registers the flush and publishes the
+snapshot in one decision. A missing row rejects outstanding and later requests. Cancellation
+settles all waiters. Close joins the writer before terminal persistence. GenerationStopAdapter
+restricts fallback status changes to in-flight rows of the authorized Run and fails waiting
+deletion if finalization is cancelled. Keep the ordinary and Stop settlement barriers below.
+
 1. **Single process authority.** Only the conversation mailbox/reducer accepts lifecycle
    transitions. Controllers execute accepted effects; they do not maintain shadow state.
 2. **One durable live Run.** The Room active-slot constraint and transactional preconditions are
@@ -1150,3 +1209,37 @@ retained-message calculation.
 | Provider-hosted output | OpenAI-compatible Chat requests serialize applicable numeric and model-specific thinking controls; Responses requests serialize the five normalized `service_tier` values after mapping the stored tier to the actual model's supported choices and serialize enabled `web_search` plus reasoning summaries; mandatory-thinking models resolve off to their lowest legal setting before HTTP; summary indices preserve part boundaries and headings supply titles; OpenAI Search and Gemini Google Search/Code Execution settle display-only tool blocks without local execution; Gemini Code Execution replays typed parts and fails closed when a result is missing. |
 | Races and failures | Stop before/after bind, consecutive origin/Compact release suppressions in both settlement orders, selection drift, missing target/status, transaction rollback, stale callbacks, checkpoint-versus-terminal ordering, and queue claim failure. |
 | UI stability | Compact row/pill vertical bounds do not change across progress and terminal content; entrance is draw-only and does not alter apparent vertical spacing; message and Thinking Tool terminal text reuse the shared neutral body-text tokens and alpha without Segment error cards. |
+
+## Scheduled work and restore
+
+A task edit, deletion or manual run belongs to the selected ID and creation
+time. Explicit new drafts can create. A list switch changes only enablement and
+the next occurrence. Clock repair and worker finalization use conditional writes
+and preserve model references and user edits. Do not arm a calculated time if
+its conditional write lost the race. A scheduled task and a queued manual job
+share a reservation. Only the owner may release it. The task lock and current
+database row authorize displacement of an obsolete creation.
+
+The scheduler serializes refresh from the first read through alarm publication.
+New alarms and WorkManager requests carry the task creation time or the loop
+revision and cycle, as well as the logical deadline. Foreground timers use the
+same identity. Reject partial ownership fields. A legacy payload with no owner
+uses its original checks. It cannot distinguish two creations with the same ID
+and deadline before the first read. Keep the deterministic execution UUID
+stable through upgrade so redelivery can recover the original graph.
+
+Rearm an early loop only after checking the current occurrence. Apply a retry
+repair only to the observed active cycle. Stopping a loop invalidates its
+future timer and preserves the running turn. Update the conversation backup
+watermark in the same transaction as a successful loop state change.
+
+Use the task lock before acquiring execution admission. If maintenance is
+pending, release the lock before waiting. A tool invoked inside an already
+admitted operation must never wait for an importer draining that operation.
+Keep only the admission release non-cancellable. The conversation coordinator
+still owns generation exclusion.
+
+At title publication check the conversation creation, original title, task,
+parent and source messages inside the write. Preserve manual renames and
+replacement graphs. A delete confirmation also retains the original creation.
+Recheck it before stopping work and again at the final write.

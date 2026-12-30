@@ -36,30 +36,7 @@ internal class SettingsModelPreferenceStore(
     private val dataStore: DataStore<Preferences>,
     private val json: Json,
 ) {
-    val localModelIdleRetentionMinutes: Flow<Int> = dataStore.data.map {
-        normalizeLocalModelIdleRetentionMinutes(it[LOCAL_MODEL_IDLE_RETENTION_MINUTES])
-    }
-    val localLowContextModeEnabled: Flow<Boolean> = dataStore.data.map {
-        it[LOCAL_LOW_CONTEXT_MODE_ENABLED] ?: DEFAULT_LOCAL_LOW_CONTEXT_MODE_ENABLED
-    }
-    suspend fun saveLocalModelIdleRetentionMinutes(minutes: Int) {
-        dataStore.edit { it[LOCAL_MODEL_IDLE_RETENTION_MINUTES] = normalizeLocalModelIdleRetentionMinutes(minutes) }
-    }
-    suspend fun saveLocalLowContextModeEnabled(enabled: Boolean) {
-        dataStore.edit { it[LOCAL_LOW_CONTEXT_MODE_ENABLED] = enabled }
-    }
-
-    val localToolIncapableModels: Flow<Set<String>> = dataStore.data.map { it[LOCAL_TOOL_INCAPABLE_MODELS] ?: emptySet() }
-
-    /** Recorded the first time a model's template drops offered tools; template updates stay manual. */
-    suspend fun markLocalToolIncapable(modelId: String) {
-        if (modelId.isBlank()) return
-        dataStore.edit { it[LOCAL_TOOL_INCAPABLE_MODELS] = (it[LOCAL_TOOL_INCAPABLE_MODELS] ?: emptySet()) + modelId }
-    }
     val selectedModel: Flow<String> = dataStore.data.map { it[SELECTED_MODEL] ?: Constants.EXAMPLE_MODEL_ID }
-    val anthropicCacheEnabled: Flow<Boolean> = dataStore.data.map { it[ANTHROPIC_CACHE_ENABLED] ?: true }
-    val anthropicCacheTtl: Flow<String> = dataStore.data.map { it[ANTHROPIC_CACHE_TTL] ?: "1h" }
-
     suspend fun saveAnthropicCacheEnabled(enabled: Boolean) {
         dataStore.edit { it[ANTHROPIC_CACHE_ENABLED] = enabled }
     }
@@ -67,35 +44,6 @@ internal class SettingsModelPreferenceStore(
     suspend fun saveAnthropicCacheTtl(ttl: String) {
         require(ttl == "5m" || ttl == "1h") { "Invalid Anthropic cache duration" }
         dataStore.edit { it[ANTHROPIC_CACHE_TTL] = ttl }
-    }
-
-    suspend fun updateCustomProviderCache(providerId: String, enabled: Boolean? = null, ttl: String? = null) {
-        require(ttl == null || ttl == "5m" || ttl == "1h") { "Invalid Anthropic cache duration" }
-        dataStore.edit { prefs ->
-            val current = json.decodeFromString<List<CustomProviderConfig>>(prefs[CUSTOM_PROVIDERS_JSON] ?: "[]")
-            val updated = current.map { config ->
-                if (config.providerId == providerId) config.copy(
-                    anthropicCacheEnabled = enabled ?: config.anthropicCacheEnabled,
-                    anthropicCacheTtl = ttl ?: config.anthropicCacheTtl,
-                ) else config
-            }
-            if (updated != current) prefs[CUSTOM_PROVIDERS_JSON] = json.encodeToString(updated)
-        }
-    }
-
-    val providerBaseUrls: Flow<Map<String, String>> = dataStore.data.map { pref ->
-        val jsonStr = pref[PROVIDER_BASE_URLS] ?: "{}"
-        try { json.decodeFromString<Map<String, String>>(jsonStr) } catch (e: Exception) { DebugLog.e("SettingsManager", "Failed to decode providerBaseUrls", e); emptyMap() }
-    }
-
-    val customEndpointResolutions: Flow<Map<String, CustomEndpointResolution>> = dataStore.data.map { pref ->
-        val jsonStr = pref[CUSTOM_ENDPOINT_RESOLUTIONS_JSON] ?: "{}"
-        try {
-            json.decodeFromString<Map<String, CustomEndpointResolution>>(jsonStr)
-        } catch (e: Exception) {
-            DebugLog.e("SettingsManager", "Failed to decode customEndpointResolutions", e)
-            emptyMap()
-        }
     }
 
     val availableModels: Flow<Map<String, List<String>>> = dataStore.data.map { pref ->
@@ -172,15 +120,6 @@ internal class SettingsModelPreferenceStore(
         try { json.decodeFromString<Map<String, String>>(jsonStr) } catch (e: Exception) { emptyMap() }
     }
 
-    val apiKeys: Flow<List<ApiKeyEntry>> = dataStore.data.map { it.modelApiKeys(json) }
-
-    val activeApiKeyIds: Flow<Map<String, String>> = dataStore.data.map { it.modelActiveKeyIds(json) }
-
-    val localChatModels: Flow<List<LocalChatModelConfig>> = dataStore.data.map { pref ->
-        val jsonStr = pref[LOCAL_CHAT_MODELS_JSON] ?: "[]"
-        try { json.decodeFromString<List<LocalChatModelConfig>>(jsonStr) } catch (e: Exception) { emptyList() }
-    }
-
     val customProviders: Flow<List<CustomProviderConfig>> = dataStore.data.map { pref ->
         val jsonStr = pref[CUSTOM_PROVIDERS_JSON] ?: "[]"
         try {
@@ -200,95 +139,68 @@ internal class SettingsModelPreferenceStore(
         }
     }
 
-    val lastModelsFetchFingerprint: Flow<String> = dataStore.data.map { it[LAST_MODELS_FETCH_FINGERPRINT] ?: "" }
+    private fun Preferences.containsModel(id: String): Boolean {
+        if (id in this[CUSTOM_MODELS].orEmpty()) return true
+        val catalog = json.decodeFromString<Map<String, List<String>>>(this[AVAILABLE_MODELS_JSON] ?: "{}")
+        return catalog.values.any { id in it }
+    }
 
-    suspend fun saveProviderBaseUrl(provider: String, url: String) {
-        // Blank removes the override.
+    private fun Preferences.hasOwner(modelId: String): Boolean {
+        val owner = modelId.substringBefore(':')
+        if (!CustomProviderIdentityPolicy.isStableId(owner)) return true
+        val providers = json.decodeFromString<List<CustomProviderConfig>>(this[CUSTOM_PROVIDERS_JSON] ?: "[]")
+        return providers.count { it.providerId == owner } == 1
+    }
+
+    /** A toggle owns one row. Other toggles and discovery may have committed since the last frame. */
+    suspend fun setEnabled(model: String, enabled: Boolean) {
         dataStore.edit { prefs ->
-            val current = prefs[PROVIDER_BASE_URLS] ?: "{}"
-            val map = runCatching { json.decodeFromString<MutableMap<String, String>>(current) }
-                .getOrElse { if (url.isBlank()) return@edit else mutableMapOf() }
-            if (url.isBlank()) {
-                if (map.remove(provider) == null) return@edit
-            } else {
-                map[provider] = url
-            }
-            prefs[PROVIDER_BASE_URLS] = json.encodeToString(map)
+            if (enabled && !prefs.containsModel(model)) return@edit
+            val current = prefs[ENABLED_MODELS].orEmpty()
+            prefs.replaceEnabledModels(if (enabled) current + model else current - model, selectFallback = true)
         }
     }
 
-    suspend fun saveProviderBaseUrls(urls: Map<String, String>) {
-        val normalized = urls
-            .mapValues { (_, value) -> value.trim() }
-            .filterValues { it.isNotBlank() }
+    suspend fun selectDefault(model: String, expected: String) {
         dataStore.edit { prefs ->
-            if (normalized.isEmpty()) {
-                prefs.remove(PROVIDER_BASE_URLS)
-            } else {
-                prefs[PROVIDER_BASE_URLS] = json.encodeToString(normalized)
-            }
+            if ((prefs[SELECTED_MODEL] ?: Constants.EXAMPLE_MODEL_ID) == expected &&
+                model in prefs[ENABLED_MODELS].orEmpty()
+            ) prefs[SELECTED_MODEL] = model
         }
     }
 
-    suspend fun saveCustomEndpointResolution(
-        provider: String,
-        resolution: CustomEndpointResolution?,
+    /** The welcome picker explicitly starts a single-model setup. Publish both keys together. */
+    suspend fun selectWelcome(model: String) {
+        dataStore.edit { prefs ->
+            if (!prefs.containsModel(model)) return@edit
+            prefs[SELECTED_MODEL] = model
+            prefs.replaceEnabledModels(setOf(model), selectFallback = false)
+        }
+    }
+
+    /** A partial archive can omit any field. Merge against the committed value inside the edit. */
+    suspend fun restoreSelection(
+        replace: Boolean,
+        selected: String? = null,
+        custom: Set<String>? = null,
+        enabled: Set<String>? = null,
+        aliases: Map<String, String>? = null,
     ) {
+        if (selected == null && custom == null && enabled == null && aliases == null) return
         dataStore.edit { prefs ->
-            val current = prefs[CUSTOM_ENDPOINT_RESOLUTIONS_JSON] ?: "{}"
-            val map = try {
-                json.decodeFromString<MutableMap<String, CustomEndpointResolution>>(current)
-            } catch (e: Exception) {
-                mutableMapOf()
-            }
-            if (resolution == null) {
-                map.remove(provider)
-            } else {
-                map[provider] = resolution
-            }
-            if (map.isEmpty()) {
-                prefs.remove(CUSTOM_ENDPOINT_RESOLUTIONS_JSON)
-            } else {
-                prefs[CUSTOM_ENDPOINT_RESOLUTIONS_JSON] = json.encodeToString(map)
+            if (selected != null) prefs[SELECTED_MODEL] = selected
+            if (custom != null) prefs[CUSTOM_MODELS] = if (replace) custom else prefs[CUSTOM_MODELS].orEmpty() + custom
+            if (enabled != null) prefs.replaceEnabledModels(
+                if (replace) enabled else prefs[ENABLED_MODELS].orEmpty() + enabled,
+                selectFallback = false,
+            )
+            if (aliases != null) {
+                val current = if (replace) emptyMap() else json.decodeFromString<Map<String, String>>(
+                    prefs[MODEL_ALIASES_JSON] ?: "{}",
+                )
+                prefs[MODEL_ALIASES_JSON] = json.encodeToString(current + aliases)
             }
         }
-    }
-
-    suspend fun renameCustomEndpointResolution(oldName: String, newName: String) {
-        dataStore.edit { prefs ->
-            val current = prefs[CUSTOM_ENDPOINT_RESOLUTIONS_JSON] ?: return@edit
-            val map = try {
-                json.decodeFromString<MutableMap<String, CustomEndpointResolution>>(current)
-            } catch (e: Exception) {
-                return@edit
-            }
-            val resolution = map.remove(oldName) ?: return@edit
-            map[newName] = resolution
-            prefs[CUSTOM_ENDPOINT_RESOLUTIONS_JSON] = json.encodeToString(map)
-        }
-    }
-
-    suspend fun saveSelectedModel(model: String) {
-        dataStore.edit { it[SELECTED_MODEL] = model }
-    }
-
-    suspend fun saveAvailableModels(provider: String, models: List<String>) {
-        dataStore.edit { prefs ->
-            val current = prefs[AVAILABLE_MODELS_JSON] ?: "{}"
-            val map = try { json.decodeFromString<MutableMap<String, List<String>>>(current) } catch (e: Exception) { mutableMapOf() }
-            map[provider] = models
-            prefs[AVAILABLE_MODELS_JSON] = json.encodeToString(map)
-        }
-    }
-
-    /** Moves a Provider's fetched catalog and every model reference that still names it. */
-    suspend fun renameProviderModelReferences(oldName: String, newName: String) {
-        if (oldName == newName) return
-        dataStore.edit { prefs -> prefs.renameProviderModelReferences(json, oldName, newName) }
-    }
-
-    suspend fun saveCustomModels(models: Set<String>) {
-        dataStore.edit { it[CUSTOM_MODELS] = models }
     }
 
     suspend fun addCustomModel(
@@ -298,26 +210,13 @@ internal class SettingsModelPreferenceStore(
         contextEdit: ModelContextEdit? = null,
     ) {
         dataStore.edit { prefs ->
-            prefs[CUSTOM_MODELS] = (prefs[CUSTOM_MODELS] ?: emptySet()) + modelId
-            val enabledModels = (prefs[ENABLED_MODELS] ?: emptySet()) + modelId
-            prefs[ENABLED_MODELS] = enabledModels
-            if (prefs[SELECTED_MODEL].isNullOrBlank()) {
-                prefs[SELECTED_MODEL] = modelId
-            }
-
-            val aliases = try {
-                json.decodeFromString<Map<String, String>>(
-                    prefs[MODEL_ALIASES_JSON] ?: "{}",
-                )
-            } catch (_: Exception) {
-                emptyMap()
-            }.toMutableMap()
-            if (alias.isBlank()) {
-                aliases.remove(modelId)
-            } else {
-                aliases[modelId] = alias.trim()
-            }
-            prefs[MODEL_ALIASES_JSON] = json.encodeToString(aliases)
+            val current = prefs[CUSTOM_MODELS].orEmpty()
+            if (modelId in current || !prefs.hasOwner(modelId)) return@edit
+            val aliases = prefs.mutableModelAliasesOrNull() ?: return@edit
+            prefs[CUSTOM_MODELS] = current + modelId
+            prefs[ENABLED_MODELS] = prefs[ENABLED_MODELS].orEmpty() + modelId
+            if (prefs[SELECTED_MODEL].isNullOrBlank()) prefs[SELECTED_MODEL] = modelId
+            prefs[MODEL_ALIASES_JSON] = json.encodeToString(aliases.replaceCustomModelAlias(modelId, modelId, alias))
             prefs.setModelProviderName(modelId, showProviderName)
             prefs.editModelContext(modelId, modelId, contextEdit)
         }
@@ -329,48 +228,31 @@ internal class SettingsModelPreferenceStore(
         alias: String,
         showProviderName: Boolean? = null,
         contextEdit: ModelContextEdit? = null,
-    ) {
-        if (oldModelId == newModelId) {
-            dataStore.edit { prefs ->
-                val aliases = try {
-                    json.decodeFromString<Map<String, String>>(
-                        prefs[MODEL_ALIASES_JSON] ?: "{}",
-                    )
-                } catch (_: Exception) {
-                    emptyMap()
-                }.replaceCustomModelAlias(oldModelId, newModelId, alias)
-                prefs[MODEL_ALIASES_JSON] = json.encodeToString(aliases)
-                if (showProviderName != null) prefs.setModelProviderName(oldModelId, showProviderName)
-                prefs.editModelContext(oldModelId, newModelId, contextEdit)
-            }
-            return
-        }
-
+    ): Boolean {
+        var accepted = false
         dataStore.edit { prefs ->
-            val customModels = prefs[CUSTOM_MODELS] ?: emptySet()
+            val customModels = prefs[CUSTOM_MODELS].orEmpty()
             if (oldModelId !in customModels) return@edit
+            if (newModelId != oldModelId && newModelId in customModels) return@edit
+            if (newModelId != null && !prefs.hasOwner(newModelId)) return@edit
+            val aliases = prefs.mutableModelAliasesOrNull() ?: return@edit
+            prefs[MODEL_ALIASES_JSON] = json.encodeToString(
+                aliases.replaceCustomModelAlias(oldModelId, newModelId, alias),
+            )
+            prefs.editModelContext(oldModelId, newModelId, contextEdit)
+            accepted = true
+            if (oldModelId == newModelId) {
+                if (showProviderName != null) prefs.setModelProviderName(oldModelId, showProviderName)
+                return@edit
+            }
 
-            prefs[CUSTOM_MODELS] =
-                customModels.replaceModelReference(oldModelId, newModelId)
-
-            val updatedEnabled =
-                (prefs[ENABLED_MODELS] ?: emptySet())
-                    .replaceModelReference(oldModelId, newModelId)
+            prefs[CUSTOM_MODELS] = customModels.replaceModelReference(oldModelId, newModelId)
+            val updatedEnabled = prefs[ENABLED_MODELS].orEmpty().replaceModelReference(oldModelId, newModelId)
             prefs[ENABLED_MODELS] = updatedEnabled
-
-            val aliases = try {
-                json.decodeFromString<Map<String, String>>(
-                    prefs[MODEL_ALIASES_JSON] ?: "{}",
-                )
-            } catch (_: Exception) {
-                emptyMap()
-            }.replaceCustomModelAlias(oldModelId, newModelId, alias)
-            prefs[MODEL_ALIASES_JSON] = json.encodeToString(aliases)
 
             val visibility = json.decodeFromString<MutableMap<String, Boolean>>(
                 prefs[MODEL_PROVIDER_NAMES_JSON] ?: "{}",
             )
-            prefs.editModelContext(oldModelId, newModelId, contextEdit)
             val previousVisibility = visibility.remove(oldModelId) ?: true
             if (newModelId != null) visibility[newModelId] = showProviderName ?: previousVisibility
             prefs[MODEL_PROVIDER_NAMES_JSON] = json.encodeToString(visibility)
@@ -380,43 +262,9 @@ internal class SettingsModelPreferenceStore(
                     newModelId ?: updatedEnabled.firstOrNull().orEmpty()
             }
 
-            val updatedTranscriptionTargets =
-                (prefs[IMAGE_TRANSCRIPTION_ENABLED_MODELS] ?: emptySet())
-                    .replaceModelReference(oldModelId, newModelId)
-            prefs[IMAGE_TRANSCRIPTION_ENABLED_MODELS] = updatedTranscriptionTargets
-            prefs[SUBAGENT_ENABLED_MODELS]?.let {
-                prefs[SUBAGENT_ENABLED_MODELS] = it.replaceModelReference(oldModelId, newModelId)
-            }
-
-            fun replaceNullableReference(key: androidx.datastore.preferences.core.Preferences.Key<String>) {
-                when (
-                    val updated = prefs[key].replaceModelReference(
-                        oldModelId,
-                        newModelId,
-                    )
-                ) {
-                    null -> prefs.remove(key)
-                    else -> prefs[key] = updated
-                }
-            }
-
-            replaceNullableReference(TITLE_GENERATION_MODEL)
-            replaceNullableReference(IMAGE_TRANSCRIPTION_MODEL)
-            replaceNullableReference(IMAGE_GEN_MODEL)
-            replaceNullableReference(CONTEXT_COMPACT_MODEL)
-            replaceNullableReference(SUBAGENT_RECOMMENDED_MODEL)
+            prefs.replaceModelDependents(oldModelId, newModelId)
         }
-    }
-
-    suspend fun saveEnabledModels(models: Set<String>) {
-        dataStore.edit {
-            it[ENABLED_MODELS] = models
-            it.clearInvalidSubagentRecommendation()
-        }
-    }
-
-    suspend fun saveModelAliases(aliases: Map<String, String>) {
-        dataStore.edit { it[MODEL_ALIASES_JSON] = json.encodeToString(aliases) }
+        return accepted
     }
 
     val modelProviderNames: Flow<Map<String, Boolean>> = dataStore.data.map { pref ->
@@ -464,105 +312,11 @@ internal class SettingsModelPreferenceStore(
         }
     }
 
-    /**
-     * Merges the currently configured Local-provider aliases without touching any other alias.
-     * Deleting a local model has its own explicit key-removal path; startup synchronization must
-     * not reinterpret an absent/stale local configuration as authorization to erase durable
-     * alias data. The read and write occur in one DataStore transaction so this cannot overwrite
-     * a concurrent custom-provider identity migration with a stale whole-map snapshot.
-     */
-    suspend fun synchronizeLocalModelAliases(localAliases: Map<String, String>) {
-        val localPrefix = "${Constants.PROVIDER_LOCAL}:"
-        val normalized = localAliases
-            .filterKeys { it.startsWith(localPrefix) }
-            .mapValues { (_, alias) -> alias.trim() }
-        dataStore.edit { prefs ->
-            val aliases = prefs.mutableModelAliasesOrNull() ?: return@edit
-            aliases.putAll(normalized)
-            prefs[MODEL_ALIASES_JSON] = json.encodeToString(aliases)
-        }
-    }
-
-    /** Removes only display preferences owned by [providerId], preserving unrelated edits. */
-    suspend fun removeModelAliasesForProvider(providerId: String) {
-        val prefix = "$providerId:"
-        dataStore.edit { prefs ->
-            val aliases = prefs.mutableModelAliasesOrNull() ?: return@edit
-            if (aliases.keys.removeAll { it.startsWith(prefix) }) {
-                prefs[MODEL_ALIASES_JSON] = json.encodeToString(aliases)
-            }
-            val visibility = json.decodeFromString<MutableMap<String, Boolean>>(
-                prefs[MODEL_PROVIDER_NAMES_JSON] ?: "{}",
-            )
-            prefs.writeModelContexts(prefs.readModelContexts().filterKeys { !it.startsWith(prefix) }, replace = true)
-            visibility.keys.removeAll { it.startsWith(prefix) }
-            prefs[MODEL_PROVIDER_NAMES_JSON] = json.encodeToString(visibility)
-        }
-    }
-
     private fun Preferences.mutableModelAliasesOrNull(): MutableMap<String, String>? {
         val raw = this[MODEL_ALIASES_JSON] ?: return mutableMapOf()
         return runCatching {
             json.decodeFromString<MutableMap<String, String>>(raw)
         }.getOrNull()
-    }
-
-    suspend fun saveApiKeys(keys: List<ApiKeyEntry>) {
-        dataStore.edit { it[API_KEYS_JSON] = com.newoether.agora.util.SecretCrypto.encrypt(json.encodeToString(keys)) }
-    }
-
-    suspend fun saveActiveApiKeyIds(ids: Map<String, String>) {
-        dataStore.edit { prefs ->
-            if (ids.isEmpty()) {
-                prefs.remove(ACTIVE_API_KEY_IDS_JSON)
-            } else {
-                prefs[ACTIVE_API_KEY_IDS_JSON] = json.encodeToString(ids)
-            }
-        }
-    }
-
-    suspend fun setActiveApiKeyId(provider: String, id: String?) {
-        dataStore.edit { prefs ->
-            val current = prefs[ACTIVE_API_KEY_IDS_JSON] ?: "{}"
-            val map = try { json.decodeFromString<MutableMap<String, String>>(current) } catch (e: Exception) { mutableMapOf() }
-            if (id == null) map.remove(provider) else map[provider] = id
-            prefs[ACTIVE_API_KEY_IDS_JSON] = json.encodeToString(map)
-        }
-    }
-
-    /**
-     * Atomically rename the provider field on every API key entry for [oldProvider] to
-     * [newProvider] and remap the active-key-id in the same DataStore edit. Decryption or
-     * parse failures leave the raw encrypted blobs completely untouched (fail-preserving),
-     * so a rename can never wipe keys due to a transient Keystore error.
-     */
-    suspend fun renameApiKeyProvider(oldProvider: String, newProvider: String) {
-        dataStore.edit { prefs ->
-            val rawKeys = prefs[API_KEYS_JSON] ?: return@edit
-            val decrypted = runCatching {
-                com.newoether.agora.util.SecretCrypto.decrypt(rawKeys)
-            }.getOrDefault(rawKeys)
-            val keys = runCatching {
-                json.decodeFromString<List<ApiKeyEntry>>(decrypted)
-            }.getOrNull() ?: return@edit
-            val renamed = keys.map { entry ->
-                if (entry.provider == oldProvider) entry.copy(provider = newProvider) else entry
-            }
-            if (renamed != keys) {
-                prefs[API_KEYS_JSON] = com.newoether.agora.util.SecretCrypto.encrypt(
-                    json.encodeToString(renamed)
-                )
-            }
-            // Remap active-key-id in the same edit so the active key follows the rename.
-            val rawIds = prefs[ACTIVE_API_KEY_IDS_JSON] ?: "{}"
-            val ids = runCatching {
-                json.decodeFromString<MutableMap<String, String>>(rawIds)
-            }.getOrNull()
-            if (ids != null && ids.containsKey(oldProvider)) {
-                ids[newProvider] = ids.remove(oldProvider)!!
-                prefs[ACTIVE_API_KEY_IDS_JSON] = json.encodeToString(ids)
-            }
-        }
     }
 
     /**
@@ -720,41 +474,6 @@ internal class SettingsModelPreferenceStore(
                 prefs[CUSTOM_PROVIDERS_JSON] = json.encodeToString(updated)
             }
         }
-    }
-
-    suspend fun saveLocalChatModels(models: List<LocalChatModelConfig>) {
-        dataStore.edit { prefs ->
-            val previous = json.decodeFromString<List<LocalChatModelConfig>>(
-                prefs[LOCAL_CHAT_MODELS_JSON] ?: "[]",
-            )
-            val visibility = json.decodeFromString<MutableMap<String, Boolean>>(
-                prefs[MODEL_PROVIDER_NAMES_JSON] ?: "{}",
-            )
-            val byId = models.associateBy(LocalChatModelConfig::id)
-            previous.forEach { old ->
-                val replacement = byId[old.id]
-                if (replacement?.modelId != old.modelId) {
-                    val oldModelId = "Local:${old.modelId}"
-                    val showProviderName = visibility.remove(oldModelId) ?: providerNameShownByDefault(oldModelId)
-                    if (replacement != null) visibility["Local:${replacement.modelId}"] = showProviderName
-                }
-            }
-            prefs[LOCAL_CHAT_MODELS_JSON] = json.encodeToString(models)
-            prefs[MODEL_PROVIDER_NAMES_JSON] = json.encodeToString(visibility)
-        }
-    }
-    suspend fun saveCustomProviders(providers: List<CustomProviderConfig>) {
-        val normalized = CustomProviderIdentityPolicy.normalize(
-            providers,
-            newId = { provider -> CustomProviderIdentityPolicy.legacyId(provider.name) },
-        )
-        dataStore.edit {
-            it[CUSTOM_PROVIDERS_JSON] = json.encodeToString(normalized.providers)
-        }
-    }
-
-    suspend fun saveLastModelsFetchFingerprint(fingerprint: String) {
-        dataStore.edit { it[LAST_MODELS_FETCH_FINGERPRINT] = fingerprint }
     }
 
     suspend fun invalidatePortableModelCaches() {

@@ -4,10 +4,15 @@ This document describes the current repository architecture. It intentionally av
 line counts and exhaustive file inventories because those became stale faster than the
 contracts they were meant to explain.
 
-The [development index](development/README.md) links the maintained module contracts.
-For message generation, Run
-boundaries, Provider context, Compact, and Regenerate, `development/message-generation.md` is the
-authoritative contract when older descriptive prose conflicts.
+Start at the [development workflow](development/README.md) for any change.
+[Operations](development/operations.md) defines when to update this map and how
+to close a task. Keep diagrams, dependency directions, mutation owners, lifetime
+and verification routes synchronized in the same change. Follow the
+[interface guide](development/interfaces.md) to the declarations and the
+[component catalog](development/ui-components.md) for rendering. Check
+[shared behavior](development/cross-client-parity.md) and the
+[agent loop](development/agent-loop-parity.md) against Desktop. The
+[generation contract](development/message-generation.md) owns Android details.
 
 ## 1. System shape
 
@@ -15,21 +20,19 @@ Agora is a multi-module Android application built with Kotlin, Jetpack Compose,
 coroutines, Room, DataStore, WorkManager, OkHttp, and a small native layer.
 
 ```text
-Compose UI
-   │
-   ▼
-ChatViewModel ── MessageGenerationController ── ConversationStateRegistry
-   │                         │
-   │                         ▼
-   │                 GenerationManager
-   │                    │         │
-   │                    │         └── ToolProvider implementations
-   │                    ▼
-   │               LlmProvider implementations
-   │
-   ├── ConversationRepository ── Room
-   ├── SettingsRepository ───── DataStore
-   └── MemoryManager / attachment files / export and backup files
+LocalChatFrame / LocalChatMessages / LocalChatComposer
+  -> ChatViewModel -> PhoneMessageCommands / PhoneConversationCommands -> feature controllers
+  <- selected projections and PhoneChatClient callbacks
+                                    |
+Foreground / scheduled work -> conversation mailbox -> pure runtime reducer
+                                    |                   |
+                                    |<-- identified effects and results
+                                    v
+                        GenerationManager -> providers and admitted tools
+                                    |
+                       ConversationRepository -> Room graph
+SettingsRepository -> feature stores via SettingsManager -> DataStore
+Remote views -> RemoteViewModel -> verified Filo session -> native owner
 ```
 
 AppContainer owns process-scoped dependencies. Foreground-open automation bridges into the
@@ -186,7 +189,10 @@ memory-only guidance. At the next legal tool/final/Stop boundary, the origin Run
 one explicit FIFO guidance lease enters the same normal
 `SendRequested` → `PersistAcceptedInput` → `InputPersisted` contract with a fresh Run id. One Room
 transaction creates that Run, every guidance item as a distinct USER row, one MODEL placeholder,
-and the matching selections. The lease transfers attachment ownership to Room only after that
+and the matching selections. The last retained input supplies the generation
+snapshot. Preserve separate identities even for identical text. See the
+[queue, retry and recovery routes](development/interfaces.md#shared-runtime-contracts).
+The lease transfers attachment ownership to Room only after that
 transaction commits; a pre-commit failure returns the exact batch to the front, while runtime
 disposal deletes only files that never became durable. The removed same-Run append/pass-claim
 transactions no longer exist.
@@ -221,12 +227,17 @@ or lost at Compact settlement. Each admitted operation gets a fresh Run ID; Prov
 tool rounds inside that admitted generation retain the same Run. Direct-only automation receives
 busy and creates no input.
 
-Startup recovery now uses the same pure runtime contract: Room reads ordered `ACTIVE`/`STOPPING`
-snapshots, reduces each through `Recover`, executes the exact `RecoverDurableRun` transaction, and
-echoes `RecoveryCompleted`. It never reconstructs a coroutine. The transaction stops in-flight
-model/tool UI state and terminalizes that exact live Run as `STOPPED/PROCESS_RECOVERED`; any failed
-effect/result assertion rolls the whole recovery transaction back and keeps generation gated for
-retry. The superseded broad live-Run id/update queries were removed.
+Interactive startup and the drawer leave unopened families dormant.
+[Explicit open](app/src/main/java/com/newoether/agora/data/repository/ConversationOpenRecovery.kt)
+is the shared native and WebUI recovery boundary. Validate the selected owner
+first, then the direct children of its proven family one at a time. Opening
+a child leaves the parent Run alone. Skip active and delegated owners.
+Check membership and the exact live Run inside each repair transaction.
+`Recover` and `RecoverDurableRun` settle an interrupted Run as
+`STOPPED/PROCESS_RECOVERED`. Repair only the child's derived status beside
+that settlement. Preserve completion bodies, result IDs and delivery receipts.
+A failed child repair rolls back independently. Never replay a tool or request
+while opening a conversation.
 
 Headless request building/Provider execution remains a bounded Task effect adapter after mailbox admission.
 Guidance storage/lease execution remains a bounded controller adapter, but it has no
@@ -326,7 +337,8 @@ animation work cannot replay after `STOPPED`.
 
 ## 5. Rendering and interaction
 
-Compose receives immutable `ChatMessage` snapshots. Streaming markdown uses a
+Follow [long native traces](development/compose-long-traces.md) for append checkpoints,
+formula invalidation and source mapping. Compose receives immutable `ChatMessage` snapshots. Streaming markdown uses a
 latest-wins two-buffer renderer:
 
 - the current snapshot stays fully visible;
@@ -349,6 +361,31 @@ Haptics follow interaction meaning:
   duplicate pulses on top of it.
 
 ### Main chat and Remote
+
+RemotePresentation keeps the last model label and a bounded in-memory list of
+conversation tool previews. Only admitted history updates populate these fields.
+Rendering a preview grants no control or navigation. See [Remote sessions](development/remote-sessions.md).
+
+
+The [local composer](development/composer-boundary.md) binds `ComposerDraft`
+to one selection. `ComposerRun` projects button priority. `ComposerModelCatalog`
+and `ComposerSettingsEditor` supply the model menu. `ChatBottomBar` owns layout
+and transient interaction, while the voice host keeps attachment dialogs alive
+across surface changes. Submission and draft controllers own acceptance and
+clearing.
+
+`MessageTimeline` distinguishes visible stubs, authoritative detail and the full
+branch tree. `MessageRun` projects the active stream. `MessageViewport` reuses
+the host scroll coordinator, and `MessageList` keeps anchoring, branch fade and
+search positioning in Compose. `MessageItem` receives resolved actions and row
+state. `MessageEditor` isolates pending edits by conversation and revision.
+
+[Message action presentation](development/chat-presentation-boundary.md) binds
+RunUiProjection and external grants to one visible row. Compose receives the
+presentation and emits events. RemoteMessageActionBinding checks the original
+grant again on dispatch. A retained RemoteHistoryFrame keeps its own row display
+lookup behind the cover with no command binding. A selected sibling or cached
+menu confers no authority.
 
 The two screens share a presentation layer. Their sources of truth differ.
 
@@ -373,11 +410,34 @@ messages. Its window estimate alone cannot identify compacted messages.
 Only an outstanding question can submit an answer. An earlier structured reply
 becomes a read-only `MessageSource.askUser` after its fragments are joined.
 
+`RemoteReadLoop` owns a single subscription and its disconnect grace.
+`RemoteHistoryPager` shares the head mutation lock and hydration cache with the
+selected conversation. Read before acquiring that lock, then revalidate
+generation and cursor. `RemoteInputBar` owns the field and animations.
+[Send availability](app/src/main/java/com/newoether/agora/remote/RemoteSendAvailability.kt)
+is pure. It distinguishes a queued acknowledgement from a direct delivery.
+Only the command layer can admit a send, stop or queue removal.
+
 `RemoteViewModel` binds control operations to the selected access path. History
 access and live control are separate capabilities. `RemoteMessageHydration` checks
 the payload owner and revisions before reusing cached content. Generated images
 use the native tool image reader when the card appears. A remote path in a tool
 result is display metadata. See [Remote sessions](development/remote-sessions.md).
+
+### WebUI
+
+Android owns the browser [asset tree](app/src/main/assets/webui/) used by both
+hosts. `WebUiSync` binds one `WebUiChatSession` to a connection and serializes
+outbound events. Keep drawer search independent of the open conversation.
+Use [long-trace checks](development/webui-long-traces.md) when changing summaries,
+details, viewport behavior or sheet input handling.
+
+[Existing-chat sync](development/webui-chat-sync.md) uses a serial command
+consumer per connection. `WebConversationSync` binds an inspection to the
+current open sequence, named chat, pair and durable grant. `PeerSyncService`
+revalidates the offer under the grant lock. Re-read the committed state for
+the reply. A delivery status or drawer preview cannot authorize a mutation.
+New Chat keeps its own draft policy.
 
 ### Voice calls
 
@@ -396,6 +456,12 @@ symbol-only spans without enqueueing them and preserves the remaining audio queu
 a cloud engine explicitly reports that a fragment cannot be synthesized.
 
 ## 6. Providers and tools
+
+GenerationRequestBuilder assembles input from the captured admission snapshot.
+ToolAdmission scopes capabilities for a conversation, child or tool-free pass.
+Keep configuration, tool access and live execution resources separate. A new
+tool receives only its named inputs. See [tool inputs](development/generation-tool-inputs.md).
+
 
 `LlmProvider` implementations cover OpenAI-compatible endpoints, Anthropic, Gemini,
 Ollama, and on-device llama.cpp. Provider-specific parsing stays inside each adapter;
@@ -431,6 +497,11 @@ Provider signatures are opaque protocol state. A segment records the originating
 provider, and signatures must never be replayed into another provider protocol.
 
 ## 7. Persistence
+
+SettingsRepository exposes feature owners and initial readiness. SettingsManager
+assembles their stores. Add keys and atomic updates to the appropriate feature
+store, keeping scheduling with AutoBackupSettings. See [settings ownership](development/README.md#settings-ownership).
+
 
 The [Room schema](app/schemas/com.newoether.agora.data.local.ChatDatabase/50.json)
 at version 50 covers chat and automation, settings transfer, semantic indexing,
@@ -513,12 +584,17 @@ SDK.
 
 `.agora` export/import supports selective categories. Third-party importers support
 ChatGPT and Claude exports. Auto backup uses WorkManager and configurable retention.
+`AutoBackupManager` coordinates a durable recovery pause with startup before automatic
+publication or retention. `SandboxHomeArchive` streams the optional v7 workspace and
+publishes restored trees in fresh directories only. `PreservingOpenHelperFactory` and
+read-only preflight abort on corruption before Android can replace the database.
+See [archive compatibility and recovery](development/import-export.md#sandbox-home-and-recovery-safety).
 
 Recovery rules:
 
 - non-terminal messages are checkpointed during generation;
-- startup recovery deterministically maps ordered Room snapshots to identified reducer effects and
-  repairs interrupted Runs atomically without inventing successful output or resuming a coroutine;
+- interactive recovery is scoped to [explicit open](development/agent-loop-parity.md#alignment-with-android)
+  and repairs each eligible owner atomically without replaying work;
 - attachment cleanup occurs only after database ownership changes commit;
 - fork cloning rolls back newly created files if graph insertion fails.
 
@@ -531,6 +607,12 @@ Use the repository scripts from the project root:
 ```
 
 `build.ps1` configures the Android SDK and runs the local test and build workflow.
+After Gradle resolves the project compiler, run the PSI checks in
+[verify-architecture.ps1](development/verify-architecture.ps1) and the handbook
+check in [verify-docs.ps1](development/verify-docs.ps1). Review [routine budgets](development/extension-guide.md)
+and use the [closeout table](development/operations.md#required-closeout-for-every-task)
+to record behavior consistency and regression evidence separately.
+
 For reproducible GitHub releases, use the signed `agora-fdroid-release` artifact
 from [Build APK](.github/workflows/build.yml) at the release tag's exact commit.
 Check package, version, signing certificate and file digest before distribution.
@@ -575,3 +657,24 @@ The following are review blockers:
 13. Never attach queued guidance to a terminal Run or persist it before a legal boundary.
 14. Never accept an asynchronous result for an unexpected Run/pass/effect identity.
 15. Never delete original messages during Context Compact or split a complete tool round.
+
+## Generation, navigation and remote media
+
+[GenerationExecution and GenerationAgentLoop](development/generation-ownership.md)
+separate per-run settlement from provider and tool passes. Keep one owner
+across direct submission, queue drain, checkpoint and cancellation.
+[Remote scopes](development/remote-ownership.md) control connection access and read
+invalidation. A [remote media read](development/remote-sessions.md) rechecks its
+device and message slot on cache hits as well as downloads.
+[Navigation](development/navigation-ownership.md), [settings](development/settings-presentation.md)
+and [chat presentation](development/chat-presentation-boundary.md) define the UI lifetimes.
+
+## UI capability ownership
+
+SettingsScreen is the [settings assembly point](development/settings-capabilities.md).
+A leaf receives its own preference domain, controller or operation. Two-pane
+layout hosts the same destination. Chat routes bind [focused consumers](development/chat-consumers.md)
+for input, scrolling, search, remote management and approvals. A process builder
+holds at most one voice prompt registration. A late detach can only release its
+own registration. The [architecture checks](development/architecture-enforcement.md)
+track consumer paths and extensions independently of file size.

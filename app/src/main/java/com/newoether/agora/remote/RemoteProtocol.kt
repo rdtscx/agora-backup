@@ -28,6 +28,7 @@ internal data class RemoteSessionStatus(
     val id: String, val status: String? = null, val activeTurnId: String? = null,
     val completedTurnId: String? = null, val hasUnreadTurn: Boolean = false,
     val requestId: String? = null, val approval: Boolean = false,
+    val silentCompletion: Boolean = false,
 )
 @Serializable
 internal data class RemoteMessage(
@@ -52,6 +53,7 @@ internal data class RemoteMessage(
     val errorCode: String? = null,
     val retry: RemoteRetry? = null,
     @kotlinx.serialization.Transient val displayResult: Boolean = false,
+    val compactDetail: String? = null,
 )
 @Serializable
 internal data class RemoteRetry(val attempt: Int, val maximum: Int)
@@ -73,7 +75,10 @@ internal data class RemoteActivity(
     val images: List<com.newoether.agora.model.ToolImageAttachment> = emptyList(),
 )
 @Serializable
-internal data class RemoteQueuedMessage(val id: String, val clientId: String, val text: String, val attachmentCount: Int = 0)
+internal data class RemoteQueuedMessage(
+    val id: String, val clientId: String, val text: String, val attachmentCount: Int = 0,
+    val removable: Boolean = false,
+)
 @Serializable
 internal data class RemoteSessionPage(
     val sessions: List<RemoteSession>, val nextCursor: String?,
@@ -119,7 +124,7 @@ internal data class RemoteModel(
     val composer: RemoteComposer? = null,
 ) {
     fun displayName(family: String): String = name.takeIf(String::isNotBlank)?.let {
-        if (family == "codex") it.replace('-', ' ') else it
+        if (family == "codex" || family == "deepseek") it.replace('-', ' ') else it
     } ?: inferModelAlias(id)
 }
 private val modelVersion = Regex("""(\d+)(?:\.(\d+))?""")

@@ -50,6 +50,9 @@ internal class RemoteConversationMotionTest : RemoteConversationFixture() {
         state = state.copy(devices = state.devices.map { it.copy(adapters = listOf(adapter), multiAdapter = true) },
             adapterSelections = mapOf("device" to adapter.id), session = session, draftSessionId = null,
             hydrationEnabled = true, messageGroups = old, runtime = RemoteRuntime("idle"))
+        val owner = requireNotNull(state.owner)
+        val pending = RemoteAttempt("client", "Message sent", RemoteDelivery.ACCEPTED)
+        state = state.copy(drafts = mapOf(owner to pending.text))
         show()
         compose.mainClock.advanceTimeBy(1000)
         val list = compose.onNode(hasScrollToIndexAction())
@@ -57,8 +60,14 @@ internal class RemoteConversationMotionTest : RemoteConversationFixture() {
         compose.mainClock.autoAdvance = false
         val axis = list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
         val start = axis.value()
-        scrolls.requestAbsoluteBottomAfter(state.owner!!, "sent")
-        change(state.copy(messageGroups = old + sent), 96)
+        change(state.copy(attempts = mapOf(owner to pending)), 32)
+        fun composerText() = compose.onNode(hasSetTextAction()).fetchSemanticsNode()
+            .config[SemanticsProperties.EditableText].text
+        assertEquals(pending.text, composerText())
+        scrolls.requestAbsoluteBottomAfter(owner, "sent")
+        change(state.copy(messageGroups = old + sent, drafts = emptyMap(),
+            attempts = mapOf(owner to pending.copy(delivery = RemoteDelivery.DELIVERED))), 96)
+        assertEquals("", composerText())
         val mid = axis.value()
         change(state, 1200)
         org.junit.Assert.assertTrue("scroll $start -> $mid -> ${axis.value()}", start < mid && mid < axis.value())
@@ -95,6 +104,55 @@ internal class RemoteConversationMotionTest : RemoteConversationFixture() {
         change(state.copy(messageGroups = rows.take(12)), 240)
         assertEquals(null, replacements.request.value)
         compose.onNodeWithText("Message prompt-12", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test fun queueReleasesBusyAndRestoresStopBeforeAnyNativeUserMessage() {
+        val owner = requireNotNull(state.owner)
+        val pending = RemoteAttempt("client", "First input", RemoteDelivery.ACCEPTED)
+        state = state.copy(draftSessionId = null, hydrationEnabled = true, messageGroups = history("earlier"),
+            runtime = RemoteRuntime("active", activeTurnId = "working"),
+            drafts = mapOf(owner to pending.text), attempts = mapOf(owner to pending))
+        show()
+        compose.mainClock.advanceTimeBy(1000)
+        fun inputText() = compose.onNode(hasSetTextAction()).fetchSemanticsNode()
+            .config[SemanticsProperties.EditableText].text
+        assertEquals(pending.text, inputText())
+        compose.mainClock.autoAdvance = false
+        val queued = RemoteQueuedMessage("queued", pending.clientId, pending.text)
+        change(state.copy(queued = listOf(queued), drafts = emptyMap(),
+            attempts = mapOf(owner to pending.copy(delivery = RemoteDelivery.QUEUED))), 96)
+        assertEquals("", inputText())
+        change(state, 600)
+        compose.onNodeWithText(pending.text).assertIsDisplayed()
+        compose.onNodeWithContentDescription(text(R.string.action)).assertIsEnabled().performClick()
+        io.mockk.verify(exactly = 1) { vm.stop() }
+        io.mockk.verify(exactly = 0) { vm.send() }
+        // Later projection of the queued input is allowed to scroll, but never to clear again.
+        compose.onNode(hasSetTextAction()).performTextInput(pending.text)
+        change(state.copy(queued = emptyList(),
+            attempts = mapOf(owner to pending.copy(delivery = RemoteDelivery.DELIVERED))), 600)
+        assertEquals(pending.text, inputText())
+    }
+
+    @Test fun onlyTheWithdrawableDesktopQueueRowHasTheOrdinaryRemoveButton() {
+        val caps = RemoteCapabilities(history = true, live = true, activeSend = "native-steer", stop = true)
+        val adapter = RemoteAdapter("agora-desktop", "agora", "desktop", "connected",
+            nativeScopeId = "scope", capabilities = caps)
+        val session = RemoteSession("root", "Task", "", 0,
+            access = RemoteSessionAccess("scope", "root", "binding", caps))
+        val pending = RemoteQueuedMessage("one", "c1", "Queued first", removable = true)
+        val legacy = RemoteQueuedMessage("two", "c2", "Queued second")
+        state = state.copy(devices = state.devices.map { it.copy(adapters = listOf(adapter), multiAdapter = true) },
+            adapterSelections = mapOf("device" to adapter.id), session = session, draftSessionId = null,
+            hydrationEnabled = true, queued = listOf(pending, legacy), runtime = RemoteRuntime("active", "turn"))
+        val owner = requireNotNull(state.accessOwner)
+        show()
+        compose.mainClock.advanceTimeBy(1000)
+        compose.onNodeWithContentDescription(text(R.string.remove)).assertIsEnabled().performClick()
+        io.mockk.verify(exactly = 1) { vm.removeQueued(owner, "one") }
+        io.mockk.verify(exactly = 0) { vm.stop() }
+        change(state.copy(queued = listOf(legacy)), 400)
+        compose.onNodeWithContentDescription(text(R.string.remove)).assertDoesNotExist()
     }
 
     @Test fun agoraQueueAnimatesFromTheComposerAndDoesNotCrossOwners() {

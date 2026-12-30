@@ -2,8 +2,10 @@ package com.newoether.agora.mcp
 
 import android.content.Context
 import com.newoether.agora.data.McpServerConfig
-import com.newoether.agora.data.repository.SettingsRepository
 import com.newoether.agora.model.ToolImageAttachment
+import com.newoether.agora.tool.McpAccess
+import com.newoether.agora.tool.McpToolProvider
+import com.newoether.agora.tool.ToolExecutionEvent
 import com.newoether.agora.tool.ToolImageStore
 import com.newoether.agora.util.DebugLog
 import io.mockk.Runs
@@ -22,6 +24,8 @@ import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -194,6 +198,44 @@ class McpRegistryDispatchTest {
     }
 
     @Test
+    fun `already cancelled dispatch never enters a remote method`() = runTest {
+        val (registry) = connectedRegistry()
+        launch {
+            cancel()
+            registry.execute(publicName, "{}")
+        }.join()
+        coVerify(exactly = 0) { anyConstructed<McpProtocolClient>().callTool(any(), any()) }
+    }
+
+    @Test
+    fun `failure on a later image discards unpublished files without replaying the call`() = runTest {
+        val first = File.createTempFile("mcp-first-", ".png")
+        try {
+            every { anyConstructed<ToolImageStore>().persistBase64("first", "image/png", "mcp") } returns
+                ToolImageAttachment(path = first.absolutePath, mimeType = "image/png", sizeBytes = 10, width = 1, height = 1)
+            every { anyConstructed<ToolImageStore>().persistBase64("broken", "image/png", "mcp") } throws
+                IOException("Invalid image")
+            val (registry) = connectedRegistry()
+            coEvery { anyConstructed<McpProtocolClient>().callTool(any(), any()) } returns McpCallPayload(
+                textParts = emptyList(),
+                images = listOf(McpImagePayload("first", "image/png"), McpImagePayload("broken", "image/png")),
+                structuredContent = null,
+                isError = false,
+            )
+            val result = registry.execute(publicName, "{}")
+            assertTrue(result.isError)
+            assertTrue(result.text, result.text.contains("Invalid image"))
+            verify(exactly = 1) {
+                anyConstructed<ToolImageStore>().persistBase64("first", "image/png", "mcp")
+            }
+            assertFalse(first.exists())
+            coVerify(exactly = 1) { anyConstructed<McpProtocolClient>().callTool(any(), any()) }
+        } finally {
+            first.delete()
+        }
+    }
+
+    @Test
     fun `image persistence failure stays local to the invocation`() = runTest {
         every {
             anyConstructed<ToolImageStore>().persistBase64("aW1hZ2U=", "image/png", "mcp")
@@ -317,15 +359,13 @@ class McpRegistryDispatchTest {
     fun `disabling global mcpToolsEnabled prevents connection and closes active runtimes`() = runTest {
         val configs = MutableStateFlow(listOf(server))
         val enabled = MutableStateFlow(false)
-        val settings = mockk<SettingsRepository>()
-        every { settings.mcpToolsEnabled } returns enabled
-        every { settings.mcpServers } returns configs
         val context = mockk<Context>()
         every { context.applicationContext } returns context
-        every { context.filesDir } returns File(System.getProperty("java.io.tmpdir"))
+        every { context.filesDir } returns File(checkNotNull(System.getProperty("java.io.tmpdir")))
         val registry = McpRegistry(
             context = context,
-            settings = settings,
+            toolsEnabled = enabled,
+            configuredServers = configs,
             scope = backgroundScope,
             workDispatcher = StandardTestDispatcher(testScheduler),
         )
@@ -350,17 +390,92 @@ class McpRegistryDispatchTest {
         verify(exactly = 1) { anyConstructed<McpProtocolClient>().close() }
     }
 
-    private fun TestScope.connectedRegistry(): Pair<McpRegistry, MutableStateFlow<List<McpServerConfig>>> {
-        val configs = MutableStateFlow(listOf(server))
-        val settings = mockk<SettingsRepository>()
-        every { settings.mcpToolsEnabled } returns MutableStateFlow(true)
-        every { settings.mcpServers } returns configs
+    @Test fun globalDisablePreventsDispatchBeforeReconcile() = runTest {
+        val enabled = MutableStateFlow(true)
+        val (registry) = connectedRegistry(enabled)
+        enabled.value = false
+        assertEquals(McpConnectionStatus.CONNECTED, registry.snapshots.value[server.id]?.status)
+        val result = registry.execute(publicName, "{}")
+        coVerify(exactly = 0) { anyConstructed<McpProtocolClient>().callTool(any(), any()) }
+        assertTrue(result.isError)
+        registry.refresh(server.id)
+        registry.refreshOnPageEntry()
+        runCurrent()
+        assertTrue(registry.snapshots.value.isEmpty())
+        coVerify(exactly = 1) { anyConstructed<McpProtocolClient>().listTools() }
+    }
+
+    @Test fun globalDisableImmediatelyRemovesDiscoveryEvenWithAnEnabledAdmission() = runTest {
+        val enabled = MutableStateFlow(true)
+        val (registry) = connectedRegistry(enabled)
+        val provider = McpToolProvider(registry)
+        val admission = mockk<McpAccess>()
+        every { admission.mcpToolsEnabled } returns true
+        assertEquals(3, provider.definitions(admission).size)
+        enabled.value = false
+        assertTrue(provider.definitions(admission).isEmpty())
+        assertTrue(registry.enabledTools().isEmpty())
+        assertTrue(registry.enabledServerNames().isEmpty())
+        assertNull(registry.descriptor(publicName))
+        assertFalse(registry.listServers().contains(server.id))
+        assertTrue(registry.searchTools("").isError)
+        assertTrue(provider.executeOneShotResult("mcp_list_servers", "{}", admission).isError)
+        assertTrue(provider.executeOneShotResult("mcp_search_tools", """{"query":""}""", admission).isError)
+        coVerify(exactly = 0) { anyConstructed<McpProtocolClient>().callTool(any(), any()) }
+    }
+
+    @Test fun globalDisableDuringTargetDeliveryCannotDispatchTheCall() = runTest {
+        val enabled = MutableStateFlow(true)
+        val (registry) = connectedRegistry(enabled)
+        val provider = McpToolProvider(registry)
+        val admission = mockk<McpAccess>()
+        every { admission.mcpToolsEnabled } returns true
+        var completions = 0
+        val args = """{"tool_id":"$publicName","arguments":{}}"""
+        provider.executeEvents("mcp_call_tool", args, admission).collect { event ->
+            when (event) {
+                is ToolExecutionEvent.TargetResolved -> enabled.value = false
+                is ToolExecutionEvent.Completed -> {
+                    assertTrue(event.result.isError)
+                    completions++
+                }
+                else -> Unit
+            }
+        }
+        assertFalse(enabled.value)
+        assertEquals(1, completions)
+        coVerify(exactly = 0) { anyConstructed<McpProtocolClient>().callTool(any(), any()) }
+    }
+
+    @Test fun queuedConnectionJobsCheckTheSwitchBeforeTheirFirstRequest() = runTest {
+        val enabled = MutableStateFlow(true)
+        val configs = MutableStateFlow((1..3).map { server.copy(id = "server-$it") })
         val context = mockk<Context>()
         every { context.applicationContext } returns context
-        every { context.filesDir } returns File(System.getProperty("java.io.tmpdir"))
+        every { context.filesDir } returns File(checkNotNull(System.getProperty("java.io.tmpdir")))
+        coEvery { anyConstructed<McpProtocolClient>().listTools() } coAnswers {
+            enabled.value = false
+            listOf(remote)
+        }
+        val registry = McpRegistry(
+            context, enabled, configs, backgroundScope, workDispatcher = StandardTestDispatcher(testScheduler),
+        )
+        runCurrent()
+        assertTrue(registry.snapshots.value.isEmpty())
+        coVerify(exactly = 1) { anyConstructed<McpProtocolClient>().listTools() }
+    }
+
+    private fun TestScope.connectedRegistry(
+        toolsEnabled: MutableStateFlow<Boolean> = MutableStateFlow(true),
+    ): Pair<McpRegistry, MutableStateFlow<List<McpServerConfig>>> {
+        val configs = MutableStateFlow(listOf(server))
+        val context = mockk<Context>()
+        every { context.applicationContext } returns context
+        every { context.filesDir } returns File(checkNotNull(System.getProperty("java.io.tmpdir")))
         val registry = McpRegistry(
             context = context,
-            settings = settings,
+            toolsEnabled = toolsEnabled,
+            configuredServers = configs,
             scope = backgroundScope,
             workDispatcher = StandardTestDispatcher(testScheduler),
         )

@@ -1,7 +1,8 @@
 package com.newoether.agora.ui.settings
 
-import androidx.compose.foundation.clickable
+import android.app.ActivityOptions
 import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -14,17 +15,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import com.newoether.agora.R
-import com.newoether.agora.viewmodel.ChatViewModel
+import com.newoether.agora.data.repository.ApplicationSettings
+import kotlinx.coroutines.launch
 
 private data class LanguageOption(val code: String, val label: String)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsLanguagePage(viewModel: ChatViewModel, onBack: () -> Unit) {
-    val appLanguage by viewModel.settings.appLanguage.collectAsState()
+internal fun SettingsLanguagePage(
+    application: ApplicationSettings,
+    restartPrompt: (String, String, () -> Unit) -> Unit,
+    onBack: () -> Unit,
+) {
+    val appLanguage by application.appLanguage.collectAsState()
     val activity = LocalActivity.current
+    val lifetime = LocalLifecycleOwner.current.lifecycleScope
 
     val restartMessage = stringResource(R.string.language_restart_message)
     val restartAction = stringResource(R.string.language_restart_action)
@@ -46,27 +54,33 @@ fun SettingsLanguagePage(viewModel: ChatViewModel, onBack: () -> Unit) {
         LanguageOption("pl", "Polski")
     )
 
-    CollapsingSettingsScaffold(
-        title = stringResource(R.string.language_title),
-        onBack = onBack
-    ) {
-            val changeLanguage: (String) -> Unit = { code ->
-                if (code != appLanguage) {
-                    viewModel.settings.setAppLanguage(code)
-                    viewModel.emitSnackbar(message = restartMessage, actionLabel = restartAction) {
-                        activity?.let {
-                            it.finish()
-                            it.startActivity(it.intent)
-                            it.overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
-                        }
-                    }
+    fun changeLanguage(code: String) {
+        if (code == application.selectedLanguage()) return
+        val write = application.setAppLanguage(code)
+        lifetime.launch {
+            write.join()
+            if (write.isCancelled || application.selectedLanguage() != code) return@launch
+            restartPrompt(restartMessage, restartAction) {
+                if (activity != null && !activity.isFinishing && !activity.isDestroyed &&
+                    application.selectedLanguage() == code) {
+                    val fade = ActivityOptions.makeCustomAnimation(
+                        activity, android.R.anim.fade_in, android.R.anim.fade_out,
+                    )
+                    activity.finish()
+                    activity.startActivity(activity.intent, fade.toBundle())
                 }
             }
+        }
+    }
 
-            SettingsGroupColumn {
-                SettingsGroup(
-                    title = stringResource(R.string.language_title),
-                    items = languages.map { lang ->
+    CollapsingSettingsScaffold(
+        title = stringResource(R.string.language_title),
+        onBack = onBack,
+    ) {
+        SettingsGroupColumn {
+            SettingsGroup(
+                title = stringResource(R.string.language_title),
+                items = languages.map { lang ->
                     {
                         Row(
                             modifier = Modifier
@@ -89,6 +103,6 @@ fun SettingsLanguagePage(viewModel: ChatViewModel, onBack: () -> Unit) {
                     }
                 }
             )
-            }
+        }
     }
 }

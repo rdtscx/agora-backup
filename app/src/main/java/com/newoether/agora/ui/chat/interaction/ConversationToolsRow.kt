@@ -64,13 +64,13 @@ internal fun BoxScope.ChatConversationToolsOverlay(
     onHeightChanged: (Float) -> Unit,
     onMessageInsetChanged: (Float) -> Unit = {},
 ) {
-    val plan by viewModel.currentPlan.collectAsState()
-    val family by viewModel.currentSubagentFamily.collectAsState()
-    val capsuleDisplayMode by viewModel.settings.subagentCapsuleDisplayMode.collectAsState()
-    val loaded by viewModel.loadedMessagesConversationId.collectAsState()
+    val plan by viewModel.indicators.currentPlan.collectAsState()
+    val family by viewModel.indicators.currentSubagentFamily.collectAsState()
+    val capsuleDisplayMode by viewModel.settings.appearance.subagentCapsuleDisplayMode.state.collectAsState()
+    val loaded by viewModel.indicators.loadedMessagesConversationId.collectAsState()
     val subagents = family.forSelection(conversationId)
     val scope = rememberCoroutineScope()
-    ChatUserInteractionBarHost(viewModel, conversationId, autoWrapCodeBlocks) { waiting, revealKey, expanded, expansion, interaction ->
+    ChatUserInteractionBarHost(viewModel.askUser, viewModel.shellConfirmation, conversationId, autoWrapCodeBlocks) { waiting, revealKey, expanded, expansion, interaction ->
         ConversationToolsRow(
             conversationId = conversationId,
             items = plan.second.todos.takeIf { plan.first == conversationId }.orEmpty(),

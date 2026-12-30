@@ -1,10 +1,14 @@
 package com.newoether.agora.ui.remote
 
+import com.newoether.agora.remote.RemoteAdapter
+import com.newoether.agora.remote.RemoteSessionAccess
+import com.newoether.agora.remote.RemoteCapabilities
+import com.newoether.agora.util.appLanguageResources
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import com.newoether.agora.R
@@ -176,5 +180,80 @@ class RemoteSessionCatalogTest {
         compose.onAllNodes(progress, useUnmergedTree = true).assertCountEquals(0)
         compose.onNodeWithText(session.title).assertIsDisplayed().performClick()
         verify(exactly = 1) { vm.selectSession(session) }
+    }
+
+    @Test fun installedPlaceholderTranslationsAreHiddenWithoutLosingMeaningfulTitlesOrPagination() {
+        val context = RuntimeEnvironment.getApplication()
+        val labels = listOf("en", "zh", "zh-Hant", "ja", "ko", "ar", "pt-BR", "ru", "fr", "es", "de", "vi", "pl")
+            .map { context.appLanguageResources(it).getString(R.string.new_chat) }
+        val placeholders = labels.mapIndexed { index, label -> RemoteSession("$index", " $label ", "", 1) }
+        state.value = state.value.copy(sessions = placeholders, sessionCursor = "another")
+        showScreen()
+        compose.waitForIdle()
+        verify(exactly = 1) { vm.loadMore() }
+        compose.onAllNodesWithTag("remote-session-row", useUnmergedTree = true).assertCountEquals(0)
+        val named = RemoteSession("real", labels[1] + " notes", "", 1)
+        compose.runOnIdle { state.value = state.value.copy(sessions = placeholders + named, sessionCursor = null) }
+        compose.onAllNodesWithTag("remote-session-row", useUnmergedTree = true).assertCountEquals(1)
+        compose.onNodeWithText(named.title).assertIsDisplayed().performClick()
+        verify(exactly = 1) { vm.selectSession(named) }
+    }
+
+    @Test fun terminalShowsLocalPlaceholderAndOpensTheOriginalBoundSessionUntilRosterRevoked() {
+        val capabilities = RemoteCapabilities(history = true, liveTerminalCatalog = true)
+        val source = RemoteAdapter("deepseek-harness", "deepseek", "cli", "connected",
+            nativeScopeId = "terminal", capabilities = capabilities)
+        val foreign = RuntimeEnvironment.getApplication().appLanguageResources("zh").getString(R.string.new_chat)
+        val row = RemoteSession("native", " $foreign ", "", 1, status = "idle",
+            access = RemoteSessionAccess("terminal", "ref", "binding", capabilities))
+        val named = row.copy(id = "named", title = "$foreign notes", access = null)
+        fun show(adapter: RemoteAdapter) {
+            state.value = state.value.copy(
+                devices = state.value.devices.map { it.copy(multiAdapter = true, adapters = listOf(adapter)) },
+                adapterSelections = mapOf("device" to source.id), sessions = listOf(row, named))
+        }
+        show(source)
+        showScreen()
+        compose.onNodeWithText(row.title).assertDoesNotExist()
+        compose.onNodeWithText(text(R.string.new_chat)).assertIsDisplayed().performClick()
+        verify(exactly = 1) { vm.selectSession(row) }
+        compose.runOnIdle { show(source.copy(capabilities = capabilities.copy(liveTerminalCatalog = false))) }
+        compose.onNodeWithText(text(R.string.new_chat)).assertDoesNotExist()
+        compose.onNodeWithText(named.title).assertIsDisplayed()
+        verify(exactly = 0) { vm.newSession() }
+    }
+
+    @Test fun fadingSourceCannotOpenAnotherAdaptersRowWithTheSameId() {
+        val grants = RemoteCapabilities(history = true)
+        val old = RemoteAdapter("codex-cli", "codex", "cli", "connected", nativeScopeId = "old", capabilities = grants)
+        val next = old.copy(id = "claude-code", family = "claude", nativeScopeId = "new")
+        fun select(adapter: RemoteAdapter, title: String): RemoteSession {
+            val access = RemoteSessionAccess(adapter.nativeScopeId, "same", "binding", grants)
+            val row = RemoteSession("same", title, "", 1, access = access)
+            state.value = state.value.copy(
+                devices = state.value.devices.map { it.copy(multiAdapter = true, adapters = listOf(old, next)) },
+                adapterSelections = mapOf("device" to adapter.id), sessions = listOf(row),
+            )
+            return row
+        }
+        val oldRow = select(old, "Old source")
+        showScreen()
+        val queuedClick = requireNotNull(
+            compose.onNodeWithText(oldRow.title).assertIsDisplayed().fetchSemanticsNode()
+                .config[SemanticsActions.OnClick].action,
+        )
+        compose.mainClock.autoAdvance = false
+        val newRow = compose.runOnIdle {
+            val selected = select(next, "New source")
+            queuedClick()
+            selected
+        }
+        compose.mainClock.advanceTimeBy(60)
+        compose.onNodeWithText(oldRow.title).assertIsNotEnabled()
+        compose.onNodeWithText(newRow.title).assertIsEnabled()
+        verify(exactly = 0) { vm.selectSession(any()) }
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText(newRow.title).performClick()
+        verify(exactly = 1) { vm.selectSession(newRow) }
     }
 }

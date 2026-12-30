@@ -13,7 +13,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +31,8 @@ internal data class PeerSyncState(
     val status: String = "Off",
     val comparison: String? = null,
 )
+
+internal enum class ChatSyncChange { START, PAUSE, STOP, RETRY }
 
 internal class PeerSyncService(context: Context, database: ChatDatabase, private val scope: CoroutineScope,
     val libraries: LibraryGrants,
@@ -94,7 +95,7 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
     val desktopAddress: String? get() = profile?.host
     val phoneTag: String? get() = profile?.keys?.id?.hex()?.take(8)?.uppercase()
     private var job: Job? = null
-    private var socket: Socket? = null
+    private val connection = PeerConnection()
     private var version = 0L
 
     init {
@@ -177,7 +178,7 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
             if (current == null) {
                 try {
                     val invite = Invitation.parse(checkNotNull(invitation))
-                    val enrolled = open(generation) { raw ->
+                    val enrolled = connection.open(125000L) { raw ->
                         PeerTransport.enroll(raw, invite) { code ->
                             publish(generation, PeerSyncState(true, false, "Verify code", code))
                         }
@@ -212,7 +213,7 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
             var backoff = 2000L
             while (isActive) {
                 try {
-                    val complete = open(generation) { raw -> exchange(raw, active, inventory, generation) }
+                    val complete = connection.open(120000L) { raw -> exchange(raw, active, inventory, generation) }
                     publish(generation, PeerSyncState(true, true, if (complete) "Synced" else "Some chats pending"))
                     backoff = 2000L
                     progress.waitForChanges()
@@ -225,26 +226,6 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
                     progress.waitForRetry(backoff + kotlin.random.Random.nextLong(500L))
                     backoff = minOf(backoff * 2, 30000L)
                 }
-            }
-        }
-    }
-
-    private suspend fun <T> open(generation: Long, work: suspend (Socket) -> T): T {
-        val raw = Socket()
-        return raw.use {
-            synchronized(this) {
-                check(generation == version)
-                socket = raw
-            }
-            val timeout = scope.launch(Dispatchers.IO) {
-                delay(if (profile == null) 125000L else 120000L)
-                raw.close()
-            }
-            try {
-                work(raw)
-            } finally {
-                timeout.cancel()
-                synchronized(this) { if (socket === raw) socket = null }
             }
         }
     }
@@ -305,7 +286,7 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
             }
             val allowed: suspend (String) -> Boolean = { root ->
                 currentCoroutineContext().ensureActive()
-                lifecycle.canSyncRoot(pair, root) && store.isShared(pair, root)
+                store.isShared(pair, root)
             }
             val sent = protocol.sendRoots(pending.keys, { root ->
                 store.exportRoot(pair, root, allowPendingMedia = true) { failures[root] = it }
@@ -348,8 +329,7 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
         progress.network("Paused")
         job?.cancel()
         job = null
-        runCatching { socket?.close() }
-        socket = null
+        connection.close()
         pauseGeneration++
         setting.edit().putBoolean("enabled", false).putLong("pauseGeneration", pauseGeneration).apply()
         mutableState.value = PeerSyncState(false, profile != null, if (profile != null) "Paused" else "Off")
@@ -368,11 +348,14 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
         scope.launch(Dispatchers.IO) {
             try {
                 previous?.join()
+                connection.awaitClosed()
                 grants.withLock {
                     if (old != null) {
                         libraries.forget(old.pair)
                         store.forget(old.pair, clearLocalTrash = true)
-                        pruneIncoming(File(incoming, old.pair))
+                        val directory = File(incoming, old.pair)
+                        pruneIncoming(directory)
+                        pruneIncoming(File(directory, "answers"))
                     } else store.forgetLostIdentity()
                     file.delete()
                     check(!file.baseFile.exists())
@@ -444,19 +427,35 @@ internal class PeerSyncService(context: Context, database: ChatDatabase, private
     }
 
     suspend fun setChatSync(id: String, enabled: Boolean, audience: String?) =
-        updateShare(id, enabled, audience)
+        changeChatSync(id, if (enabled) ChatSyncChange.START else ChatSyncChange.PAUSE, audience)
 
-    suspend fun unshare(id: String, audience: String?) = updateShare(id, null, audience)
+    suspend fun unshare(id: String, audience: String?) = changeChatSync(id, ChatSyncChange.STOP, audience)
 
-    // Only explicit Stop retires the grant.
-    private suspend fun updateShare(id: String, enabled: Boolean?, audience: String?) = withContext(Dispatchers.IO) {
+    /** Recheck delayed confirmations after admission, serialized with Stop, Forget and regrant.
+     * The predicate may read Room but must never try to acquire the grant lock itself. */
+    suspend fun changeChatSync(
+        id: String,
+        action: ChatSyncChange,
+        audience: String?,
+        stillCurrent: (suspend () -> Boolean)? = null,
+    ) = withContext(Dispatchers.IO) {
         val paired = checkNotNull(profile)
         check(audience == paired.pair)
         grants.withLock {
-            synchronized(this@PeerSyncService) { check(!forgetting && profile === paired) }
-            if (enabled == null) store.unshare(paired.pair, id)
+            if (stillCurrent != null) check(stillCurrent())
+            currentCoroutineContext().ensureActive()
+            synchronized(this@PeerSyncService) {
+                check(!forgetting && profile === paired)
+                if (action == ChatSyncChange.RETRY) {
+                    check(state.value.enabled && chatStatuses.value[id]?.canRetrySync() == true)
+                    retry(id)
+                    return@withContext
+                }
+            }
+            // Only explicit Stop retires the grant.
+            if (action == ChatSyncChange.STOP) store.unshare(paired.pair, id)
             else {
-                val root = lifecycle.setChatSync(paired.pair, id, enabled)
+                val root = lifecycle.setChatSync(paired.pair, id, action == ChatSyncChange.START)
                 delivery.invalidate(root)
                 progress.request(root)
             }

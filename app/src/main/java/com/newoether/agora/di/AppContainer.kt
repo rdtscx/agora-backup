@@ -32,8 +32,14 @@ import com.newoether.agora.service.AskUserNotifier
 import com.newoether.agora.service.ShellConfirmationNotifier
 import com.newoether.agora.service.TaskWorker
 import com.newoether.agora.viewmodel.ChatRuntime
+import com.newoether.agora.viewmodel.ChatLifecycleHooks
+import com.newoether.agora.viewmodel.ChatToolBindings
 import com.newoether.agora.viewmodel.ChatViewModel
 import com.newoether.agora.viewmodel.ChatViewModelFactory
+import com.newoether.agora.viewmodel.PhoneAutomation
+import com.newoether.agora.viewmodel.PhoneChatActivity
+import com.newoether.agora.viewmodel.PhoneChatDataFactory
+import com.newoether.agora.viewmodel.PhoneChatModelFactory
 import com.newoether.agora.viewmodel.ConversationStateRegistry
 import com.newoether.agora.viewmodel.ProviderRegistry
 import com.newoether.agora.viewmodel.ShellConfirmationController
@@ -109,6 +115,7 @@ class AppContainer(
         ConversationRepository(
             chatDao = chatDao,
             database = database,
+            scheduleMaintenance = { MaintenanceDebtWorker.schedule(appContext) },
             snapshotContext = appContext,
             subagentGenerationIds = conversationExecutionCoordinator.admittedGenerationIds,
             generationErrorFormatter = { raw ->
@@ -118,9 +125,10 @@ class AppContainer(
             },
             semanticModelSnapshotProvider = {
                 settingsRepository.awaitInitialLoad()
+                val catalog = settingsRepository.search.embeddingCatalog.value
                 semanticModelSnapshot(
-                    activeModelId = settingsRepository.activeEmbeddingModelId.value,
-                    configuredModelIds = settingsRepository.embeddingModels.value.map { it.id },
+                    activeModelId = catalog.activeId,
+                    configuredModelIds = catalog.models.map { it.id },
                 )
             },
         )
@@ -152,7 +160,7 @@ class AppContainer(
         }
         appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
-                if (database.maintenanceDebtDao().hasDebt()) MaintenanceDebtWorker.schedule()
+                if (database.maintenanceDebtDao().hasDebt()) MaintenanceDebtWorker.schedule(appContext)
             } catch (error: Exception) {
                 com.newoether.agora.util.DebugLog.e(
                     "AppContainer",
@@ -176,11 +184,11 @@ class AppContainer(
                 conversationRepository.touchConversationData(conversationId)
             },
         ).also {
-            LocalModelRuntime.bindIdleRetention(it.localModelIdleRetentionMinutes, appScope)
+            LocalModelRuntime.bindIdleRetention(it.localModels.idleRetention.state, appScope)
         }
     }
     val conversationSettingsTransfers: ConversationSettingsTransferCoordinator by lazy {
-        ConversationSettingsTransferCoordinator(conversationRepository, settingsRepository)
+        ConversationSettingsTransferCoordinator(chatDao, settingsRepository.conversationEdits)
     }
 
     /** One process-wide ask_user queue, so a background run can reach the same interaction bar. */
@@ -197,7 +205,7 @@ class AppContainer(
                 registry = conversationStateRegistry,
                 scope = appScope,
                 conversationModelId = { id -> conversationRepository.getConversation(id)?.modelId },
-                fallbackModelId = { settingsRepository.selectedModel.value },
+                fallbackModelId = { settingsRepository.models.selected.value },
             ).start()
         }
     }
@@ -217,7 +225,7 @@ class AppContainer(
     // lifecycle. [providerRegistry] holds the live provider map the
     // generation pipeline reads and runs the long-lived credential/model sync jobs.
 
-    val localProvider: LocalProvider by lazy { LocalProvider(appContext, settingsRepository) }
+    val localProvider: LocalProvider by lazy { LocalProvider(appContext, settingsRepository.localModels) }
 
     /** Account sign-ins backing account-based providers. */
     val chatGptAccount: com.newoether.agora.auth.ChatGptAccount by lazy {
@@ -238,35 +246,25 @@ class AppContainer(
         else -> null
     }
 
-    /**
-     * Runs a sign-in or sign-out on the app scope, so leaving the settings page while the browser
-     * is open does not cancel the loopback wait, then syncs the Provider's model catalog.
-     */
+    private val accountActions = com.newoether.agora.auth.AccountActions(appScope) {
+        providerRegistry.refreshAccountProvider(it)
+    }
+
     fun launchAccountAction(providerName: String, signIn: Boolean) {
-        val account = oauthAccount(providerName) ?: return
-        accountJobs[providerName]?.cancel()
-        accountJobs[providerName] = appScope.launch {
-            try {
-                if (signIn) account.signIn() else account.signOut()
-            } finally {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                    providerRegistry.refreshAccountProvider(providerName)
-                }
-            }
-        }
+        accountActions.launch(providerName, oauthAccount(providerName) ?: return, signIn)
     }
 
-    /** Abandons a pending browser sign-in; the account keeps its previous state. */
-    fun cancelAccountAction(providerName: String) {
-        accountJobs.remove(providerName)?.cancel()
-    }
+    fun cancelAccountAction(providerName: String) = accountActions.cancel(providerName)
 
-    private val accountJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
 
     val providerRegistry: ProviderRegistry by lazy {
         ProviderRegistry(
             settingsRepository,
-            conversationRepository,
+            com.newoether.agora.data.repository.ProviderStartup(
+                settingsManager.modelPreferenceStore, conversationRepository,
+                settingsManager.providerListStore, settingsRepository::awaitInitialLoad,
+            ),
+            settingsManager.providerCatalog,
             localProvider,
             appScope,
             currentAppVersion(),
@@ -289,7 +287,7 @@ class AppContainer(
                     settingsRepository.awaitInitialLoad()
                 }
             },
-            subagentMaxConcurrent = settingsRepository.subagentMaxConcurrent,
+            subagentMaxConcurrent = settingsRepository.automation.subagentMaxConcurrent.state,
         )
     }
 
@@ -310,13 +308,13 @@ class AppContainer(
             onRunHandoffFinished = phoneLease::finishHandoff,
         ) { attachments ->
             appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                conversationRepository.deleteUnreferencedDraftAttachmentFiles(attachments)
+                conversationRepository.drafts.deleteUnreferencedDraftAttachmentFiles(attachments)
             }
         }
     }
 
     val mcpRegistry: McpRegistry by lazy {
-        McpRegistry(appContext, settingsRepository, appScope)
+        McpRegistry(appContext, settingsRepository.mcp.enabled.state, settingsRepository.mcp.servers, appScope)
     }
 
     val mcpToolProvider: McpToolProvider by lazy {
@@ -368,7 +366,7 @@ class AppContainer(
     internal val subagentCompletionDelivery by lazy {
         com.newoether.agora.viewmodel.SubagentCompletionQueueDelivery(
             conversationRepository, conversationStateRegistry,
-            fallbackModelId = { settingsRepository.selectedModel.value },
+            fallbackModelId = { settingsRepository.models.selected.value },
         )
     }
 
@@ -432,8 +430,8 @@ class AppContainer(
 
     /** Scheduled contexts disable this provider; delegated contexts inherit the parent's switch. */
     val automationToolProvider: AutomationToolProvider by lazy {
-        AutomationToolProvider(taskManager, loopManager, { settingsManager.systemPrompts.first() }) {
-            settingsManager.automationToolsEnabled.first()
+        AutomationToolProvider(taskManager, loopManager, { settingsManager.systemPromptStore.systemPrompts.first() }) {
+            settingsManager.automation.automationToolsEnabled.first()
         }
     }
 
@@ -443,8 +441,16 @@ class AppContainer(
 
     // ── Auto Backup ───────────────────────────────────────────
 
+    private val autoBackupSettings by lazy {
+        com.newoether.agora.viewmodel.AutoBackupSettings(
+            settingsManager.backupPreferenceStore,
+            com.newoether.agora.viewmodel.AndroidAutoBackupSchedulePort(application),
+            appScope,
+        )
+    }
+
     val autoBackupManager: AutoBackupManager by lazy {
-        AutoBackupManager(appContext, settingsManager, memoryManager, skillManager)
+        AutoBackupManager(appContext, settingsManager, memoryManager, skillManager) { chatDao.hasBackupHistory() }
     }
 
     // Process-scoped chat runtime shared by every client (phone UI now, WebUI later).
@@ -455,37 +461,40 @@ class AppContainer(
             speechStore = settingsManager.speechRecognition,
             conversations = conversationRepository,
             settings = settingsRepository,
-            memoryManager = memoryManager,
-            skillManager = skillManager,
-            sandboxFactory = sandboxManagerFactory,
-            additionalToolProviders = run {
-                // Capture the same process owners now; build the list and Ask User wrapper lazily.
-                val phone = if (PHONE_USE_SUPPORTED) phoneUse.provider else null
-                val automation = automationToolProvider
-                val subagent = subagentToolProvider
-                val mcp = mcpToolProvider
-                val askUser = askUserController
-                return@run {
-                    listOfNotNull(
-                        phone,
-                        automation,
-                        subagent,
-                        mcp,
-                        com.newoether.agora.tool.AskUserToolProvider(askUser),
-                    )
-                }
-            },
-            phoneReady = { PHONE_USE_SUPPORTED && phoneUse.readiness(it) },
+            tools = ChatToolBindings(
+                memoryManager = memoryManager,
+                skillManager = skillManager,
+                sandboxFactory = sandboxManagerFactory,
+                additionalToolProviders = run {
+                    // Capture the same process owners now; build the list and Ask User wrapper lazily.
+                    val phone = if (PHONE_USE_SUPPORTED) phoneUse.provider else null
+                    val automation = automationToolProvider
+                    val subagent = subagentToolProvider
+                    val mcp = mcpToolProvider
+                    val askUser = askUserController
+                    return@run {
+                        listOfNotNull(
+                            phone,
+                            automation,
+                            subagent,
+                            mcp,
+                            com.newoether.agora.tool.AskUserToolProvider(askUser),
+                        )
+                    }
+                },
+                phoneReady = { PHONE_USE_SUPPORTED && phoneUse.readiness(it) },
+                onConfirmShellCommand = { server, summary, conversationId, detail, description ->
+                    shellConfirmationController.confirm(server, summary, conversationId, detail, description)
+                },
+            ),
             onConversationOpened = subagentManager::conversationOpened,
-            onConversationIdle = subagentManager::conversationIdle,
-            onConfirmShellCommand = { server, summary, conversationId, detail, description ->
-                shellConfirmationController.confirm(server, summary, conversationId, detail, description)
-            },
+            lifecycle = ChatLifecycleHooks(
+                onConversationIdle = subagentManager::conversationIdle,
+                stopConversationLoop = { loopManager.stopLoop(it) },
+            ),
             registry = conversationStateRegistry,
             providerRegistry = providerRegistry,
-            localProvider = localProvider,
             executionCoordinator = conversationExecutionCoordinator,
-            stopConversationLoop = { loopManager.stopLoop(it) },
             scope = appScope,
         ).also { runtime ->
             // Capture this completed runtime; do not re-enter the chatRuntime lazy initializer.
@@ -509,8 +518,8 @@ class AppContainer(
     internal val webUi: WebUiController by lazy {
         val previewMedia = com.newoether.agora.ui.chat.message.ShellMarkdownMedia(
             context = appContext,
-            devices = { settingsRepository.shellDevices.value },
-            sandboxEnabled = { settingsRepository.sandboxEnabled.value },
+            devices = { settingsRepository.shell.devices.value },
+            sandboxEnabled = { settingsRepository.tools.sandboxEnabled.state.value },
             sandbox = { sandboxManagerFactory.create() },
             scope = appScope,
         )
@@ -552,8 +561,8 @@ class AppContainer(
             ),
             markdownVideos = com.newoether.agora.webui.WebUiMarkdownVideos(
                 context = appContext,
-                devices = { settingsRepository.shellDevices.value },
-                sandboxEnabled = { settingsRepository.sandboxEnabled.value },
+                devices = { settingsRepository.shell.devices.value },
+                sandboxEnabled = { settingsRepository.tools.sandboxEnabled.state.value },
                 sandbox = { sandboxManagerFactory.create() },
                 loadMessage = loadWebUiMessage,
             ),
@@ -571,7 +580,7 @@ class AppContainer(
                 conversations = conversationRepository,
                 appContext = appContext,
             ),
-            customProviders = settingsRepository.customProviders,
+            customProviders = settingsRepository.providers.customProviders,
             openChatSession = { scope ->
                 com.newoether.agora.webui.WebUiChatSession(
                     peerDraft = com.newoether.agora.viewmodel.PeerNewChatScope(application as? com.newoether.agora.AgoraApplication, scope),
@@ -589,9 +598,9 @@ class AppContainer(
                     compactFailureMessage = { com.newoether.agora.viewmodel.compactFailureMessage(appContext, it) },
                     onConversationOpened = chatRuntime.onConversationOpened,
                     attachmentPolicy = {
-                        val enabled = settingsRepository.sandboxEnabled.value
+                        val enabled = settingsRepository.tools.sandboxEnabled.state.value
                         com.newoether.agora.viewmodel.AttachmentPolicy(
-                            settingsRepository.attachmentModes.value, enabled,
+                            settingsRepository.attachments.modes.value, enabled,
                             enabled && sandboxManagerFactory.create().let { !it.isInstallingRootfs.value && it.isAvailableSync() },
                         )
                     },
@@ -611,33 +620,32 @@ class AppContainer(
                 generationErrorFormatter = { raw ->
                     com.newoether.agora.viewmodel.normalizePersistedGenerationErrorText(appContext, raw)
                 },
-                compactThresholdPercent = settingsRepository.contextCompactThresholdPercent,
-                compactEnabled = settingsRepository.contextCompactEnabled,
+                compactThresholdPercent = settingsRepository.compaction.contextCompactThresholdPercent.state,
+                compactEnabled = settingsRepository.compaction.contextCompactEnabled.state,
             ),
             search = { query ->
                 // A stored semantic method may outlive its embedding model; only use it while a
                 // model is actually active, otherwise the drawer falls back to keyword results.
-                val semantic = settingsRepository.manualSearchMethod.value ==
+                val semantic = settingsRepository.search.manualSearchMethod.state.value ==
                     com.newoether.agora.util.Constants.SEARCH_METHOD_RAG &&
                     chatRuntime.ragManager.activeEmbeddingModel.value != null
                 if (semantic) {
                     com.newoether.agora.viewmodel.SemanticSearchService(
                         settings = settingsRepository,
                         activeEmbeddingConfig = { chatRuntime.ragManager.activeEmbeddingModel.value },
-                        resolveEmbeddingApiKey = chatRuntime.ragManager::resolveEmbeddingApiKey,
                         search = chatRuntime.generationManager::semanticSearch,
                     ).search(query, 20)
                 } else conversationRepository.searchMessages(query, 20).map { it to 0f }
             },
             display = kotlinx.coroutines.flow.combine(
-                settingsRepository.appLanguage,
-                settingsRepository.toolCallDisplayMode,
-                settingsRepository.thinkingSegmentDisplayMode,
-                settingsRepository.autoExpandActiveGroup,
+                settingsRepository.application.appLanguage,
+                settingsRepository.appearance.toolCallDisplayMode.state,
+                settingsRepository.appearance.thinkingSegmentDisplayMode.state,
+                settingsRepository.appearance.autoExpandActiveGroup.state,
                 // combine takes at most five typed flows, so the two Markdown switches travel as a pair.
                 kotlinx.coroutines.flow.combine(
-                    settingsRepository.parseInlineDollarMath,
-                    settingsRepository.autoWrapCodeBlocks,
+                    settingsRepository.appearance.parseInlineDollarMath.state,
+                    settingsRepository.appearance.autoWrapCodeBlocks.state,
                     ::Pair,
                 ),
             ) { language, toolMode, thinkingMode, autoExpand, (inlineMath, autoWrap) ->
@@ -651,26 +659,26 @@ class AppContainer(
                 )
             }.combine(
                 kotlinx.coroutines.flow.combine(
-                    settingsRepository.blurEffectsEnabled,
-                    settingsRepository.reduceMotion,
+                    settingsRepository.appearance.blurEffectsEnabled.state,
+                    settingsRepository.appearance.reduceMotion.state,
                     ::Pair,
                 ),
             ) { context, (blur, reduceMotion) ->
                 context.copy(blurEffectsEnabled = blur, reduceMotion = reduceMotion)
             }.combine(
                 kotlinx.coroutines.flow.combine(
-                    settingsRepository.modelAliases,
-                    settingsRepository.modelProviderNames,
+                    settingsRepository.models.aliases,
+                    settingsRepository.models.providerNames,
                     ::Pair,
                 ),
             ) { context, (aliases, providerNames) ->
                 context.copy(modelAliases = aliases, modelProviderNames = providerNames)
             }.combine(
-                settingsRepository.subagentCapsuleDisplayMode,
+                settingsRepository.appearance.subagentCapsuleDisplayMode.state,
             ) { context, capsuleDisplayMode ->
                 context.copy(subagentCapsuleDisplayMode = capsuleDisplayMode)
             }.combine(
-                settingsRepository.stickToBottom,
+                settingsRepository.appearance.stickToBottom.state,
             ) { context, stickToBottom ->
                 context.copy(stickToBottom = stickToBottom)
             },
@@ -678,14 +686,23 @@ class AppContainer(
     }
     // ── ViewModel Factory ─────────────────────────────────────
 
-    fun chatViewModelFactory(): ChatViewModelFactory =
-        ChatViewModelFactory(
-            application, database, chatDao, settingsManager, memoryManager, skillManager, appContext, sandboxManagerFactory,
-            autoBackupManager, conversationRepository, settingsRepository, conversationSettingsTransfers,
-            ::startProcessServices, providerRegistry,
-            taskManager, loopManager, conversationExecutionCoordinator,
-            automationExecutionGate, conversationStateRegistry, shellConfirmationController,
-            askUserController,
-            mcpRegistry, chatRuntime,
+    fun chatViewModelFactory(): ChatViewModelFactory = ChatViewModelFactory {
+        ChatViewModel(
+            application = application,
+            conversationRepository = conversationRepository,
+            settingsRepository = settingsRepository,
+            data = PhoneChatDataFactory(
+                database, chatDao, settingsManager, memoryManager, skillManager,
+                conversationSettingsTransfers, autoBackupSettings,
+            ),
+            models = PhoneChatModelFactory(providerRegistry, settingsManager),
+            speechStore = settingsManager.textToSpeech,
+            activity = PhoneChatActivity(conversationStateRegistry, shellConfirmationController, askUserController),
+            automation = PhoneAutomation(taskManager, loopManager, conversationExecutionCoordinator, automationExecutionGate),
+            sandboxFactory = sandboxManagerFactory,
+            mcpRegistry = mcpRegistry,
+            chatRuntime = chatRuntime,
+            startProcessServices = ::startProcessServices,
         )
+    }
 }

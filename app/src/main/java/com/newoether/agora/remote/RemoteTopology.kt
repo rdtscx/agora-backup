@@ -23,6 +23,7 @@ internal data class RemoteMessageNode(
     val modelName: String? = null,
     val generationStatus: String? = null,
     val retry: RemoteRetry? = null,
+    val askUserReply: Boolean = false,
     @kotlinx.serialization.Transient val displayPageId: String? = null,
     @kotlinx.serialization.Transient val displayGroupId: String? = null,
     @kotlinx.serialization.Transient val pageCursor: String? = null,
@@ -31,6 +32,7 @@ internal data class RemoteMessageNode(
     @kotlinx.serialization.Transient val finish: RemoteShellFinish? = null,
     @kotlinx.serialization.Transient val launchOnly: Boolean = false,
     @kotlinx.serialization.Transient val keepCommentary: Boolean = false,
+    val hasCompactDetail: Boolean = false,
 )
 @Serializable
 internal data class RemoteNodeActivity(val type: String, val state: String? = null, val durationMs: Long? = null,
@@ -71,7 +73,8 @@ private fun RemoteMessageNode.interrupted(runtime: RemoteRuntime?): Boolean {
     }
 }
 
-// Native markers are complete without a payload. Keep the same key as the status changes.
+// Keep a stable marker even when a summary is absent. Only the optional
+// Desktop summary needs a versioned payload, never an ordinary answer row.
 private fun compactGroup(
     node: RemoteMessageNode?, turn: String, previous: ChatMessage?, runtime: RemoteRuntime?,
 ): RemoteMessageGroup {
@@ -89,7 +92,7 @@ private fun compactGroup(
         parentId = previous?.takeIf { it.displayPageId == page }?.id,
         text = "", participant = Participant.MODEL, status = status, runId = turn,
         timestamp = node?.timestamp ?: previous?.timestamp ?: 0L, displayPageId = page,
-    ), emptyList())
+    ), listOfNotNull(node?.takeIf { it.hasCompactDetail || it.actions != null }))
 }
 
 private fun ChatMessage.isActiveCompact(turnId: String?) =
@@ -114,6 +117,24 @@ internal fun ScrollRequestCoordinator.followRemoteCompact(previous: RemoteState,
     requestAbsoluteBottomAfter(current.owner ?: return, tail.id, attachedOnly = true)
 }
 
+// Match main chat's committed Ask User bubble, never a prompt dismissal or history opening.
+internal fun ScrollRequestCoordinator.followRemoteQuestionReply(
+    previous: RemoteState, current: RemoteState, hydration: RemoteMessageHydration,
+) {
+    if (!previous.hydrationEnabled || !current.hydrationEnabled || !current.verifiedSessionAccess ||
+        previous.owner != current.owner) return
+    val reply = current.messageGroups.lastOrNull { it.stub.participant == Participant.USER } ?: return
+    if (previous.messageGroups.any { it.stub.id == reply.stub.id }) return
+    val source = RemoteSource.forPresentation(current.selectedAdapter.id)
+    val isReply = when {
+        source == RemoteSource.AGORA -> reply.nodes.any { it.role == "user" && it.askUserReply }
+        source?.usesCodexMessages == true ->
+            !hydration.cachedMessage(current.payloadOwner ?: return, reply)?.source?.askUser.isNullOrEmpty()
+        else -> false
+    }
+    if (isReply) requestAbsoluteBottomAfter(current.owner ?: return, reply.stub.id)
+}
+
 /** Admitted page structure stays resident. Payload loading never changes its IDs or positions. */
 internal fun projectRemoteTopology(nodes: List<RemoteMessageNode>, runtime: RemoteRuntime?): List<RemoteMessageGroup> =
     projectTimeline(displayRemoteRows(nodes), runtime)
@@ -125,6 +146,16 @@ internal fun RemoteState.projectRemoteSnapshot(
     rows: List<RemoteMessageNode>, latest: RemoteRuntime?,
 ): List<RemoteMessageGroup> {
     val groups = projectRemoteTopology(rows, latest)
+    // Older OpenCode owners can re-tag the previous user row when Busy starts.
+    // Keep an existing live turn visible during steering, but never attach a new
+    // progress indicator to the idle user tail captured at send time.
+    val attempt = attempts[owner]
+    if (attempt?.idleUserTail != null && attempt.accessKey == confirmationPath &&
+        (attempt.delivery == RemoteDelivery.SUBMITTING || attempt.delivery == RemoteDelivery.ACCEPTED)) {
+        val progress = groups.lastOrNull()
+        if (progress != null && progress.timeline.isEmpty() && progress.stub.status == MessageStatus.SENDING &&
+            progress.stub.parentId == attempt.idleUserTail) return groups.dropLast(1)
+    }
     val turn = latest?.completedTurnId?.takeIf { it.isNotBlank() } ?: return groups
     if (latest.compacting || latest.activeTurnId != null || !verifiedSessionAccess || owner == null) return groups
     val tail = messageGroups.lastOrNull()?.stub ?: return groups
@@ -191,21 +222,10 @@ private fun projectTimeline(nodes: List<RemoteMessageNode>, runtime: RemoteRunti
     }
     if (runtime?.isRunning == true && runtime.activeTurnId != null &&
         (runtime.activeTurnHasUserMessage || nodes.any { it.turnId == runtime.activeTurnId })) {
-        val tail = lastOrNull()
-        // Preserve the native failure through hydration and stale active snapshots.
-        if (tail?.stub?.runId == runtime.activeTurnId && tail.stub.status.isRemoteTerminalFailure()) return@buildList
-        if (tail?.stub?.participant == Participant.MODEL && tail.stub.runId == runtime.activeTurnId) {
-            val status = when (tail.timeline.lastOrNull()?.activity?.type) {
-                "thought" -> MessageStatus.THINKING
-                "tool" -> MessageStatus.TOOL_CALLING
-                else -> MessageStatus.SENDING
-            }
-            set(lastIndex, tail.copy(stub = tail.stub.copy(status = status, modelName = tail.stub.modelName ?: runtime.model)))
-        } else add(RemoteMessageGroup(ChatMessage(id = "remote-active-${runtime.activeTurnId}",
-            parentId = tail?.stub?.id, text = "", participant = Participant.MODEL,
-            timestamp = tail?.stub?.timestamp ?: 0, modelName = runtime.model ?: "Codex",
-            runId = runtime.activeTurnId, status = MessageStatus.SENDING,
-            displayPageId = tail?.stub?.displayPageId), emptyList()))
+        val tail = lastOrNull() ?: return@buildList
+        val progress = tail.stub.remoteProgress(runtime, tail.timeline.lastOrNull()?.activity?.type) ?: return@buildList
+        if (tail.stub.participant == Participant.USER) add(RemoteMessageGroup(progress, emptyList()))
+        else set(lastIndex, tail.copy(stub = progress))
     }
 }
 
@@ -248,7 +268,7 @@ internal fun admitRemoteNodes(
                     else (it.nativeId ?: it.id) == (node.nativeId ?: node.id))
             } == true
             pageCount++
-            node.copy(displayPageId = pageId, displayGroupId = if (sameGroup) preceding!!.displayGroupId else node.id,
+            node.copy(displayPageId = pageId, displayGroupId = if (sameGroup) preceding.displayGroupId else node.id,
                 pageCursor = node.pageCursor)
         }
         preceding = admitted

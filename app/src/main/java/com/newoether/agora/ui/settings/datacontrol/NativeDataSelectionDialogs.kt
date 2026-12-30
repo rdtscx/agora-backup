@@ -13,7 +13,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.newoether.agora.R
-import com.newoether.agora.ui.components.optionClickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import com.newoether.agora.ui.components.OPTION_HIGHLIGHT_SHAPE
 import com.newoether.agora.ui.settings.PillTabSwitcher
 import com.newoether.agora.data.DataExporter
 import com.newoether.agora.data.DataImporter
@@ -33,14 +37,15 @@ internal fun ExportDataDialog(
     var exportSettings by remember { mutableStateOf(true) }
     var exportApiKeys by remember { mutableStateOf(false) }
 
-    val anyChecked = exportConversations || exportMemories || exportPrompts || exportSettings || exportApiKeys
+    var exportHome by remember { mutableStateOf(true) }
+    val anyChecked = exportConversations || exportMemories || exportPrompts || exportSettings || exportApiKeys || exportHome
 
     AlertDialog(
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.data_export_title), fontWeight = FontWeight.Bold) },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 CheckRow(exportConversations, { exportConversations = it },
                     "${stringResource(R.string.export_category_conversations)} ($conversationCount)")
                 CheckRow(exportMemories, { exportMemories = it },
@@ -49,21 +54,11 @@ internal fun ExportDataDialog(
                     "${stringResource(R.string.export_category_system_prompts)} ($promptCount)")
                 CheckRow(exportSettings, { exportSettings = it },
                     stringResource(R.string.export_category_settings))
+                CheckRow(exportHome, { exportHome = it }, stringResource(R.string.export_category_home),
+                    supportingText = stringResource(R.string.home_backup_scope))
                 CheckRow(exportApiKeys, { exportApiKeys = it },
                     stringResource(R.string.export_category_api_keys))
-                if (exportApiKeys) {
-                    Spacer(Modifier.height(4.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.Warning, null, modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.error)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            stringResource(R.string.export_api_keys_warning),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
+                BackupSelectionWarning(home = exportHome, credentials = exportApiKeys)
             }
         },
         confirmButton = {
@@ -73,6 +68,7 @@ internal fun ExportDataDialog(
                     if (exportMemories) cats.add(DataExporter.ExportCategory.MEMORIES)
                     if (exportPrompts) cats.add(DataExporter.ExportCategory.SYSTEM_PROMPTS)
                     if (exportSettings) cats.add(DataExporter.ExportCategory.SETTINGS)
+                    if (exportHome) cats.add(DataExporter.ExportCategory.SANDBOX_HOME)
                     if (exportApiKeys) cats.add(DataExporter.ExportCategory.API_KEYS)
                     onExport(cats, exportApiKeys)
                 }, enabled = anyChecked) {
@@ -86,17 +82,30 @@ internal fun ExportDataDialog(
 }
 
 @Composable
-internal fun CheckRow(checked: Boolean, onToggle: (Boolean) -> Unit, label: String) {
+internal fun CheckRow(
+    checked: Boolean,
+    onToggle: (Boolean) -> Unit,
+    label: String,
+    supportingText: String? = null,
+) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .optionClickable { onToggle(!checked) }
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
+        modifier = Modifier.fillMaxWidth()
+            .clip(OPTION_HIGHLIGHT_SHAPE)
+            .toggleable(value = checked, role = Role.Checkbox, onValueChange = onToggle)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Checkbox(checked = checked, onCheckedChange = onToggle)
-        Spacer(Modifier.width(8.dp))
-        Text(label, style = MaterialTheme.typography.bodyMedium)
+        Checkbox(checked = checked, onCheckedChange = null)
+        Spacer(Modifier.width(16.dp))
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.bodyMedium)
+            if (supportingText != null) {
+                Spacer(Modifier.height(2.dp))
+                Text(supportingText, style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
 }
 
@@ -111,6 +120,7 @@ internal fun ImportPreviewDialog(
     var memStrategy by remember { mutableStateOf(DataImporter.ImportStrategy.MERGE) }
     var promptStrategy by remember { mutableStateOf(DataImporter.ImportStrategy.MERGE) }
     var settingsStrategy by remember { mutableStateOf(DataImporter.ImportStrategy.MERGE) }
+    var restoreHome by remember(preview) { mutableStateOf(false) }
     var keysStrategy by remember { mutableStateOf(DataImporter.ImportStrategy.SKIP) }
 
     AlertDialog(
@@ -163,6 +173,12 @@ internal fun ImportPreviewDialog(
                             stringResource(R.string.export_category_settings),
                             settingsStrategy, { settingsStrategy = it })
                     }
+                    preview.homeBytes?.let { bytes ->
+                        val size = android.text.format.Formatter.formatShortFileSize(
+                            androidx.compose.ui.platform.LocalContext.current, bytes,
+                        )
+                        CheckRow(restoreHome, { restoreHome = it }, stringResource(R.string.restore_home_folder, size))
+                    }
                     if (preview.apiKeysPresent) {
                         Column {
                             StrategyRow(
@@ -195,15 +211,47 @@ internal fun ImportPreviewDialog(
                 if (preview.systemPromptCount > 0) decisions[DataExporter.ExportCategory.SYSTEM_PROMPTS] = promptStrategy
                 if (preview.settingsPresent) decisions[DataExporter.ExportCategory.SETTINGS] = settingsStrategy
                 if (preview.apiKeysPresent) decisions[DataExporter.ExportCategory.API_KEYS] = keysStrategy
+                if (restoreHome && preview.homeBytes != null) {
+                    decisions[DataExporter.ExportCategory.SANDBOX_HOME] = DataImporter.ImportStrategy.MERGE
+                }
                 onImport(decisions)
                 },
-                enabled = preview.isSupportedVersion,
+                enabled = preview.isSupportedVersion && (restoreHome ||
+                    (preview.hasConversationGraph && convStrategy != DataImporter.ImportStrategy.SKIP) ||
+                    (preview.memoryCount > 0 && memStrategy != DataImporter.ImportStrategy.SKIP) ||
+                    (preview.systemPromptCount > 0 && promptStrategy != DataImporter.ImportStrategy.SKIP) ||
+                    (preview.settingsPresent && settingsStrategy != DataImporter.ImportStrategy.SKIP) ||
+                    (preview.apiKeysPresent && keysStrategy != DataImporter.ImportStrategy.SKIP)),
             ) { Text(stringResource(R.string.import_button)) }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
         }
     )
+}
+
+@Composable
+internal fun BackupSelectionWarning(home: Boolean, credentials: Boolean) {
+    val message = when {
+        home && credentials -> R.string.backup_home_and_keys_warning
+        credentials -> R.string.auto_backup_api_key_warning
+        home -> R.string.backup_home_only_warning
+        else -> return
+    }
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        shape = RoundedCornerShape(16.dp),
+        color = colors.error.copy(alpha = 0.08f),
+        contentColor = colors.onSurface,
+    ) {
+        Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(Icons.Rounded.Warning, contentDescription = null, tint = colors.error,
+                modifier = Modifier.size(18.dp))
+            Text(stringResource(message), style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f))
+        }
+    }
 }
 
 @Composable

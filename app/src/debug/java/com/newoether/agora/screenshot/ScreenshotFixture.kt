@@ -1,5 +1,11 @@
 package com.newoether.agora.screenshot
 
+import androidx.datastore.preferences.core.edit
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import com.newoether.agora.data.dataStore
+import com.newoether.agora.data.writeShellDevices
+import com.newoether.agora.data.AVAILABLE_MODELS_JSON
 import com.newoether.agora.AgoraApplication
 import com.newoether.agora.api.DebugProvider
 import com.newoether.agora.data.ShellDeviceConfig
@@ -22,38 +28,42 @@ object ScreenshotFixture {
         val container = application.awaitContainer() ?: error("Database unavailable")
         val settings = container.settingsManager
 
-        settings.saveAppLanguage("en")
-        settings.saveOnboardingCompleted(true)
-        settings.saveThemeMode("DARK")
-        settings.saveAmoledEnabled(false)
-        settings.saveColorScheme("FOREST")
-        settings.saveSchemeStyle("TONAL_SPOT")
-        settings.saveDynamicColor(false)
-        settings.saveReduceMotion(true)
-        settings.saveSelectedModel(MODEL_ID)
-        settings.saveAvailableModels(DebugProvider.PROVIDER_NAME, listOf(MODEL_ID))
-        settings.saveEnabledModels(setOf(MODEL_ID))
-        settings.saveModelAliases(mapOf(MODEL_ID to "GPT 6.2 Sol"))
-        settings.saveModelProviderNames(mapOf(MODEL_ID to false))
-        settings.saveShellEnabled(true)
-        settings.saveShellDevices(
-            listOf(
-                ShellDeviceConfig(
-                    id = "fixture-northstar",
-                    name = "Northstar",
-                    description = "Studio workstation",
-                    serverUrl = "http://northstar.invalid:14216",
-                ),
-                ShellDeviceConfig(
-                    id = "fixture-harbor",
-                    name = "Harbor",
-                    description = "Remote Linux server",
-                    serverUrl = "http://harbor.invalid:14216",
-                ),
+        settings.application.saveAppLanguage("en")
+        settings.application.saveOnboardingCompleted(true)
+        settings.appearance.saveThemeMode("DARK")
+        settings.appearance.saveAmoledEnabled(false)
+        settings.appearance.saveColorScheme("FOREST")
+        settings.appearance.saveSchemeStyle("TONAL_SPOT")
+        settings.appearance.saveDynamicColor(false)
+        settings.appearance.saveReduceMotion(true)
+        settings.context.dataStore.edit {
+            it[AVAILABLE_MODELS_JSON] = Json.encodeToString(mapOf(DebugProvider.PROVIDER_NAME to listOf(MODEL_ID)))
+        }
+        settings.modelPreferenceStore.restoreSelection(
+            replace = true,
+            selected = MODEL_ID,
+            enabled = setOf(MODEL_ID),
+            aliases = mapOf(MODEL_ID to "GPT 6.2 Sol"),
+        )
+        settings.modelPreferenceStore.saveModelProviderNames(mapOf(MODEL_ID to false))
+        settings.tools.saveShellEnabled(true)
+        val fixtureDevices = listOf(
+            ShellDeviceConfig(
+                id = "fixture-northstar",
+                name = "Northstar",
+                description = "Studio workstation",
+                serverUrl = "http://northstar.invalid:14216",
+            ),
+            ShellDeviceConfig(
+                id = "fixture-harbor",
+                name = "Harbor",
+                description = "Remote Linux server",
+                serverUrl = "http://harbor.invalid:14216",
             ),
         )
-        settings.saveAccessActiveMemory(true)
-        settings.saveAccessSavedMemories(true)
+        settings.context.dataStore.edit { it.writeShellDevices(fixtureDevices, Json) }
+        settings.tools.saveAccessActiveMemory(true)
+        settings.tools.saveAccessSavedMemories(true)
 
         container.memoryManager.updateActiveMemory(
             "# Active Memory\n\n- Use metric units for recipes.\n- Favorite season: autumn.",

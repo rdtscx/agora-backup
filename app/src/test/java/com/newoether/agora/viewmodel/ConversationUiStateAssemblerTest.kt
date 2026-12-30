@@ -5,6 +5,7 @@ import com.newoether.agora.data.local.ChatDao
 import com.newoether.agora.data.local.ChatEntity
 import com.newoether.agora.data.local.MessageContextTopology
 import com.newoether.agora.data.repository.ConversationRepository
+import com.newoether.agora.data.repository.ConversationSubagentLifecycle
 import com.newoether.agora.model.ChatMessage
 import com.newoether.agora.model.MessageSegment
 import com.newoether.agora.model.MessageStatus
@@ -31,6 +32,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -170,7 +172,7 @@ class ConversationUiStateAssemblerTest {
         assertEquals(CONVERSATION_ID, assembler.loadedMessagesConversationId.value)
         assertEquals(mapOf<String?, String>(null to "root"), assembler.renderStore.selectedChildren)
         assertTrue(assembler.isLoading.value)
-        assertNull(assembler.generatingInConversationId.value)
+        assertFalse(assembler.generationSnapshot.value.isGenerating)
         coVerifyOrder {
             conversations.recoverConversationRuntime(CONVERSATION_ID, any())
             conversations.getConversation(CONVERSATION_ID)
@@ -180,7 +182,7 @@ class ConversationUiStateAssemblerTest {
         runCurrent()
         assertNull(assembler.loadedMessagesConversationId.value)
         assertFalse(assembler.isLoading.value)
-        assertNull(assembler.generatingInConversationId.value)
+        assertFalse(assembler.generationSnapshot.value.isGenerating)
         assertEquals(emptyList<ChatMessage>(), assembler.renderStore.allMessages)
     }
 
@@ -279,12 +281,13 @@ class ConversationUiStateAssemblerTest {
 
         assembler.markActive("other")
         assertFalse(assembler.isLoading.value)
-        assertNull(assembler.generatingInConversationId.value)
+        assertFalse(assembler.generationSnapshot.value.isGenerating)
 
         assembler.markActive(CONVERSATION_ID)
         assembler.markIdle("other")
         assertTrue(assembler.isLoading.value)
-        assertEquals(CONVERSATION_ID, assembler.generatingInConversationId.value)
+        assembler.markIdle(CONVERSATION_ID)
+        assertFalse(assembler.isLoading.value)
     }
 
     @Test
@@ -327,7 +330,7 @@ class ConversationUiStateAssemblerTest {
             assertEquals(listOf(CONVERSATION_ID), failedIds)
             assertNull(assembler.loadedMessagesConversationId.value)
             assertFalse(assembler.isLoading.value)
-            assertNull(assembler.generatingInConversationId.value)
+            assertFalse(assembler.generationSnapshot.value.isGenerating)
             assertEquals(emptyList<ChatMessage>(), assembler.renderStore.allMessages)
             assertEquals(emptyMap<String?, String>(), assembler.renderStore.selectedChildren)
         } finally {
@@ -394,7 +397,7 @@ class ConversationUiStateAssemblerTest {
     private fun stubOpenFamily(conversations: ConversationRepository): ChatDao {
         val dao = mockk<ChatDao>()
         every { conversations.chatDao } returns dao
-        every { conversations.subagentJobs } returns MutableStateFlow(emptyMap())
+        every { conversations.subagents } returns ConversationSubagentLifecycle(MutableStateFlow(emptySet()))
         coEvery { dao.getSubagentFamilyRootId(any()) } answers { firstArg<String>() }
         coEvery { dao.getSubagentIds(any()) } returns emptyList()
         coEvery { dao.getLiveRun(any()) } returns null
@@ -423,5 +426,130 @@ class ConversationUiStateAssemblerTest {
 
     private companion object {
         const val CONVERSATION_ID = "conversation"
+    }
+
+    @Test
+    fun latestSnapshotRebindsPayloadBeforeStreamingAndPendingTailRules() {
+        val root = ChatMessage(
+            id = "u1",
+            text = "request",
+            participant = Participant.USER,
+            timestamp = 1L,
+        )
+        val staleTerminal = ChatMessage(
+            id = "m1",
+            parentId = root.id,
+            text = "",
+            participant = Participant.MODEL,
+            status = MessageStatus.STOPPED,
+            timestamp = 2L,
+            runId = "old-run",
+        )
+        val nextUser = ChatMessage(
+            id = "u2",
+            parentId = staleTerminal.id,
+            text = "continue",
+            participant = Participant.USER,
+            timestamp = 3L,
+            runId = "live-run",
+            consumedAtPass = 0,
+        )
+        val activeStub = ChatMessage(
+            id = "m2",
+            parentId = nextUser.id,
+            text = "",
+            participant = Participant.MODEL,
+            status = MessageStatus.SENDING,
+            timestamp = 4L,
+            runId = "live-run",
+        )
+        val pending = ChatMessage(
+            id = "u3",
+            parentId = activeStub.id,
+            text = "queued guidance",
+            participant = Participant.USER,
+            timestamp = 5L,
+            runId = "live-run",
+            consumedAtPass = null,
+        )
+        val fullTerminal = staleTerminal.copy(
+            text = "partial answer",
+            segments = listOf(MessageSegment(type = "thought", content = "complete")),
+        )
+        val streaming = activeStub.copy(text = "latest stream")
+
+        val path = applyRenderSnapshotToResolvedPath(
+            resolvedPath = listOf(root, staleTerminal, nextUser, activeStub, pending),
+            snapshot = ConversationRenderSnapshot(
+                allMessages = listOf(root, fullTerminal, nextUser, activeStub, pending),
+                streamingMessage = streaming,
+            ),
+        )
+
+        assertEquals(listOf("u1", "m1", "u2", "m2"), path.map(ChatMessage::id))
+        assertSame(fullTerminal, path[1])
+        assertSame(streaming, path.last())
+    }
+
+    @Test
+    fun switchingOwnersNeverMixesTheCoveredPathWithTheNextGraphBeforeItsBranchWalk() = runTest {
+        val pending = ArrayDeque<Runnable>()
+        val delegate = StandardTestDispatcher(testScheduler)
+        var blocked = false
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (blocked) pending.addLast(block) else delegate.dispatch(context, block)
+            }
+        }
+        val conversations = mockk<ConversationRepository>()
+        stubOpenFamily(conversations)
+        coEvery { conversations.recoverConversationRuntime(any(), any()) } returns 0
+        coEvery { conversations.getConversation(any()) } returns null
+        every { conversations.observeMessageTopology(any()) } answers {
+            val id = firstArg<String>()
+            MutableStateFlow(listOf(MessageContextTopology(
+                id = "row-$id", conversationId = id, parentId = null, status = MessageStatus.SUCCESS,
+                participant = Participant.MODEL, timestamp = 1L, modelName = null, runId = id,
+                runSequence = 1L, consumedAtPass = null,
+            )))
+        }
+        val registry = mockk<ConversationStateRegistry>()
+        val first = generationState(false, true)
+        val live = ChatMessage(id = "row-a", text = "live answer", participant = Participant.MODEL)
+        every { first.generationSnapshot } returns MutableStateFlow(ConversationGenerationSnapshot("a", live))
+        every { registry.getOrCreate("a") } returns first
+        every { registry.getOrCreate("b") } returns generationState(false, false)
+        val selected = MutableStateFlow<String?>("a")
+        val assembler = ConversationUiStateAssembler(
+            conversations, registry, ConversationExecutionCoordinator(), selected, backgroundScope, dispatcher,
+        )
+        assembler.start()
+        runCurrent()
+        assertEquals(listOf(live), assembler.messages.value)
+        val firstOwner = assembler.renderStore.snapshot.value.owner
+        blocked = true
+        selected.value = "b"
+        runCurrent()
+        try {
+            while (assembler.renderStore.snapshot.value.owner.conversationId != "b") {
+                assertTrue(pending.isNotEmpty())
+                pending.removeFirst().run()
+                runCurrent()
+            }
+            assertTrue(pending.isNotEmpty())
+            assertNull(assembler.loadedMessagesConversationId.value)
+            assertEquals(listOf(live), assembler.messages.value)
+        } finally {
+            blocked = false
+            while (pending.isNotEmpty()) pending.removeFirst().run()
+            runCurrent()
+        }
+        assertEquals("b", assembler.loadedMessagesConversationId.value)
+        assertEquals("row-b", assembler.messages.value.single().id)
+        selected.value = "a"
+        runCurrent()
+        assertEquals("a", assembler.loadedMessagesConversationId.value)
+        assertTrue(firstOwner !== assembler.renderStore.snapshot.value.owner)
+        assertEquals(listOf(live), assembler.messages.value)
     }
 }

@@ -1,5 +1,6 @@
 package com.newoether.agora.viewmodel
 
+import com.newoether.agora.data.PromptCatalog
 import com.newoether.agora.api.ProviderConfig
 import com.newoether.agora.api.ToolDefinition
 import com.newoether.agora.api.ToolFunction
@@ -28,7 +29,7 @@ class GenerationPromptRenderingTest {
         val fixture = fixture()
         val snapshot = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
         val config = ProviderConfig(
-            apiKey = "key", modelId = "model", requestResolver = snapshot.config.requestResolver,
+            apiKey = "key", modelId = "model", requestResolver = snapshot.config.prompt.requestResolver,
         )
         val first = config.resolveRequest(emptyList()).systemPrompt.orEmpty()
         listOf("Memory", "Skills", "Past conversations", "Web", "Devices",
@@ -58,16 +59,16 @@ class GenerationPromptRenderingTest {
         val accounting = GenerationContextAccounting { tools }
         val dispatched = ProviderConfig(
             apiKey = "key", modelId = "model", tools = tools,
-            requestResolver = snapshot.config.requestResolver,
+            requestResolver = snapshot.config.prompt.requestResolver,
         ).resolveRequest(emptyList())
-        assertEquals(dispatched.systemPrompt, preview.config.effectiveSystemPrompt)
+        assertEquals(dispatched.systemPrompt, preview.config.prompt.effectiveSystemPrompt)
         assertEquals(
             ContextTokenEstimator.forModel("model").estimateFixed(
                 systemPrompt = dispatched.systemPrompt,
                 tools = tools,
-                codeExecutionEnabled = preview.config.codeExecutionEnabled,
-                googleSearchEnabled = preview.config.googleSearchEnabled,
-                openAiWebSearchEnabled = preview.config.openAiWebSearchEnabled,
+                codeExecutionEnabled = preview.config.providerOptions.codeExecutionEnabled,
+                googleSearchEnabled = preview.config.providerOptions.googleSearchEnabled,
+                openAiWebSearchEnabled = preview.config.providerOptions.openAiWebSearchEnabled,
             ),
             accounting.fixedContextTokenCost(preview.config, preview.context),
         )
@@ -76,7 +77,7 @@ class GenerationPromptRenderingTest {
             accounting.resolvedFixedContextTokenCost(snapshot.config, snapshot.context),
         )
         val noTools = ProviderConfig(
-            apiKey = "key", modelId = "model", requestResolver = snapshot.config.requestResolver,
+            apiKey = "key", modelId = "model", requestResolver = snapshot.config.prompt.requestResolver,
         ).resolveRequest(emptyList())
         assertEquals(dispatched.systemPrompt, noTools.systemPrompt)
         val emptyAccounting = GenerationContextAccounting { emptyList() }
@@ -128,11 +129,11 @@ class GenerationPromptRenderingTest {
             id = "prompt-id",
             systemItems = listOf(PromptTemplateItem(type = PromptItemType.CUSTOM, value = custom)),
         )
-        every { fixture.settings.systemPrompts } returns MutableStateFlow(listOf(entry))
+        every { fixture.settings.prompts.catalog } returns MutableStateFlow(PromptCatalog(listOf(entry), "prompt-id"))
         val snapshot = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
         val result = ProviderConfig(
             apiKey = "key", modelId = "model", tools = listOf(tool("memory_read"), tool("web_search")),
-            requestResolver = snapshot.config.requestResolver,
+            requestResolver = snapshot.config.prompt.requestResolver,
         ).resolveRequest(emptyList())
         assertEquals(custom, result.systemPrompt)
     }
@@ -141,8 +142,8 @@ class GenerationPromptRenderingTest {
     fun htmlGuidanceIsPresentInDispatchAndPreviewOnlyWhenStoredInTheTemplate() = runTest {
         val fixture = fixture()
         val original = DefaultSystemPrompt.create(Locale.ENGLISH).copy(id = "prompt-id")
-        val stored = MutableStateFlow(listOf(original))
-        every { fixture.settings.systemPrompts } returns stored
+        val stored = MutableStateFlow(PromptCatalog(listOf(original), "prompt-id"))
+        every { fixture.settings.prompts.catalog } returns stored
         val values = mapOf("active_memory" to "active memory", "skill_catalog" to "skill catalog", "memory_catalog" to "memory catalog")
         val removed = original.copy(systemItems = original.systemItems.map { item ->
             if (item.value.contains(HtmlPreviewGuidance.text)) {
@@ -155,20 +156,20 @@ class GenerationPromptRenderingTest {
             } else item
         })
         listOf(original, removed, edited).forEachIndexed { index, entry ->
-            stored.value = listOf(entry)
+            stored.value = PromptCatalog(listOf(entry), "prompt-id")
             val snapshot = fixture.builder.captureAdmissionSnapshot("conversation", "run-$index", fixture.modelId)
             val preview = fixture.builder.captureContextProjectionSnapshot("conversation", fixture.modelId)
             val expected = PredefinedVariables.compile(entry.systemItems, values)
             listOf(emptyList(), listOf(tool("file_read"), tool("web_search"))).forEach { tools ->
                 val request = ProviderConfig(
                     apiKey = "key", modelId = "model", tools = tools,
-                    requestResolver = snapshot.config.requestResolver,
+                    requestResolver = snapshot.config.prompt.requestResolver,
                 ).resolveRequest(emptyList())
                 assertEquals(expected, request.systemPrompt)
-                assertEquals(expected, preview.config.effectiveSystemPrompt)
+                assertEquals(expected, preview.config.prompt.effectiveSystemPrompt)
                 assertEquals(index == 0, request.systemPrompt.orEmpty().contains(HtmlPreviewGuidance.text))
             }
-            assertEquals(entry.systemItems, snapshot.config.promptTemplate?.systemItems)
+            assertEquals(entry.systemItems, snapshot.config.prompt.promptTemplate?.systemItems)
         }
     }
 
@@ -183,18 +184,18 @@ class GenerationPromptRenderingTest {
             userItems = retired + PredefinedVariables.promptItem(),
             assistantItems = listOf(PredefinedVariables.promptItem()) + retired,
         )
-        every { fixture.settings.systemPrompts } returns MutableStateFlow(listOf(custom))
+        every { fixture.settings.prompts.catalog } returns MutableStateFlow(PromptCatalog(listOf(custom), "prompt-id"))
         val snapshot = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
         val preview = fixture.builder.captureContextProjectionSnapshot("conversation", fixture.modelId)
         val result = ProviderConfig(
             apiKey = "key", modelId = "model", tools = listOf(tool("memory_read")),
-            requestResolver = snapshot.config.requestResolver,
+            requestResolver = snapshot.config.prompt.requestResolver,
         ).resolveRequest(emptyList())
         assertEquals(null, result.systemPrompt)
-        assertEquals(null, preview.config.effectiveSystemPrompt)
-        assertEquals(null, preview.config.userPrepend)
-        assertEquals(null, preview.config.assistantPostpend)
-        assertEquals(retired, snapshot.config.promptTemplate?.systemItems)
+        assertEquals(null, preview.config.prompt.effectiveSystemPrompt)
+        assertEquals(null, preview.config.prompt.userPrepend)
+        assertEquals(null, preview.config.prompt.assistantPostpend)
+        assertEquals(retired, snapshot.config.prompt.promptTemplate?.systemItems)
     }
 
     @Test
@@ -204,12 +205,12 @@ class GenerationPromptRenderingTest {
         // Preserve Context reuses the ordinary configuration object; the system prompt is resolved
         // from its captured template at request time exactly like an ordinary turn.
         val compactConfig = snapshot.automaticCompact.generationConfig
-        assertEquals(snapshot.config.promptTemplate, compactConfig.promptTemplate)
+        assertEquals(snapshot.config.prompt.promptTemplate, compactConfig.prompt.promptTemplate)
         val prompt = ProviderConfig(
-            apiKey = "key", modelId = "model", requestResolver = compactConfig.requestResolver,
+            apiKey = "key", modelId = "model", requestResolver = compactConfig.prompt.requestResolver,
         ).resolveRequest(emptyList()).systemPrompt.orEmpty()
         val ordinary = ProviderConfig(
-            apiKey = "key", modelId = "model", requestResolver = snapshot.config.requestResolver,
+            apiKey = "key", modelId = "model", requestResolver = snapshot.config.prompt.requestResolver,
         ).resolveRequest(emptyList()).systemPrompt
         assertEquals(ordinary, prompt)
         assertTrue(prompt.contains("## Memory"))
@@ -219,8 +220,8 @@ class GenerationPromptRenderingTest {
 
     private fun fixture(compactPreserveSystemPrompt: Boolean = false): RequestBuilderFixture {
         val fixture = RequestBuilderFixture(Constants.PROVIDER_OPENAI, false, compactPreserveSystemPrompt)
-        every { fixture.settings.systemPrompts } returns MutableStateFlow(
-            listOf(DefaultSystemPrompt.create(Locale.ENGLISH).copy(id = "prompt-id")),
+        every { fixture.settings.prompts.catalog } returns MutableStateFlow(
+            PromptCatalog(listOf(DefaultSystemPrompt.create(Locale.ENGLISH).copy(id = "prompt-id")), "prompt-id"),
         )
         return fixture
     }

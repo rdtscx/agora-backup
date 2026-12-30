@@ -32,16 +32,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.newoether.agora.R
 import com.newoether.agora.data.ShellDeviceConfig
-import com.newoether.agora.data.repository.SettingsRepository
+import com.newoether.agora.data.repository.ToolsSettings
+import com.newoether.agora.ui.common.LocalSnackbarMessage
 import com.newoether.agora.sandbox.SandboxMirror
 import com.newoether.agora.ui.motion.AgoraMotionPolicy
 import com.newoether.agora.ui.motion.LocalAgoraMotionPolicy
-import com.newoether.agora.viewmodel.ChatViewModel
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -59,8 +59,10 @@ import org.robolectric.annotation.Config
 @Config(sdk = [35], application = Application::class, qualifiers = "en-w400dp-h900dp-mdpi")
 class SettingsShellDeviceCreationTest {
     @get:Rule val compose = createComposeRule()
-    private val settings = mockk<SettingsRepository>()
-    private val viewModel = mockk<ChatViewModel>()
+    private val shell = mockk<com.newoether.agora.data.repository.ShellDeviceSettings>()
+    private val messages = mutableListOf<String>()
+    private lateinit var verifier: SshHostKeyVerifier
+    private val tools = mockk<ToolsSettings>()
     private val devices = MutableStateFlow<List<ShellDeviceConfig>>(emptyList())
     private val additions = mutableListOf<ShellDeviceConfig>()
     private val updates = mutableListOf<ShellDeviceConfig>()
@@ -81,28 +83,25 @@ class SettingsShellDeviceCreationTest {
 
     private fun showPage(existing: List<ShellDeviceConfig> = emptyList(), reducedMotion: Boolean = true, categoryHost: Boolean = false) {
         devices.value = existing
-        every { viewModel.settings } returns settings
-        every { viewModel.isSandboxFlavor } returns false
-        every { settings.shellEnabled } returns MutableStateFlow(true)
-        every { settings.shellConfirmEnabled } returns MutableStateFlow(true)
-        every { settings.shellDevices } returns devices
-        every { settings.sandboxEnabled } returns MutableStateFlow(false)
-        every { settings.sandboxSharedStorageEnabled } returns MutableStateFlow(false)
-        every { settings.sandboxMirror } returns MutableStateFlow(SandboxMirror.DEFAULT)
-        every { settings.showDocumentationFab } returns MutableStateFlow(false)
-        every { settings.addShellDevice(any(), any(), any()) } answers {
+        every { tools.shellEnabled.state } returns MutableStateFlow(true)
+        every { tools.shellConfirmEnabled.state } returns MutableStateFlow(true)
+        every { shell.devices } returns devices
+        every { tools.sandboxEnabled.state } returns MutableStateFlow(false)
+        every { tools.sharedStorage.state } returns MutableStateFlow(false)
+        every { tools.mirror.state } returns MutableStateFlow(SandboxMirror.DEFAULT)
+        val documentation = MutableStateFlow(false)
+        every { shell.add(any(), any(), any()) } answers {
             additions += firstArg<ShellDeviceConfig>()
             results += secondArg<(Boolean) -> Unit>()
             errors += thirdArg<(Exception) -> Unit>()
             Job().apply { complete() }
         }
-        every { settings.updateShellDevice(any(), any(), any()) } answers {
-            updates += firstArg<ShellDeviceConfig>()
-            results += secondArg<(Boolean) -> Unit>()
-            errors += thirdArg<(Exception) -> Unit>()
+        every { shell.update(any(), any(), any(), any()) } answers {
+            updates += secondArg<ShellDeviceConfig>()
+            results += thirdArg<(Boolean) -> Unit>()
+            errors += arg<(Exception) -> Unit>(3)
             Job().apply { complete() }
         }
-        every { viewModel.emitSnackbar(any(), any(), any()) } returns Unit
         compose.setContent {
             val resources = LocalResources.current
             strings = listOf(
@@ -118,6 +117,7 @@ class SettingsShellDeviceCreationTest {
             CompositionLocalProvider(
                 LocalAgoraMotionPolicy provides AgoraMotionPolicy(reduceMotion = reducedMotion),
                 LocalSettingsScrollRetention provides retention,
+                LocalSnackbarMessage provides { messages += it },
                 LocalActivityResultRegistryOwner provides object : ActivityResultRegistryOwner {
                     override val activityResultRegistry = pickerRegistry
                 },
@@ -135,11 +135,11 @@ class SettingsShellDeviceCreationTest {
                                                 shellCompositions++
                                                 onDispose { shellCompositions-- }
                                             }
-                                            SettingsShellPage(viewModel) { backCalls++ }
+                                            SettingsShellPage(tools, shell, false, { null }, {}, { verifier.verify(it) }, documentation) { backCalls++ }
                                         } else Text("Other category")
                                     }
                                 }
-                            } else SettingsShellPage(viewModel) {
+                            } else SettingsShellPage(tools, shell, false, { null }, {}, { verifier.verify(it) }, documentation) {
                                 backCalls++
                                 pageVisible = false
                             }
@@ -190,8 +190,8 @@ class SettingsShellDeviceCreationTest {
         field(label).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString(value)))
     }
     private fun assertNoPersistence() {
-        verify(exactly = 0) { settings.addShellDevice(any(), any(), any()) }
-        verify(exactly = 0) { settings.updateShellDevice(any(), any(), any()) }
+        verify(exactly = 0) { shell.add(any(), any(), any()) }
+        verify(exactly = 0) { shell.update(any(), any(), any(), any()) }
     }
     private fun discard() {
         back().performClick()
@@ -237,7 +237,7 @@ class SettingsShellDeviceCreationTest {
     @Test
     fun newSshUsernameStaysEmptyWhileVerifyAndSaveUseTheRootDefault() {
         val probes = mutableListOf<ShellDeviceConfig>()
-        every { viewModel.sshHostKeyVerifier } returns SshHostKeyVerifier(
+        verifier = SshHostKeyVerifier(
             createSession = { request ->
                 probes += request
                 HostKeyCaptureSession(probe = {}, capturedHostKey = { null }, close = {})
@@ -346,7 +346,7 @@ class SettingsShellDeviceCreationTest {
         compose.onNodeWithText("Build host").assertExists()
         compose.runOnIdle { devices.value = listOf(additions.last().copy(description = "echo")) }
         field(R.string.shell_device_name).assertDoesNotExist()
-        verify(exactly = 2) { settings.addShellDevice(any(), any(), any()) }
+        verify(exactly = 2) { shell.add(any(), any(), any()) }
     }
 
     @Test
@@ -516,7 +516,7 @@ class SettingsShellDeviceCreationTest {
         assertValue(R.string.shell_device_desc, "Retain on failure")
         nameError().assertDoesNotExist()
         save().assertIsEnabled()
-        verify(exactly = 1) { viewModel.emitSnackbar(strings.getValue(R.string.img_save_failed), null, null) }
+        assertEquals(listOf(strings.getValue(R.string.img_save_failed)), messages)
         save().performClick()
         compose.waitForIdle()
         compose.runOnIdle { assertEquals(2, additions.size) }
@@ -553,7 +553,7 @@ class SettingsShellDeviceCreationTest {
         compose.waitForIdle()
         assertValue(R.string.shell_device_desc, "New request")
         save().assertIsEnabled()
-        verify(exactly = 0) { viewModel.emitSnackbar(any(), any(), any()) }
+        assertEquals(emptyList<String>(), messages)
         compose.runOnIdle { assertEquals(0, backCalls) }
     }
 
@@ -562,7 +562,7 @@ class SettingsShellDeviceCreationTest {
         val initial = ShellDeviceConfig(id = "ssh", name = "SSH Host", type = "ssh", sshHost = "example.test")
         val completion = CompletableDeferred<Unit>()
         var closedSessions = 0
-        every { viewModel.sshHostKeyVerifier } returns SshHostKeyVerifier(
+        verifier = SshHostKeyVerifier(
             createSession = {
                 HostKeyCaptureSession(
                     probe = { withContext(NonCancellable) { completion.await() } },
@@ -638,8 +638,8 @@ class SettingsShellDeviceCreationTest {
         compose.waitForIdle()
         field(R.string.shell_device_name).assertDoesNotExist()
         add().assertIsEnabled()
-        verify(exactly = 1) { settings.updateShellDevice(any(), any(), any()) }
-        verify(exactly = 0) { settings.addShellDevice(any(), any(), any()) }
+        verify(exactly = 1) { shell.update(any(), any(), any(), any()) }
+        verify(exactly = 0) { shell.add(any(), any(), any()) }
     }
 
     @Test

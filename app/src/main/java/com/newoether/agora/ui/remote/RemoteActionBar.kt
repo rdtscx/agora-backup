@@ -6,12 +6,9 @@ import androidx.compose.ui.platform.LocalContext
 import com.newoether.agora.R
 import com.newoether.agora.model.copyTextWithCitations
 import com.newoether.agora.remote.RemoteMessageActions
-import com.newoether.agora.remote.RemoteState
-import com.newoether.agora.remote.RemoteViewModel
-import com.newoether.agora.remote.actionGrant
+import com.newoether.agora.remote.RemoteMessageActionBinding
 import com.newoether.agora.ui.chat.ChatForkConfirmDialog
 import com.newoether.agora.ui.chat.ExternalMessageActions
-import com.newoether.agora.ui.chat.MessagePermissions
 import com.newoether.agora.ui.chat.launchConversationShare
 import com.newoether.agora.ui.common.LocalAgoraHaptics
 import kotlinx.coroutines.CancellationException
@@ -22,25 +19,21 @@ import kotlin.coroutines.resume
 private data class PendingFork(val row: String, val grant: RemoteMessageActions)
 
 @Composable
-internal fun rememberRemoteMessageActions(state: RemoteState, vm: RemoteViewModel): ExternalMessageActions? {
-    val owner = state.accessOwner ?: return null
-    if (!state.verifiedSessionAccess || !state.controls.messageActions || state.isDraft) return null
+internal fun rememberRemoteMessageActions(binding: RemoteMessageActionBinding): ExternalMessageActions? {
+    val owner = binding.owner ?: return null
     val context = LocalContext.current
     val haptics = LocalAgoraHaptics.current
     val scope = rememberCoroutineScope()
-    val grants = remember(state.messageGroups) {
-        state.messageGroups.mapNotNull { group -> group.actionGrant()?.let { group.stub.id to it } }.toMap()
-    }
-    val busy = state.controlling || state.controlPending || state.runtime?.isRunning == true
     var fork by remember(owner) { mutableStateOf<PendingFork?>(null) }
     var submitting by remember(owner) { mutableStateOf(false) }
     fork?.let { target ->
-        LaunchedEffect(grants[target.row], submitting) {
-            if (!submitting && grants[target.row] != target.grant) fork = null
+        val grant = binding.forkGrant(target.row)
+        LaunchedEffect(grant, submitting) {
+            if (!submitting && grant != target.grant) fork = null
         }
         ChatForkConfirmDialog(fromMessage = true, pending = submitting, onDismiss = { fork = null }, onConfirm = {
             if (!submitting) {
-                submitting = vm.messageAction(owner, target.row, target.grant, "fork") {
+                submitting = binding.fork(target.row, target.grant) {
                     if (it) haptics.confirm()
                     submitting = false
                     fork = null
@@ -49,37 +42,29 @@ internal fun rememberRemoteMessageActions(state: RemoteState, vm: RemoteViewMode
             }
         })
     }
-    return remember(vm, owner, grants, busy, context, haptics) {
+    return remember(binding, context, haptics) {
         ExternalMessageActions(
-            permissions = { id ->
-                grants[id]?.let {
-                    MessagePermissions(it.revision, it.edit, it.regenerate, it.fork, it.delete,
-                        it.branchIndex, it.branchCount, busy)
-                } ?: MessagePermissions(pending = busy)
-            },
+            permissions = binding::permissions,
             edit = { id, text ->
                 suspendCancellableCoroutine { continuation ->
-                    val grant = grants[id]
-                    if (grant == null || !vm.messageAction(owner, id, grant, "edit", text) {
-                            if (it) haptics.confirm()
-                            continuation.resume(it)
-                        }) continuation.resume(false)
+                    val accepted = binding.edit(id, text) {
+                        if (it) haptics.confirm()
+                        continuation.resume(it)
+                    }
+                    if (!accepted) continuation.resume(false)
                 }
             },
             switch = { id, direction ->
-                val action = if (direction < 0) "previous" else "next"
-                grants[id]?.let { if (vm.messageAction(owner, id, it, action)) haptics.selection() }
+                if (binding.switch(id, direction)) haptics.selection()
             },
             regenerate = { id ->
-                grants[id]?.let { vm.messageAction(owner, id, it, "regenerate") }?.also {
-                    if (it) haptics.confirm()
-                } ?: false
+                binding.regenerate(id).also { if (it) haptics.confirm() }
             },
-            fork = { id -> grants[id]?.let { fork = PendingFork(id, it) } },
+            fork = { id -> binding.forkGrant(id)?.let { fork = PendingFork(id, it) } },
             share = { row ->
                 scope.launch { shareRemoteText(context) { row.copyTextWithCitations() } }
             },
-            delete = { id, done -> grants[id]?.let { vm.messageAction(owner, id, it, "delete", done = done) } ?: false },
+            delete = binding::delete,
         )
     }
 }

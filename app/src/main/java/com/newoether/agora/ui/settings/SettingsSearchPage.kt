@@ -4,45 +4,47 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
-import com.newoether.agora.ui.icons.LocalModelIcon
-import com.newoether.agora.ui.icons.ModelSearchIcon
-import androidx.compose.material.icons.rounded.Cached
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Chat
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Api
+import androidx.compose.material.icons.rounded.Cached
+import androidx.compose.material.icons.rounded.Chat
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.newoether.agora.R
 import com.newoether.agora.data.EmbeddingModelConfig
 import com.newoether.agora.data.EmbeddingModelType
+import com.newoether.agora.data.repository.ApplicationSettings
+import com.newoether.agora.data.repository.SearchSettings
+import com.newoether.agora.data.repository.ToolsSettings
 import com.newoether.agora.data.settledSearchMethod
 import com.newoether.agora.ui.common.PersistedSliderFeedbackGate
 import com.newoether.agora.ui.components.AgoraDropdownMenu
 import com.newoether.agora.ui.components.AgoraDropdownMenuItem
 import com.newoether.agora.ui.components.DialogWindowEdgeToEdge
 import com.newoether.agora.ui.components.sheetOptionClickable
+import com.newoether.agora.ui.icons.LocalModelIcon
+import com.newoether.agora.ui.icons.ModelSearchIcon
 import com.newoether.agora.ui.motion.LocalAgoraMotionPolicy
 import com.newoether.agora.ui.motion.MotionAwareModalBottomSheet as ModalBottomSheet
 import com.newoether.agora.util.Constants
-import com.newoether.agora.viewmodel.ChatViewModel
 import com.newoether.agora.viewmodel.EmbeddingCacheRowPhase
+import com.newoether.agora.viewmodel.EmbeddingCacheRowSnapshot
+import com.newoether.agora.viewmodel.RagManager
 import com.newoether.agora.viewmodel.rowPhase
 import kotlinx.coroutines.launch
 
-private data class SearchMethodOption(val key: String, @androidx.annotation.StringRes val labelRes: Int)
+private data class SearchMethodOption(val key: String, @param:androidx.annotation.StringRes val labelRes: Int)
 
 private val searchMethods = listOf(
     SearchMethodOption("keyword", R.string.search_method_keyword),
@@ -51,18 +53,26 @@ private val searchMethods = listOf(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsSearchPage(viewModel: ChatViewModel, onBack: () -> Unit) {
-    val embeddingModels by viewModel.settings.embeddingModels.collectAsState()
-    val cacheRows by viewModel.ragManager.cacheRows.collectAsState()
-    val showDocFab by viewModel.settings.showDocumentationFab.collectAsState()
+internal fun SettingsSearchPage(
+    search: SearchSettings,
+    tools: ToolsSettings,
+    application: ApplicationSettings,
+    ragManager: RagManager,
+    testEmbedding: suspend (model: String, baseUrl: String, apiKey: String) -> String?,
+    onBack: () -> Unit,
+) {
+    val embeddings by search.embeddingCatalog.collectAsState()
+    val embeddingModels = embeddings.models
+    val cacheRows by ragManager.cacheRows.collectAsState()
+    val showDocFab by application.showDocumentationFab.state.collectAsState()
     val embeddingModelIds = remember(embeddingModels) { embeddingModels.map(EmbeddingModelConfig::id) }
-    LaunchedEffect(viewModel.ragManager, embeddingModelIds) {
-        viewModel.ragManager.observeCachePresentation()
+    LaunchedEffect(ragManager, embeddingModelIds) {
+        ragManager.observeCachePresentation()
     }
 
     var editorRoute by remember { mutableStateOf<EmbeddingEditorRoute?>(null) }
-    var showDeleteDialog by remember { mutableStateOf<String?>(null) }
-    var showRecacheConfirm by remember { mutableStateOf<String?>(null) }
+    var showDeleteDialog by remember { mutableStateOf<EmbeddingModelConfig?>(null) }
+    var showRecacheConfirm by remember { mutableStateOf<EmbeddingModelConfig?>(null) }
     var showTypePicker by remember { mutableStateOf(false) }
     var typeActionInFlight by remember { mutableStateOf(false) }
     var typeActionGeneration by remember { mutableIntStateOf(0) }
@@ -108,29 +118,42 @@ fun SettingsSearchPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                 EmbeddingModelEditor(
                     initial = route.initial,
                     isNew = route.isNew,
-                    viewModel = viewModel,
+                    ragManager = ragManager,
+                    testEmbedding = testEmbedding,
                     cacheRow = cacheRows[modelId],
-                    onCache = { viewModel.ragManager.cacheMessagesForModel(modelId) },
-                    onStopCache = { viewModel.ragManager.stopCache(modelId) },
-                    onRecache = { showRecacheConfirm = modelId },
+                    onCache = { ragManager.cacheMessagesForModel(route.initial) },
+                    onStopCache = { ragManager.stopCache(route.initial) },
+                    onRecache = { showRecacheConfirm = route.initial },
                     onBack = { editorRoute = null },
                     showDocFab = showDocFab,
                 )
             }
         } else {
             SearchSettingsList(
-                viewModel = viewModel,
+                search = search,
+                tools = tools,
+                application = application,
+                onAutoCacheChange = ragManager::setAutoCacheEnabled,
+                ragAvailable = embeddingModels.isNotEmpty(),
+                cacheCountFailed = cacheRows.values.any { it.countFailed && it.cached == null && !it.workActive },
                 showDocFab = showDocFab,
                 onBack = onBack,
-                onAddModel = {
-                    typeActionGeneration += 1
-                    typeActionInFlight = false
-                    showTypePicker = true
-                },
-                onEditModel = { editorRoute = EmbeddingEditorRoute(it, isNew = false) },
-                onDeleteModel = { showDeleteDialog = it },
-                onRecacheModel = { showRecacheConfirm = it },
-            )
+            ) {
+                EmbeddingModelsGroup(
+                    embeddingModels, embeddings.active?.id, cacheRows,
+                    onAddModel = {
+                        typeActionGeneration += 1
+                        typeActionInFlight = false
+                        showTypePicker = true
+                    },
+                    onEditModel = { editorRoute = EmbeddingEditorRoute(it, isNew = false) },
+                    onDeleteModel = { showDeleteDialog = it },
+                    onRecacheModel = { showRecacheConfirm = it },
+                    onSelect = { ragManager.setActiveEmbeddingModel(it) },
+                    onStop = { ragManager.stopCache(it) },
+                    onCache = { ragManager.cacheMessagesForModel(it) },
+                )
+            }
         }
     }
 
@@ -179,7 +202,7 @@ fun SettingsSearchPage(viewModel: ChatViewModel, onBack: () -> Unit) {
         }
     }
 
-    showRecacheConfirm?.let { modelId ->
+    showRecacheConfirm?.let { model ->
         AlertDialog(
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
             onDismissRequest = { showRecacheConfirm = null },
@@ -187,7 +210,7 @@ fun SettingsSearchPage(viewModel: ChatViewModel, onBack: () -> Unit) {
             text = { Text(stringResource(R.string.recache_confirm_message)) },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.ragManager.cacheMessagesForModel(modelId, recache = true)
+                    ragManager.cacheMessagesForModel(model, recache = true)
                     showRecacheConfirm = null
                 }) { Text(stringResource(R.string.recache_action)) }
             },
@@ -197,7 +220,7 @@ fun SettingsSearchPage(viewModel: ChatViewModel, onBack: () -> Unit) {
         )
     }
 
-    showDeleteDialog?.let { modelId ->
+    showDeleteDialog?.let { model ->
         AlertDialog(
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
             onDismissRequest = { showDeleteDialog = null },
@@ -205,7 +228,7 @@ fun SettingsSearchPage(viewModel: ChatViewModel, onBack: () -> Unit) {
             text = { Text(stringResource(R.string.delete_model_confirm)) },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.ragManager.deleteEmbeddingModel(modelId)
+                    ragManager.deleteEmbeddingModel(model)
                     showDeleteDialog = null
                 }) { Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error) }
             },
@@ -218,29 +241,24 @@ fun SettingsSearchPage(viewModel: ChatViewModel, onBack: () -> Unit) {
 
 @Composable
 private fun SearchSettingsList(
-    viewModel: ChatViewModel,
+    search: SearchSettings,
+    tools: ToolsSettings,
+    application: ApplicationSettings,
+    onAutoCacheChange: (Boolean) -> Unit,
+    ragAvailable: Boolean,
+    cacheCountFailed: Boolean,
     showDocFab: Boolean,
     onBack: () -> Unit,
-    onAddModel: () -> Unit,
-    onEditModel: (EmbeddingModelConfig) -> Unit,
-    onDeleteModel: (String) -> Unit,
-    onRecacheModel: (String) -> Unit,
+    embeddingModelsGroup: @Composable () -> Unit,
 ) {
-    val accessPastConversations by viewModel.settings.accessPastConversations.collectAsState()
-    val autoCacheEnabled by viewModel.settings.autoCacheEnabled.collectAsState()
-    val showUncachedNotification by viewModel.settings.showUncachedNotification.collectAsState()
-    val modelSearchMethod by viewModel.settings.modelSearchMethod.collectAsState()
-    val manualSearchMethod by viewModel.settings.manualSearchMethod.collectAsState()
-    val embeddingModels by viewModel.settings.embeddingModels.collectAsState()
-    val activeEmbeddingModelId by viewModel.settings.activeEmbeddingModelId.collectAsState()
-    val cacheRows by viewModel.ragManager.cacheRows.collectAsState()
-    val searchContextWindow by viewModel.settings.searchContextWindow.collectAsState()
-    val searchMatchLimit by viewModel.settings.searchMatchLimit.collectAsState()
-    val ragThreshold by viewModel.settings.ragThreshold.collectAsState()
-    var showMenuForModel by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(embeddingModels.size) { showMenuForModel = null }
-    // Semantic retrieval cannot run without an embedding model; present keyword until one exists.
-    val ragAvailable = embeddingModels.isNotEmpty()
+    val accessPastConversations by tools.accessPastConversations.state.collectAsState()
+    val autoCacheEnabled by application.autoCacheEnabled.state.collectAsState()
+    val showUncachedNotification by application.showUncachedNotification.state.collectAsState()
+    val modelSearchMethod by search.modelSearchMethod.state.collectAsState()
+    val manualSearchMethod by search.manualSearchMethod.state.collectAsState()
+    val searchContextWindow by search.searchContextWindow.state.collectAsState()
+    val searchMatchLimit by search.searchMatchLimit.state.collectAsState()
+    val ragThreshold by search.ragThreshold.state.collectAsState()
 
     val searchContextGate = remember {
         PersistedSliderFeedbackGate(initialPersisted = searchContextWindow, toDisplay = Int::toFloat)
@@ -265,7 +283,7 @@ private fun SearchSettingsList(
         floatingActionButton = { if (showDocFab) DocumentationFab("search.md") }
     ) {
         SettingsGroupColumn {
-            if (cacheRows.values.any { it.countFailed && it.cached == null && !it.workActive }) {
+            if (cacheCountFailed) {
                 Text(
                     text = "${stringResource(R.string.search_title)}: ${stringResource(R.string.tool_state_failed)}",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -281,11 +299,11 @@ private fun SearchSettingsList(
                         trailingContent = {
                             Switch(
                                 checked = accessPastConversations,
-                                onCheckedChange = { viewModel.settings.setAccessPastConversations(it) },
+                                onCheckedChange = { tools.accessPastConversations.set(it) },
                             )
                         },
                         modifier = Modifier.clickable {
-                            viewModel.settings.setAccessPastConversations(!accessPastConversations)
+                            tools.accessPastConversations.set(!accessPastConversations)
                         }
                     )
                 }
@@ -302,10 +320,10 @@ private fun SearchSettingsList(
                             trailingContent = {
                                 Switch(
                                     checked = autoCacheEnabled,
-                                    onCheckedChange = { viewModel.ragManager.setAutoCacheEnabled(it) },
+                                    onCheckedChange = onAutoCacheChange,
                                 )
                             },
-                            modifier = Modifier.clickable { viewModel.ragManager.setAutoCacheEnabled(!autoCacheEnabled) }
+                            modifier = Modifier.clickable { onAutoCacheChange(!autoCacheEnabled) }
                         )
                     }
                     if (!autoCacheEnabled) {
@@ -319,11 +337,11 @@ private fun SearchSettingsList(
                                 trailingContent = {
                                     Switch(
                                         checked = showUncachedNotification,
-                                        onCheckedChange = viewModel.settings::setShowUncachedNotification,
+                                        onCheckedChange = application.showUncachedNotification::set,
                                     )
                                 },
                                 modifier = Modifier.clickable {
-                                    viewModel.settings.setShowUncachedNotification(!showUncachedNotification)
+                                    application.showUncachedNotification.set(!showUncachedNotification)
                                 }
                             )
                         }
@@ -341,7 +359,7 @@ private fun SearchSettingsList(
                             icon = ModelSearchIcon,
                             selected = settledSearchMethod(modelSearchMethod, ragAvailable),
                             ragAvailable = ragAvailable,
-                            onSelect = viewModel.settings::setModelSearchMethod,
+                            onSelect = search.modelSearchMethod::set,
                         )
                     },
                     {
@@ -351,126 +369,13 @@ private fun SearchSettingsList(
                             icon = Icons.Rounded.ManageSearch,
                             selected = settledSearchMethod(manualSearchMethod, ragAvailable),
                             ragAvailable = ragAvailable,
-                            onSelect = viewModel.settings::setManualSearchMethod,
+                            onSelect = search.manualSearchMethod::set,
                         )
                     },
                 )
             )
 
-            SettingsGroup(
-                title = stringResource(R.string.embedding_title),
-                items = buildList {
-                    if (embeddingModels.isEmpty()) {
-                        add {
-                            SettingsItem(
-                                headlineContent = {
-                                    Text(
-                                        stringResource(R.string.no_embedding_models),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                },
-                                leadingContent = {
-                                    Icon(
-                                        Icons.Rounded.Layers,
-                                        null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                                    )
-                                },
-                                modifier = Modifier.heightIn(min = 64.dp)
-                            )
-                        }
-                    }
-                    embeddingModels.forEach { model ->
-                        add {
-                            val cacheRow = cacheRows[model.id]
-                            val cachePhase = cacheRow.rowPhase()
-                            val stopping = cacheRow?.workActive == true
-                            val cacheActionEnabled = stopping || cachePhase == EmbeddingCacheRowPhase.CACHE ||
-                                cachePhase == EmbeddingCacheRowPhase.RECACHE
-                            SettingsItem(
-                                headlineContent = { Text(model.name) },
-                                supportingContent = { EmbeddingModelStatusText(model, cacheRow) },
-                                leadingContent = {
-                                    RadioButton(
-                                        selected = model.id == activeEmbeddingModelId,
-                                        onClick = { viewModel.ragManager.setActiveEmbeddingModel(model.id) }
-                                    )
-                                },
-                                trailingContent = {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        EmbeddingCacheProgress(cacheRow = cacheRow)
-                                        Box {
-                                            IconButton(onClick = { showMenuForModel = model.id }) {
-                                                Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.options))
-                                            }
-                                            AgoraDropdownMenu(
-                                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                                tonalElevation = 16.dp,
-                                                expanded = showMenuForModel == model.id,
-                                                onDismissRequest = { showMenuForModel = null }
-                                            ) {
-                                                AgoraDropdownMenuItem(
-                                                    text = {
-                                                        Text(
-                                                            stringResource(
-                                                                if (stopping) {
-                                                                    R.string.cache_stop_action
-                                                                } else if (cachePhase == EmbeddingCacheRowPhase.RECACHE) {
-                                                                    R.string.recache_action
-                                                                } else {
-                                                                    R.string.cache_action
-                                                                },
-                                                            ),
-                                                        )
-                                                    },
-                                                    leadingIcon = {
-                                                        Icon(if (stopping) Icons.Rounded.Stop else Icons.Rounded.Cached, null)
-                                                    },
-                                                    enabled = cacheActionEnabled,
-                                                    onClick = {
-                                                        showMenuForModel = null
-                                                        if (stopping) {
-                                                            viewModel.ragManager.stopCache(model.id)
-                                                        } else if (cachePhase == EmbeddingCacheRowPhase.RECACHE) {
-                                                            onRecacheModel(model.id)
-                                                        } else {
-                                                            viewModel.ragManager.cacheMessagesForModel(model.id)
-                                                        }
-                                                    },
-                                                )
-                                                AgoraDropdownMenuItem(
-                                                    text = { Text(stringResource(R.string.edit)) },
-                                                    leadingIcon = { Icon(Icons.Rounded.Edit, null) },
-                                                    onClick = {
-                                                        showMenuForModel = null
-                                                        onEditModel(model)
-                                                    }
-                                                )
-                                                AgoraDropdownMenuItem(
-                                                    text = {
-                                                        Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error)
-                                                    },
-                                                    leadingIcon = {
-                                                        Icon(Icons.Rounded.Delete, null, tint = MaterialTheme.colorScheme.error)
-                                                    },
-                                                    onClick = {
-                                                        showMenuForModel = null
-                                                        onDeleteModel(model.id)
-                                                    }
-                                                )
-                                            }
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.clickable { viewModel.ragManager.setActiveEmbeddingModel(model.id) }
-                            )
-                        }
-                    }
-                    add {
-                        SettingsAddItem(label = stringResource(R.string.embedding_add_model), onClick = onAddModel)
-                    }
-                }
-            )
+            embeddingModelsGroup()
 
             SearchAdvancedSettings(
                 searchContextWindow = searchContextWindow,
@@ -479,9 +384,9 @@ private fun SearchSettingsList(
                 searchContextGate = searchContextGate,
                 searchMatchGate = searchMatchGate,
                 ragThresholdGate = ragThresholdGate,
-                onSearchContextWindowChange = viewModel.settings::setSearchContextWindow,
-                onSearchMatchLimitChange = viewModel.settings::setSearchMatchLimit,
-                onRagThresholdChange = viewModel.settings::setRagThreshold,
+                onSearchContextWindowChange = search.searchContextWindow::set,
+                onSearchMatchLimitChange = search.searchMatchLimit::set,
+                onRagThresholdChange = search.ragThreshold::set,
             )
         }
         if (showDocFab) { Spacer(modifier = Modifier.height(80.dp)) }
@@ -506,5 +411,136 @@ private fun SearchMethodItem(
         choices = searchMethods.map { it.key to it.labelRes },
         enabled = { it != Constants.SEARCH_METHOD_RAG || ragAvailable },
         onSelect = onSelect,
+    )
+}
+
+@Composable
+private fun EmbeddingModelsGroup(
+    embeddingModels: List<EmbeddingModelConfig>,
+    activeEmbeddingModelId: String?,
+    cacheRows: Map<String, EmbeddingCacheRowSnapshot>,
+    onAddModel: () -> Unit,
+    onEditModel: (EmbeddingModelConfig) -> Unit,
+    onDeleteModel: (EmbeddingModelConfig) -> Unit,
+    onRecacheModel: (EmbeddingModelConfig) -> Unit,
+    onSelect: (EmbeddingModelConfig) -> Unit,
+    onStop: (EmbeddingModelConfig) -> Unit,
+    onCache: (EmbeddingModelConfig) -> Unit,
+) {
+    var showMenuForModel by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(embeddingModels.size) { showMenuForModel = null }
+    SettingsGroup(
+        title = stringResource(R.string.embedding_title),
+        items = buildList {
+            if (embeddingModels.isEmpty()) {
+                add {
+                    SettingsItem(
+                        headlineContent = {
+                            Text(
+                                stringResource(R.string.no_embedding_models),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        },
+                        leadingContent = {
+                            Icon(
+                                Icons.Rounded.Layers,
+                                null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                            )
+                        },
+                        modifier = Modifier.heightIn(min = 64.dp)
+                    )
+                }
+            }
+            embeddingModels.forEach { model ->
+                add {
+                    val cacheRow = cacheRows[model.id]
+                    val cachePhase = cacheRow.rowPhase()
+                    val stopping = cacheRow?.workActive == true
+                    val cacheActionEnabled = stopping || cachePhase == EmbeddingCacheRowPhase.CACHE ||
+                        cachePhase == EmbeddingCacheRowPhase.RECACHE
+                    SettingsItem(
+                        headlineContent = { Text(model.name) },
+                        supportingContent = { EmbeddingModelStatusText(model, cacheRow) },
+                        leadingContent = {
+                            RadioButton(
+                                selected = model.id == activeEmbeddingModelId,
+                                onClick = { onSelect(model) }
+                            )
+                        },
+                        trailingContent = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                EmbeddingCacheProgress(cacheRow = cacheRow)
+                                Box {
+                                    IconButton(onClick = { showMenuForModel = model.id }) {
+                                        Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.options))
+                                    }
+                                    AgoraDropdownMenu(
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                        tonalElevation = 16.dp,
+                                        expanded = showMenuForModel == model.id,
+                                        onDismissRequest = { showMenuForModel = null }
+                                    ) {
+                                        AgoraDropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    stringResource(
+                                                        if (stopping) {
+                                                            R.string.cache_stop_action
+                                                        } else if (cachePhase == EmbeddingCacheRowPhase.RECACHE) {
+                                                            R.string.recache_action
+                                                        } else {
+                                                            R.string.cache_action
+                                                        },
+                                                    ),
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Icon(if (stopping) Icons.Rounded.Stop else Icons.Rounded.Cached, null)
+                                            },
+                                            enabled = cacheActionEnabled,
+                                            onClick = {
+                                                showMenuForModel = null
+                                                if (stopping) {
+                                                    onStop(model)
+                                                } else if (cachePhase == EmbeddingCacheRowPhase.RECACHE) {
+                                                    onRecacheModel(model)
+                                                } else {
+                                                    onCache(model)
+                                                }
+                                            },
+                                        )
+                                        AgoraDropdownMenuItem(
+                                            text = { Text(stringResource(R.string.edit)) },
+                                            leadingIcon = { Icon(Icons.Rounded.Edit, null) },
+                                            onClick = {
+                                                showMenuForModel = null
+                                                onEditModel(model)
+                                            }
+                                        )
+                                        AgoraDropdownMenuItem(
+                                            text = {
+                                                Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error)
+                                            },
+                                            leadingIcon = {
+                                                Icon(Icons.Rounded.Delete, null, tint = MaterialTheme.colorScheme.error)
+                                            },
+                                            onClick = {
+                                                showMenuForModel = null
+                                                onDeleteModel(model)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.clickable { onSelect(model) }
+                    )
+                }
+            }
+            add {
+                SettingsAddItem(label = stringResource(R.string.embedding_add_model), onClick = onAddModel)
+            }
+        }
     )
 }

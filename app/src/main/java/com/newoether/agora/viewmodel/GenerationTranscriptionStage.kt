@@ -9,7 +9,7 @@ internal data class GenerationTranscriptionStageRequest(
     val runId: String,
     val pass: Int,
     val parentId: String?,
-    val context: GenerationContext,
+    val context: ImageTranscription,
     val generationJob: Job?,
     val modelMessageId: String,
     val startTime: Long,
@@ -58,17 +58,10 @@ internal class GenerationTranscriptionStage(
                 request.conversationId,
                 request.runId,
                 request.pass,
-                context.transcriptionProviderName,
-                context.transcriptionModelId,
-                context.transcriptionApiKey,
-                context.transcriptionBaseUrl,
-                context.imageTranscriptionPrompt,
+                context,
                 request.generationJob,
                 request.modelMessageId,
                 request.startTime,
-                context.transcriptionAnthropicCacheEnabled,
-                context.transcriptionAnthropicCacheTtl,
-                context.transcriptionUserCa,
             ) { snapshot ->
                 latestSnapshot = snapshot
                 onSnapshot(snapshot, false)

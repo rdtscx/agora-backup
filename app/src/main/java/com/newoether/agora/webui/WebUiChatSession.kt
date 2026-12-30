@@ -4,7 +4,6 @@ import com.newoether.agora.automation.ConversationExecutionCoordinator
 import com.newoether.agora.data.repository.ConversationRepository
 import com.newoether.agora.data.repository.ConversationSettingsTransferCoordinator
 import com.newoether.agora.data.repository.SettingsRepository
-import com.newoether.agora.data.repository.defaultContextFor
 import com.newoether.agora.data.repository.updateConversationModel
 import com.newoether.agora.data.modelDisplayName
 import com.newoether.agora.data.ConversationSettings
@@ -23,7 +22,8 @@ import com.newoether.agora.model.OpenAiServiceTiers
 import com.newoether.agora.model.ThinkingLevels
 import com.newoether.agora.model.ThinkingResolution
 import com.newoether.agora.model.apiModelName
-import com.newoether.agora.viewmodel.CurrentConversationRuntimeFacade
+import com.newoether.agora.viewmodel.removeQueuedSendAsync
+import com.newoether.agora.viewmodel.requestManualQueueDrain
 import com.newoether.agora.viewmodel.QueuedSend
 import com.newoether.agora.viewmodel.AttachmentImportProcessor
 import com.newoether.agora.viewmodel.BranchReplacementTransitionCoordinator
@@ -35,7 +35,6 @@ import com.newoether.agora.viewmodel.ConversationComposerSubmissionController
 import com.newoether.agora.viewmodel.ConversationComposerSubmissionSnapshot
 import com.newoether.agora.viewmodel.ConversationRenderStore
 import com.newoether.agora.viewmodel.ConversationStateRegistry
-import com.newoether.agora.viewmodel.ConversationUiStateAssembler
 import com.newoether.agora.viewmodel.GenerationStopAdapter
 import com.newoether.agora.viewmodel.MessageGenerationController
 import com.newoether.agora.viewmodel.NEW_CHAT_WORKSPACE_ID
@@ -122,8 +121,6 @@ internal class WebUiChatSession(
 
     private val target = MutableStateFlow(OpenTarget(null, browserSeq = 0L, movedByServer = false))
     val openTarget: StateFlow<OpenTarget> = target.asStateFlow()
-    // Updated together with [target] so a send right after an open captures the new target.
-    private val openId = MutableStateFlow<String?>(null)
 
     private val newChatEntryId = AtomicLong(0L)
     private val _snackbars = MutableSharedFlow<String>(extraBufferCapacity = SNACKBAR_BUFFER)
@@ -131,19 +128,11 @@ internal class WebUiChatSession(
     private val _scrollRequests = MutableSharedFlow<WebSyncEvent.ScrollToBottom>(extraBufferCapacity = 8)
     val scrollRequests: SharedFlow<WebSyncEvent.ScrollToBottom> = _scrollRequests.asSharedFlow()
 
-    // The canonical render owner keeps this client's store equal to what the phone's store holds
-    // for the same conversation; Stop snapshots in-flight rows from any showing client's store.
-    private val ui = ConversationUiStateAssembler(
-        conversations = conversations,
-        registry = registry,
-        executionCoordinator = executionCoordinator,
-        currentConversationId = openId,
-        scope = scope,
-    )
-    private val draftPersistence = SessionDraftPersistence(conversations)
+    internal val projection = WebUiConversationProjection(target, conversations, registry, executionCoordinator, scope)
+    private val draftPersistence = SessionDraftPersistence(conversations.drafts::deleteUnreferencedDraftAttachmentFiles)
     private val drafts = ComposerDraftController(
         persistence = draftPersistence,
-        conversations = conversations,
+        releaseAttachments = conversations.drafts::deleteUnreferencedDraftAttachmentFiles,
         hydrateAttachment = attachmentProcessor::hydrateDraftAttachment,
     )
     private val composers = ConversationComposerController(
@@ -159,53 +148,44 @@ internal class WebUiChatSession(
     private val newChatModelId = MutableStateFlow<String?>(null)
     private val newChatSettings = MutableStateFlow<ConversationSettings?>(null)
     private val newChatSystemPromptId = MutableStateFlow<String?>(null)
-    private val selectedSystemPrompt = openId.flatMapLatest { id ->
-        (if (id == null) newChatSystemPromptId else conversations.observeConversation(id).map { it?.systemPromptId })
-            .map { id to it }
-    }.stateIn(scope, SharingStarted.Eagerly, null)
     private val validModels = settings.validChatModels(scope)
-    private val runtimeFacade = CurrentConversationRuntimeFacade(openId, registry, scope)
     private val modelLabels = combine(
-        validModels, settings.modelAliases, settings.customProviders, settings.modelProviderNames,
+        validModels, settings.models.aliases, settings.providers.customProviders, settings.models.providerNames,
     ) { valid, aliases, providers, showProvider ->
         valid.orEmpty().sortedWith(compareBy(
             { providerDisplayName(ModelId.parse(it).providerName, providers).lowercase() },
             { ModelId.parse(it).apiModelName.lowercase() },
         )).associateWith { modelDisplayName(it, aliases, providers, showProvider[it] != false) }
     }.stateIn(scope, SharingStarted.Eagerly, emptyMap())
-    private val activeModel: StateFlow<Pair<String?, String>?> = openId.flatMapLatest { id ->
-        combine(
-            if (id == null) newChatModelId else conversations.observeConversation(id).map { it?.modelId },
-            settings.selectedModel,
-            validModels,
-        ) { referenced, fallback, valid ->
-            id to if (valid == null) "" else resolveValidModel(referenced, fallback, valid)
+    // Model and prompt must come from the same row and browser selection.
+    private data class Choice(val opened: OpenTarget, val model: String, val systemPromptId: String?)
+    private val choice = target.flatMapLatest { opened ->
+        val id = opened.conversationId
+        val references = if (id == null) combine(newChatModelId, newChatSystemPromptId) { model, prompt -> model to prompt }
+        else projection.references(opened)
+        combine(references, settings.models.selected, validModels) { (referenced, prompt), fallback, valid ->
+            Choice(opened, if (valid == null) "" else resolveValidModel(referenced, fallback, valid), prompt)
         }
     }.stateIn(scope, SharingStarted.Eagerly, null)
+    private fun activeModel(opened: OpenTarget = target.value) = choice.value?.takeIf { it.opened == opened }?.model.orEmpty()
     private val controlChanges = combine(listOf(
-        settings.conversationSettings, newChatSettings, settings.codeExecutionEnabled, settings.googleSearchEnabled,
-        settings.thinkingEnabled, settings.thinkingLevel, settings.thinkingBudgetEnabled, settings.thinkingBudgetTokens,
-        settings.openAiServiceTierEnabled, settings.openAiServiceTier, settings.openAiResponsesApiEnabled,
-        settings.webSearchEnabled, settings.shellEnabled, settings.localLowContextModeEnabled, settings.maxContextWindow,
-        settings.customProviders, settings.sandboxEnabled, settings.modelContextWindows, settings.localChatModels,
-        settings.defaultTemperature, settings.defaultMaxTokens, settings.defaultTopP,
-        settings.defaultFrequencyPenalty, settings.defaultPresencePenalty,
-        settings.contextCompactModel, settings.contextCompactPrompt, settings.contextCompactRetainCount,
-        selectedSystemPrompt, settings.systemPrompts, settings.activeSystemPromptId,
+        settings.conversationSettings, newChatSettings, settings.generation.codeExecutionEnabled, settings.generation.googleSearchEnabled,
+        settings.generation.thinkingEnabled.state, settings.generation.thinkingLevel.state, settings.generation.thinkingBudgetEnabled.state, settings.generation.thinkingBudgetTokens.state,
+        settings.generation.openAiServiceTierEnabled.state, settings.generation.openAiServiceTier.state, settings.providers.defaults,
+        settings.webSearch.webSearchEnabled.state, settings.tools.shellEnabled.state, settings.localModels.lowContextMode.state, settings.generation.maxContextWindow.state,
+        settings.providers.customProviders, settings.tools.sandboxEnabled.state, settings.models.contexts, settings.localModels.models,
+        settings.generation.defaultTemperature.state, settings.generation.defaultMaxTokens.state, settings.generation.defaultTopP.state,
+        settings.generation.defaultFrequencyPenalty.state, settings.generation.defaultPresencePenalty.state,
+        settings.compaction.contextCompactModel.state, settings.compaction.contextCompactPrompt.state, settings.compaction.contextCompactRetainCount.state,
+        settings.prompts.catalog,
     )) { Unit }
-    private fun selectedProvider(id: String?): String {
-        val model = activeModel.value?.takeIf { it.first == id }?.second.orEmpty()
-        val reference = ModelId.parse(model).providerName
-        return providerDisplayName(reference, settings.customProviders.value)
-    }
-    private fun effectiveControls(id: String?) = webComposerControls(
-        settings, id, newChatSettings.value, selectedProvider(id),
-        activeModel.value?.takeIf { it.first == id }?.second.orEmpty(),
-    )
+    private fun selectedProvider(model: String) =
+        providerDisplayName(ModelId.parse(model).providerName, settings.providers.customProviders.value)
+    private fun effectiveControls(id: String?, model: String = activeModel()) =
+        webComposerControls(settings, id, newChatSettings.value, selectedProvider(model), model)
 
-    private fun currentAttachmentPolicy() = attachmentPolicy?.invoke()?.forModel(
-        settings, activeModel.value?.takeIf { it.first == openId.value }?.second.orEmpty(),
-    )
+    private fun currentAttachmentPolicy(model: String = activeModel()) =
+        attachmentPolicy?.invoke()?.forModel(settings, model)
 
     private val submission = ConversationComposerSubmissionController(
         scope = scope,
@@ -213,13 +193,13 @@ internal class WebUiChatSession(
         peerDraft = peerDraft,
         drafts = drafts,
         captureTarget = { ownerId ->
-            val current = openId.value
+            val current = target.value.conversationId
             generation.captureForegroundSendTarget(
                 ownerId = ownerId,
                 currentId = current,
                 isNewChatMode = current == null,
                 newChatEntryId = newChatEntryId.get(),
-                modelId = activeModel.value?.takeIf { it.first == current }?.second.orEmpty(),
+                modelId = activeModel(),
                 captureNewChatWorkspace = {
                     NewChatWorkspaceSnapshot(
                         persisted = null,
@@ -250,77 +230,69 @@ internal class WebUiChatSession(
     private val editRevision = MutableStateFlow(0L)
     private val actionId = MutableStateFlow(0L)
     private var retainedOwner: String? = null
-    private var closed = false
+    @Volatile private var closed = false
     internal val sessionTools = WebUiSessionToolsController(
-        generation, ownerMutex, target, activeModel,
+        generation, ownerMutex, target, ::activeModel,
         isClosed = { closed },
         newChatSystemPromptId = { newChatSystemPromptId.value },
         newChatSettings = { newChatSettings.value },
         updateSettings = { id, update ->
             if (id == null) newChatSettings.value = update(newChatSettings.value ?: ConversationSettings())
-            else settings.updateConversationSettings(id, update)
+            else settings.conversationEdits.update(id, update)
         },
     )
     private val uploadedSources = mutableListOf<SelectedAttachment>()
     private val ownerState = MutableStateFlow<Pair<String, StateFlow<ConversationComposerSubmissionSnapshot>>?>(null)
     val composerState: Flow<WebUiComposerState> = combine(ownerState, target) { owner, selected ->
         owner?.takeIf { it.first == (selected.conversationId ?: NEW_CHAT_WORKSPACE_ID) }?.let { it to selected }
-    }.filterNotNull().flatMapLatest { (owned, _) ->
+    }.flatMapLatest { currentOwner ->
+        val (owned, opened) = currentOwner ?: return@flatMapLatest flowOf()
         val (owner, state) = owned
         val draft = ownerMutex.withLock {
-            if (retainedOwner == owner) composers.state(owner) else null
+            if (ownerState.value === owned && target.value == opened) composers.state(owner) else null
         } ?: return@flatMapLatest flowOf()
         val runtime = owner.takeUnless { it == NEW_CHAT_WORKSPACE_ID }?.let(registry::getOrCreate)
-        combine(draft, state, editRevision, actionId, activeModel) { _, _, _, _, _ -> Unit }
+        combine(draft, state, editRevision, actionId, choice) { _, _, _, _, _ -> Unit }
             .combine(if (attachmentPolicy == null) flowOf(Unit) else combine(
-                settings.attachmentModes, settings.sandboxEnabled, settings.localChatModels,
-                settings.localToolIncapableModels,
+                settings.attachments.modes, settings.tools.sandboxEnabled.state, settings.localModels.models,
+                settings.localModels.toolIncapableModels,
             ) { _, _, _, _ -> Unit }) { _, _ -> Unit }
             .combine(modelLabels) { _, _ -> Unit }
             .combine(peerDraft?.state ?: flowOf(null)) { _, _ -> Unit }
             .combine(controlChanges) { _, _ -> Unit }
             .combine(runtime?.queuedSends ?: flowOf(emptyList())) { _, _ -> Unit }
-            .combine(runtime?.generating ?: flowOf(false)) { _, _ -> Unit }
+            .combine(runtime?.generationSnapshot?.map {
+                Triple(it.isGenerating, it.stopTarget?.requestId, it.streamingMessage?.isContextCompact() == true)
+            }?.distinctUntilChanged() ?: flowOf(null)) { _, _ -> Unit }
             .combine(runtime?.stopping ?: flowOf(false)) { _, _ ->
-                Unit
-            }.combine(runtime?.streamingMessage?.map { it?.isContextCompact() == true }?.distinctUntilChanged() ?: flowOf(false)) { _, compacting ->
                 ownerMutex.withLock {
                     val selected = target.value
-                    if (retainedOwner != owner || owner != (selected.conversationId ?: NEW_CHAT_WORKSPACE_ID)) {
+                    if (ownerState.value !== owned || selected != opened) {
                         null
                     } else {
-                        val model = activeModel.value?.takeIf { it.first == selected.conversationId }?.second.orEmpty()
+                        val current = choice.value?.takeIf { it.opened == selected }
+                        val model = current?.model.orEmpty()
+                        val generation = runtime?.generationSnapshot?.value
+                        val catalog = settings.prompts.catalog.value
                         WebUiComposerState(
                             selected.conversationId, state.value, selected.browserSeq, draft.value.text,
                             editRevision.value, actionId.value,
-                            activeModel.value?.let { it.first == selected.conversationId && it.second.isNotBlank() } == true,
-                            runtime?.generating?.value == true, runtime?.stopping?.value == true,
+                            model.isNotBlank(),
+                            generation?.isGenerating == true, runtime?.stopping?.value == true,
                             model,
                             modelLabels.value, runtime?.queuedSends?.value.orEmpty().sortedBy(QueuedSend::createdAt),
                             draft.value.attachments,
                             draft.value.pdfPreviewProgress,
-                            effectiveControls(selected.conversationId),
+                            effectiveControls(selected.conversationId, model),
                             (if (selected.conversationId == null) newChatSettings.value else settings.conversationSettings.value[selected.conversationId]) ?: ConversationSettings(),
-                            ConversationSettings(contextWindow = settings.defaultContextFor(model),
-                                temperature = settings.defaultTemperature.value, maxTokens = settings.defaultMaxTokens.value,
-                                topP = settings.defaultTopP.value, frequencyPenalty = settings.defaultFrequencyPenalty.value,
-                                presencePenalty = settings.defaultPresencePenalty.value),
-                            // Preserve Context pins the compact model to the conversation model,
-                            // matching ChatManualCompactDialog.
-                            CompactRequest(
-                                if (settings.contextCompactPreserveSystemPrompt.value) {
-                                    activeModel.value?.takeIf { it.first == selected.conversationId }?.second.orEmpty()
-                                } else {
-                                    settings.contextCompactModel.value
-                                        ?: activeModel.value?.takeIf { it.first == selected.conversationId }?.second.orEmpty()
-                                },
-                                settings.contextCompactPrompt.value, settings.contextCompactRetainCount.value,
-                                preserveSystemPrompt = settings.contextCompactPreserveSystemPrompt.value),
-                            compacting,
-                            selectedSystemPrompt.value?.takeIf { it.first == selected.conversationId }?.second,
-                            settings.systemPrompts.value, settings.activeSystemPromptId.value,
+                            settings.webGenerationDefaults(model),
+                            settings.webCompactDefaults(model),
+                            generation?.streamingMessage?.isContextCompact() == true,
+                            current?.systemPromptId,
+                            catalog.entries, catalog.activeId,
                             newChatSync = peerDraft?.state?.value?.takeIf { selected.conversationId == null },
-                            delivery = currentAttachmentPolicy(),
+                            delivery = currentAttachmentPolicy(model),
+                            stopRequestId = generation?.stopTarget?.requestId,
                             sandboxAttachments = attachmentPolicy?.invoke()?.let { it.available && it.modes.file } ?: allowLocalSandbox(),
                         )
                     }
@@ -331,13 +303,17 @@ internal class WebUiChatSession(
     /** Attaches to the runtime and admits the initial New Chat composer. */
     suspend fun start() {
         settings.awaitInitialLoad()
-        clients.attach(this)
-        ui.start()
-        ownerMutex.withLock { retainOwnerLocked(NEW_CHAT_WORKSPACE_ID) }
+        ownerMutex.withLock {
+            if (closed) return@withLock
+            clients.attach(this@WebUiChatSession)
+            projection.start()
+            retainOwnerLocked(NEW_CHAT_WORKSPACE_ID)
+        }
     }
 
     /** The browser opened [conversationId] (null is a fresh New Chat page) with request [seq]. */
     suspend fun open(conversationId: String?, seq: Long) = ownerMutex.withLock {
+        if (closed || seq < target.value.browserSeq) return@withLock
         branchTransitions.abortCurrent()
         if (conversationId == null) {
             newChatEntryId.incrementAndGet()
@@ -349,7 +325,6 @@ internal class WebUiChatSession(
         editRevision.value = 0L
         actionId.value = 0L
         target.value = OpenTarget(conversationId, seq, movedByServer = false)
-        openId.value = conversationId
         retainOwnerLocked(conversationId ?: NEW_CHAT_WORKSPACE_ID)
         conversationId?.let(onConversationOpened)
     }
@@ -360,7 +335,7 @@ internal class WebUiChatSession(
         if (opened.browserSeq != command.seq || opened.conversationId != command.conversationId) return
         val conversationId = opened.conversationId ?: return
         if (command.messageId == null) return
-        val modelId = activeModel.value?.takeIf { it.first == conversationId }?.second.orEmpty()
+        val modelId = activeModel(opened)
         if (command.type in setOf("branch", "delete") && !ownerMutex.withLock {
             if (closed || target.value != opened || command.actionId <= actionId.value) false
             else { actionId.value = command.actionId; true }
@@ -374,7 +349,7 @@ internal class WebUiChatSession(
 
     /** Applies one ordered browser edit to the canonical composer owner. */
     suspend fun edit(text: String, revision: Long, seq: Long, sync: WebSyncCommand? = null) = ownerMutex.withLock {
-        if (seq != target.value.browserSeq || revision <= editRevision.value) return@withLock
+        if (closed || seq != target.value.browserSeq || revision <= editRevision.value) return@withLock
         val owner = retainedOwner ?: return@withLock
         if (owner == NEW_CHAT_WORKSPACE_ID && text.isNotEmpty()) peerDraft?.browser(sync?.syncEnabled, sync?.syncDevice)
         composers.updateText(owner, text)
@@ -383,7 +358,7 @@ internal class WebUiChatSession(
     }
 
     suspend fun send(text: String, seq: Long = target.value.browserSeq, commandId: Long = 0L, sync: WebSyncCommand? = null) = ownerMutex.withLock {
-        if (seq != target.value.browserSeq) return@withLock
+        if (closed || seq != target.value.browserSeq) return@withLock
         val owner = retainedOwner ?: return@withLock
         if (owner == NEW_CHAT_WORKSPACE_ID && peerDraft?.browser(sync?.syncEnabled, sync?.syncDevice) == false) {
             actionId.value = commandId
@@ -395,27 +370,27 @@ internal class WebUiChatSession(
     }
 
     suspend fun cancelWaiting(seq: Long, commandId: Long) = ownerMutex.withLock {
-        if (seq != target.value.browserSeq) return@withLock
+        if (closed || seq != target.value.browserSeq) return@withLock
         retainedOwner?.let(submission::cancelWaiting)
         actionId.value = commandId
     }
 
     suspend fun selectNewChatSync(enabled: Boolean, device: String?, seq: Long, commandId: Long) = ownerMutex.withLock {
-        if (seq != target.value.browserSeq || retainedOwner != NEW_CHAT_WORKSPACE_ID) return@withLock
+        if (closed || seq != target.value.browserSeq || retainedOwner != NEW_CHAT_WORKSPACE_ID) return@withLock
         if (!submission.isFrozen(NEW_CHAT_WORKSPACE_ID)) peerDraft?.select(enabled, device)
         actionId.value = commandId
     }
 
     suspend fun selectModel(modelId: String, seq: Long, commandId: Long) = ownerMutex.withLock {
-        if (seq != target.value.browserSeq) return@withLock
+        if (closed || seq != target.value.browserSeq) return@withLock
         try {
             if (modelId !in validModels.value.orEmpty()) return@withLock
-            val id = openId.value
+            val id = target.value.conversationId
             if (id == null) newChatModelId.value = modelId
             else if (!conversations.updateConversationModel(id, modelId)) return@withLock
-            activeModel.first { resolved ->
-                resolved != null && resolved.first == id &&
-                    (resolved.second == modelId || modelId !in validModels.value.orEmpty())
+            choice.first { resolved ->
+                resolved?.opened == target.value &&
+                    (resolved.model == modelId || modelId !in validModels.value.orEmpty())
             }
         } finally {
             actionId.value = commandId
@@ -423,31 +398,35 @@ internal class WebUiChatSession(
     }
 
     suspend fun removeQueued(id: String, seq: Long) = ownerMutex.withLock {
-        if (seq == target.value.browserSeq) runtimeFacade.removeQueuedSend(id)
+        if (!closed && seq == target.value.browserSeq) target.value.conversationId?.let { registry.getOrCreate(it).removeQueuedSendAsync(scope, id) }
     }
 
     suspend fun sendQueued(seq: Long, commandId: Long) = ownerMutex.withLock {
-        if (seq != target.value.browserSeq) return@withLock
-        if (activeModel.value?.let { it.first == openId.value && it.second.isNotBlank() } == true) {
-            runtimeFacade.requestQueueDrain()
-        }
+        if (closed || seq != target.value.browserSeq) return@withLock
+        if (activeModel().isNotBlank()) target.value.conversationId?.let { registry.getOrCreate(it).requestManualQueueDrain() }
         actionId.value = commandId
     }
 
-    fun stop(seq: Long = target.value.browserSeq) {
-        if (seq == target.value.browserSeq) generationStop.stop(openId.value, this)
+    suspend fun stop(seq: Long = target.value.browserSeq, conversationId: String? = null, requestId: String? = null) = ownerMutex.withLock {
+        val opened = target.value
+        val id = opened.conversationId ?: return@withLock
+        if (closed || seq != opened.browserSeq) return@withLock
+        // Older clients sent only seq. A server-driven move reuses seq across two owners.
+        if (conversationId != id && (conversationId != null || opened.movedByServer)) return@withLock
+        if (requestId == null) generationStop.stop(id, this@WebUiChatSession)
+        else generationStop.stopExpected(id, this@WebUiChatSession, requestId)
     }
     suspend fun editorCommand(command: WebSyncCommand) {
         val captured = ownerMutex.withLock {
-            if (closed || retainedOwner == null || command.seq != target.value.browserSeq || command.conversationId != openId.value) return@withLock null
+            if (closed || retainedOwner == null || command.seq != target.value.browserSeq || command.conversationId != target.value.conversationId) return@withLock null
             if (command.type == "system_prompt") {
                 try {
-                    if (effectiveControls(openId.value).lowContextModeEnabled ||
-                        (command.value != null && settings.systemPrompts.value.none { it.id == command.value })) return@withLock null
-                    val id = openId.value
+                    if (effectiveControls(target.value.conversationId).lowContextModeEnabled ||
+                        (command.value != null && settings.prompts.catalog.value.entries.none { it.id == command.value })) return@withLock null
+                    val id = target.value.conversationId
                     if (id == null) newChatSystemPromptId.value = command.value
                     else if (!conversations.updateConversationSystemPrompt(id, command.value)) return@withLock null
-                    selectedSystemPrompt.first { it?.first == id && it?.second == command.value }
+                    choice.first { it?.opened == target.value && it.systemPromptId == command.value }
                 } finally { actionId.value = command.actionId }
                 return@withLock null
             }
@@ -455,23 +434,23 @@ internal class WebUiChatSession(
                 try {
                     val draft = command.parameters ?: return@withLock null
                     if (!validGenerationParameters(draft)) return@withLock null
-                    val id = openId.value
+                    val id = target.value.conversationId
                     if (id == null) newChatSettings.value = (newChatSettings.value ?: ConversationSettings()).withGenerationParameters(draft)
-                    else settings.updateConversationSettings(id) { it.withGenerationParameters(draft) }
+                    else settings.conversationEdits.update(id) { it.withGenerationParameters(draft) }
                 } finally { actionId.value = command.actionId }
                 return@withLock null
             }
             if (command.type !in listOf("compact", "recompact")) return@withLock null
-            val id = openId.value
+            val id = target.value.conversationId
             val request = if (command.type == "recompact") command.messageId?.let { CompactRequest(
-                settings.contextCompactModel.value?.takeIf(String::isNotBlank) ?: activeModel.value?.takeIf { it.first == id }?.second.orEmpty(),
-                settings.contextCompactPrompt.value, settings.contextCompactRetainCount.value, replaceMessageId = it,
-                preserveSystemPrompt = settings.contextCompactPreserveSystemPrompt.value,
+                settings.compaction.contextCompactModel.state.value?.takeIf(String::isNotBlank) ?: activeModel(),
+                settings.compaction.contextCompactPrompt.state.value, settings.compaction.contextCompactRetainCount.state.value, replaceMessageId = it,
+                preserveSystemPrompt = settings.compaction.contextCompactPreserveSystemPrompt.state.value,
             ) } else command.retainCount?.let { CompactRequest(command.modelId.orEmpty(), command.text.orEmpty(), it,
-                preserveSystemPrompt = settings.contextCompactPreserveSystemPrompt.value) }
+                preserveSystemPrompt = settings.compaction.contextCompactPreserveSystemPrompt.state.value) }
             if (id == null || request == null || request.model !in validModels.value.orEmpty() || request.prompt.isBlank() ||
                 request.retainLogicalMessages < 0 || registry.getOrCreate(id).stopping.value ||
-                registry.getOrCreate(id).streamingMessage.value?.isContextCompact() == true) {
+                registry.getOrCreate(id).generationSnapshot.value.streamingMessage?.isContextCompact() == true) {
                 actionId.value = command.actionId
                 return@withLock null
             }
@@ -490,10 +469,10 @@ internal class WebUiChatSession(
         try {
             if (retainedOwner == null) return@withLock
             val enabled = command.enabled
-            val current = effectiveControls(openId.value)
-            val model = activeModel.value?.takeIf { it.first == openId.value }?.second.orEmpty()
+            val model = activeModel()
+            val current = effectiveControls(target.value.conversationId, model)
             if (command.modelId != null && command.modelId != model) return@withLock
-            val capability = thinkingCapabilityForSelectedModel(model, settings.customProviders.value, current.openAiServiceTierState.available)
+            val capability = thinkingCapabilityForSelectedModel(model, settings.providers.customProviders.value, current.openAiServiceTierState.available)
             val thinking = ThinkingResolution.resolve(capability, current.thinkingEnabled, current.thinkingLevel,
                 current.thinkingBudgetEnabled, current.thinkingBudgetTokens)
             val modelId = ModelId.parse(model)
@@ -506,7 +485,7 @@ internal class WebUiChatSession(
                 "openAiServiceTier" -> current.openAiServiceTierState.available && current.openAiServiceTierState.enabled && model.isNotBlank() && !current.lowContextModeEnabled && tiers.size > 1 && command.value in tiers
                 "lowContextModeEnabled" -> current.showLowContextMode
                 "thinkingEnabled" -> enabled == true || capability.canDisableThinking
-                "codeExecutionEnabled", "googleSearchEnabled" -> selectedProvider(openId.value).equals("google", ignoreCase = true) && model.isNotBlank() && !current.lowContextModeEnabled
+                "codeExecutionEnabled", "googleSearchEnabled" -> selectedProvider(model).equals("google", ignoreCase = true) && model.isNotBlank() && !current.lowContextModeEnabled
                 "openAiWebSearchEnabled" -> current.openAiWebSearchAvailable && model.isNotBlank() && !current.lowContextModeEnabled
                 "openAiServiceTierEnabled" -> current.openAiServiceTierState.available && model.isNotBlank() && !current.lowContextModeEnabled
                 "webSearchEnabled" -> current.webSearchAvailable
@@ -532,9 +511,9 @@ internal class WebUiChatSession(
                     else -> previous
                 }
             }
-            val id = openId.value
+            val id = target.value.conversationId
             if (id == null) newChatSettings.value = update(newChatSettings.value ?: ConversationSettings())
-            else settings.updateConversationSettings(id, update)
+            else settings.conversationEdits.update(id, update)
         } finally { actionId.value = command.actionId }
     }
 
@@ -667,9 +646,12 @@ internal class WebUiChatSession(
     /** Connection children settle before this call, so no importer or Send outlives reclamation. */
     suspend fun close() = withContext(NonCancellable) {
         branchTransitions.abortCurrent()
-        clients.detach(this@WebUiChatSession)
         ownerMutex.withLock {
             closed = true
+            clients.detach(this@WebUiChatSession)
+            ownerState.value = null
+            target.value = target.value.copy(conversationId = null)
+            projection.close()
             val abandoned = draftPersistence.ownerIds().flatMap { drafts.load(it).attachments }
             draftPersistence.clear()
             retainedOwner?.let { releaseOwner(it) }
@@ -697,27 +679,23 @@ internal class WebUiChatSession(
     private suspend fun moveByServer(conversationId: String?) {
         if (conversationId == null) newChatEntryId.incrementAndGet()
         target.value = OpenTarget(conversationId, target.value.browserSeq, movedByServer = true)
-        openId.value = conversationId
         retainOwnerLocked(conversationId ?: NEW_CHAT_WORKSPACE_ID)
     }
 
     // -- ChatClient
 
-    override val openConversationId: String? get() = openId.value
-    override val renderStore: ConversationRenderStore get() = ui.renderStore
-    override fun isConversationVisible(conversationId: String): Boolean = openId.value == conversationId
+    override val openConversationId: String? get() = target.value.conversationId
+    override val renderStore: ConversationRenderStore get() = projection.store
+    override fun isConversationVisible(conversationId: String): Boolean = target.value.conversationId == conversationId
     override val branchTransitions = BranchReplacementTransitionCoordinator()
 
-    override suspend fun awaitProjectedPath(conversationId: String, messageId: String) {
-        combine(ui.messages, openId) { path, open ->
-            open != conversationId || path.any { it.id == messageId }
-        }.first { projectedOrClosed -> projectedOrClosed }
-    }
+    override suspend fun awaitProjectedPath(conversationId: String, messageId: String) =
+        projection.awaitPath(conversationId, messageId)
 
     // The browser's message list owns bottom following for its own sends.
     override fun requestScrollToBottomAfter(conversationId: String, messageId: String, attachedOnly: Boolean) {
         val selected = target.value
-        if (selected.conversationId == conversationId) {
+        if (!closed && selected.conversationId == conversationId) {
             _scrollRequests.tryEmit(WebSyncEvent.ScrollToBottom(conversationId, messageId, selected.browserSeq))
         }
     }
@@ -734,7 +712,7 @@ internal class WebUiChatSession(
         modelId: String,
         entryId: Long,
     ): Boolean = ownerMutex.withLock {
-        if (target.value.conversationId != null || newChatEntryId.get() != entryId) return@withLock false
+        if (closed || target.value.conversationId != null || newChatEntryId.get() != entryId) return@withLock false
         val remainingText = composers.state(NEW_CHAT_WORKSPACE_ID).value.text
         composers.load(conversationId)
         try {
@@ -761,7 +739,8 @@ internal class WebUiChatSession(
     }
 
     override fun openConversation(conversationId: String) {
-        scope.launch { ownerMutex.withLock { moveByServer(conversationId) } }
+        val expected = target.value
+        scope.launch { openForkIfCurrent(conversationId, expected) }
     }
 
     suspend fun openForkIfCurrent(conversationId: String, expected: OpenTarget): Boolean = ownerMutex.withLock {
@@ -786,8 +765,8 @@ internal class WebUiChatSession(
 
     override fun isSubmissionFrozen(conversationId: String): Boolean = submission.isFrozen(conversationId)
 
-    override fun onGenerationActivityChanged(conversationId: String, active: Boolean) =
-        if (active) ui.markActive(conversationId) else ui.markIdle(conversationId)
+    // The composer reads the runtime's coherent generation snapshot directly.
+    override fun onGenerationActivityChanged(conversationId: String, active: Boolean) = Unit
 
     private companion object {
         const val SNACKBAR_BUFFER = 8

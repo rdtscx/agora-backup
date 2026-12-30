@@ -28,8 +28,6 @@ internal fun String?.toTerminalStatus(error: Boolean = false): MessageStatus? = 
     else -> null
 }
 
-internal fun MessageStatus.isRemoteTerminalFailure() = this == MessageStatus.ERROR || this == MessageStatus.STOPPED
-
 /** Native records stay in the Remote cache; only presentation groups adjacent assistant records. */
 internal fun projectRemoteMessages(
     messages: List<RemoteMessage>,
@@ -37,6 +35,7 @@ internal fun projectRemoteMessages(
     adapterId: String? = null,
     formatRetry: (RemoteRetry) -> String? = { null },
 ): List<ChatMessage> = buildList {
+    val source = RemoteSource.forPresentation(adapterId)
     var index = 0
     while (index < messages.size) {
         val first = messages[index++]
@@ -46,12 +45,17 @@ internal fun projectRemoteMessages(
         var previousAnswerId: String? = null
         val userImages = mutableListOf<String>()
         var userText = first.displayText()
+        var outgoing = first.clientId != null
         if (first.role == "user") {
             inlineImages.putAll(first.inlineImages)
             val nativeId = first.nativeId ?: first.id
             while (messages.getOrNull(index)?.let {
                 it.role == "user" && (it.nativeId ?: it.id) == nativeId
-            } == true) userText += messages[index++].displayText()
+            } == true) {
+                val next = messages[index++]
+                outgoing = outgoing || next.clientId != null
+                userText += next.displayText()
+            }
         }
         var nativeLabel = first.modelName
         var reported: RemoteTokenUsage? = null
@@ -65,7 +69,7 @@ internal fun projectRemoteMessages(
                 // describe the same message and must not be summed.
                 current.tokenUsage?.let { reported = it }
                 current.modelName?.let { nativeLabel = it }
-                current.imageLinks.forEach { link ->
+                if (current.activity?.type != "tool") current.imageLinks.forEach { link ->
                     inlineImages[link] = current.inlineImages[link] ?: com.newoether.agora.model.MarkdownImage()
                 }
                 val activity = current.activity
@@ -75,7 +79,7 @@ internal fun projectRemoteMessages(
                     "thought" -> MessageSegment(type = "thought", content = current.displayText(), durationMs = activity.durationMs)
                     "tool" -> MessageSegment(
                         type = "tool", toolName = activity.toolName,
-                        remoteToolSource = if (adapterId == RemoteSource.AGORA.id) adapterId else "filo",
+                        remoteToolSource = if (source == RemoteSource.AGORA) source.id else "filo",
                         toolCallId = current.id, durationMs = activity.durationMs, toolImages = activity.images,
                     ).withRemoteToolContent(activity)
                     else -> error("Unsupported Remote activity")
@@ -111,7 +115,7 @@ internal fun projectRemoteMessages(
         val retry = last?.retry?.takeIf { terminal == null && it.attempt > 0 && (it.maximum == -1 || it.maximum > 0) }
         if (segments != null && segments.isEmpty() && terminal == null && retry == null) continue
         val usage = reported?.toUsage()
-        val reply = if (first.role == "user") codexQuestionReply(userText) else null
+        val reply = if (first.role == "user" && source?.usesCodexMessages == true) codexQuestionReply(userText) else null
         add(ChatMessage(
             id = first.groupId ?: first.nativeId ?: first.id, parentId = lastOrNull()?.id,
             attachmentMeta = first.attachmentNames.takeIf { first.role == "user" && it.isNotEmpty() }?.let { names ->
@@ -130,7 +134,12 @@ internal fun projectRemoteMessages(
             },
             images = userImages,
             source = reply,
-            text = if (segments == null) reply?.askUserReadableText() ?: userText else answerText.toString(),
+            text = when {
+                segments != null -> answerText.toString()
+                reply != null -> reply.askUserReadableText()
+                source == RemoteSource.CODEX_DESKTOP && !outgoing -> codexDesktopUserText(userText)
+                else -> userText
+            },
             participant = if (first.role == "user") Participant.USER else Participant.MODEL,
             timestamp = first.timestamp ?: 0L, modelName = nativeLabel, modelNameIsLabel = true, runId = first.turnId,
             tokenUsage = usage, tokenCount = usage?.totalTokenCount ?: 0,
@@ -139,31 +148,56 @@ internal fun projectRemoteMessages(
             retryText = retry?.let(formatRetry),
         ))
     }
-    val turn = runtime?.activeTurnId?.takeIf { active ->
-        runtime.hasVisibleGeneration(messages)
-    }
-    if (turn != null) {
-        val tail = lastOrNull()
-        // A persisted terminal failure must not become a generating card from stale runtime.
-        if (tail?.runId == turn && tail.status.isRemoteTerminalFailure()) return@buildList
-        if (tail?.participant == Participant.MODEL && tail.runId == turn) {
-            val status = when (tail.segments?.lastOrNull()?.type) {
-                "thought" -> MessageStatus.THINKING
-                "tool" -> MessageStatus.TOOL_CALLING
-                else -> MessageStatus.SENDING
-            }
-            set(lastIndex, tail.copy(status = status, modelName = tail.modelName ?: runtime.model))
-        } else {
-            // Display-only empty assistant uses the existing initial-generation indicator.
-            // Its authority is the real native active turn, not an inferred local request.
-            add(ChatMessage(id = "remote-active-$turn", parentId = tail?.id, text = "",
-                participant = Participant.MODEL, timestamp = tail?.timestamp ?: 0,
-                modelName = runtime.model ?: "Codex", runId = turn, status = MessageStatus.SENDING))
-        }
+    if (runtime != null && runtime.hasVisibleGeneration(messages)) {
+        val tail = lastOrNull() ?: return@buildList
+        val progress = tail.remoteProgress(runtime, tail.segments?.lastOrNull()?.type) ?: return@buildList
+        if (tail.participant == Participant.USER) add(progress) else set(lastIndex, progress)
     }
 }
 
 internal fun RemoteMessage.displayText(): String = if (textContinues) text else text.trimEnd('\r', '\n')
+
+// The desktop rich-text composer can encode an indented continuation as a literal space
+// reference. Decode this one layout artifact on assembled prose only. No HTML parsing.
+private const val ENCODED_SPACE = "&#x20;"
+private val continuationIndent = Regex("\\n(?:$ENCODED_SPACE)++(?=[\\p{L}\\p{N}])")
+
+private val codeFence = Regex("(?m)^ {0,3}(`{3,}|~{3,})([^\\r\\n]*)")
+
+private fun codexDesktopUserText(raw: String): String {
+    if ("\n$ENCODED_SPACE" !in raw || raw.contains("<pre", true) || raw.contains("<code", true)) return raw
+    if ('`' !in raw && "~~~" !in raw) return decodeContinuationIndent(raw)
+    // Restrict changes to prose outside complete line fences. Inline examples and
+    // ambiguous or unfinished fences remain literal, including while text streams in.
+    val result = StringBuilder()
+    var marker: String? = null
+    var start = 0
+    for (match in codeFence.findAll(raw)) {
+        val run = match.groupValues[1]
+        val suffix = match.groupValues[2]
+        val open = marker
+        if (open == null) {
+            if (run.first() == '`' && '`' in suffix) return raw
+            result.append(decodeContinuationIndent(raw.substring(start, match.range.first)))
+            start = match.range.first
+            marker = run
+        } else if (run.startsWith(open) && suffix.isBlank()) {
+            val end = match.range.last + 1
+            result.append(raw, start, end)
+            start = end
+            marker = null
+        }
+    }
+    if (marker != null || start == 0) return raw
+    return result.append(decodeContinuationIndent(raw.substring(start))).toString()
+}
+
+private fun decodeContinuationIndent(prose: String): String {
+    if ('`' in prose || "~~~" in prose) return prose
+    return continuationIndent.replace(prose) { match ->
+        "\n" + " ".repeat((match.value.length - 1) / ENCODED_SPACE.length)
+    }
+}
 
 /** Only unwrap a complete native reply. Pasted examples and malformed payloads stay readable verbatim. */
 private fun codexQuestionReply(raw: String): MessageSource? {
@@ -188,6 +222,25 @@ private fun codexQuestionReply(raw: String): MessageSource? {
     } catch (_: SerializationException) {
         null
     }
+}
+
+// Body and topology have different evidence for admitting a live turn. Once admitted,
+// both project the same tail without reviving a failure or inventing a user bubble.
+internal fun ChatMessage.remoteProgress(runtime: RemoteRuntime, activity: String?): ChatMessage? {
+    val turn = runtime.activeTurnId ?: return null
+    if (!runtime.isRunning || runId != turn || status == MessageStatus.ERROR || status == MessageStatus.STOPPED) return null
+    if (participant == Participant.USER) return ChatMessage(
+        id = "remote-active-$turn", parentId = id, text = "", participant = Participant.MODEL,
+        timestamp = timestamp, modelName = runtime.model, runId = turn,
+        status = MessageStatus.SENDING, displayPageId = displayPageId,
+    )
+    if (participant != Participant.MODEL) return null
+    val progress = when (activity) {
+        "thought" -> MessageStatus.THINKING
+        "tool" -> MessageStatus.TOOL_CALLING
+        else -> MessageStatus.SENDING
+    }
+    return copy(status = progress, modelName = modelName ?: runtime.model)
 }
 
 internal fun RemoteRuntime?.hasVisibleGeneration(messages: List<RemoteMessage>): Boolean =

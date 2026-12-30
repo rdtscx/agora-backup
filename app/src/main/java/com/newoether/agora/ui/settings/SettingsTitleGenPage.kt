@@ -8,8 +8,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,24 +23,33 @@ import com.newoether.agora.data.modelAliasDisplayName
 import com.newoether.agora.data.modelDisplayName
 import com.newoether.agora.data.modelProviderNameShown
 import com.newoether.agora.data.providerDisplayName
-import com.newoether.agora.viewmodel.ChatViewModel
+import com.newoether.agora.data.repository.ModelSettings
+import com.newoether.agora.data.repository.ProviderSettings
+import com.newoether.agora.data.repository.TitlesSettings
 import com.newoether.agora.ui.components.optionClickable
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsTitleGenPage(viewModel: ChatViewModel, onBack: () -> Unit) {
-    val titleGenEnabled by viewModel.settings.titleGenerationEnabled.collectAsState()
-    val titleGenModel by viewModel.settings.titleGenerationModel.collectAsState()
-    val titleGenPrompt by viewModel.settings.titleGenerationPrompt.collectAsState()
+internal fun SettingsTitleGenPage(
+    titles: TitlesSettings,
+    models: ModelSettings,
+    providers: ProviderSettings,
+    documentation: StateFlow<Boolean>,
+    onBack: () -> Unit,
+) {
+    val titleGenEnabled by titles.titleGenerationEnabled.state.collectAsState()
+    val titleGenModel by titles.titleGenerationModel.state.collectAsState()
+    val titleGenPrompt by titles.titleGenerationPrompt.state.collectAsState()
     val titleGenNotificationsEnabled by
-        viewModel.settings.titleGenerationNotificationsEnabled.collectAsState()
-    val modelAliases by viewModel.settings.modelAliases.collectAsState()
-    val modelProviderNames by viewModel.settings.modelProviderNames.collectAsState()
-    val enabledModels by viewModel.settings.enabledModels.collectAsState()
-    val customProviders by viewModel.settings.customProviders.collectAsState()
+        titles.titleGenerationNotificationsEnabled.state.collectAsState()
+    val modelAliases by models.aliases.collectAsState()
+    val modelProviderNames by models.providerNames.collectAsState()
+    val enabledModels by models.enabled.collectAsState()
+    val customProviders by providers.customProviders.collectAsState()
     var showTitleModelDialog by remember { mutableStateOf(false) }
     var showPromptDialog by remember { mutableStateOf(false) }
-    val showDocFab by viewModel.settings.showDocumentationFab.collectAsState()
+    val showDocFab by documentation.collectAsState()
 
     CollapsingSettingsScaffold(
         title = stringResource(R.string.settings_title_gen),
@@ -57,9 +66,9 @@ fun SettingsTitleGenPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                                 supportingContent = { Text(stringResource(R.string.title_gen_auto_desc)) },
                                 leadingContent = { Icon(Icons.Rounded.Edit, null, tint = MaterialTheme.colorScheme.primary) },
                                 trailingContent = {
-                                    Switch(checked = titleGenEnabled, onCheckedChange = { viewModel.settings.setTitleGenerationEnabled(it) })
+                                    Switch(checked = titleGenEnabled, onCheckedChange = { titles.titleGenerationEnabled.set(it) })
                                 },
-                                modifier = Modifier.clickable { viewModel.settings.setTitleGenerationEnabled(!titleGenEnabled) }
+                                modifier = Modifier.clickable { titles.titleGenerationEnabled.set(!titleGenEnabled) }
                             )
                         }
                         if (titleGenEnabled) {
@@ -96,11 +105,11 @@ fun SettingsTitleGenPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                                     Switch(
                                         checked = titleGenNotificationsEnabled,
                                         onCheckedChange =
-                                            viewModel.settings::setTitleGenerationNotificationsEnabled,
+                                            titles.titleGenerationNotificationsEnabled::set,
                                     )
                                 },
                                 modifier = Modifier.clickable {
-                                    viewModel.settings.setTitleGenerationNotificationsEnabled(
+                                    titles.titleGenerationNotificationsEnabled.set(
                                         !titleGenNotificationsEnabled,
                                     )
                                 },
@@ -136,12 +145,12 @@ fun SettingsTitleGenPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                             headlineContent = { Text(stringResource(R.string.title_gen_current_model), fontWeight = if (titleGenModel == null) FontWeight.Bold else FontWeight.Normal) },
                             leadingContent = {
                                 RadioButton(selected = titleGenModel == null, onClick = {
-                                    viewModel.settings.setTitleGenerationModel(null)
+                                    titles.titleGenerationModel.set(null)
                                     showTitleModelDialog = false
                                 })
                             },
                             modifier = Modifier.optionClickable {
-                                viewModel.settings.setTitleGenerationModel(null)
+                                titles.titleGenerationModel.set(null)
                                 showTitleModelDialog = false
                             }
                         )
@@ -158,12 +167,12 @@ fun SettingsTitleGenPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                             supportingContent = { Text(providerDisplayName(titleParsed.providerName, customProviders), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)) },
                             leadingContent = {
                                 RadioButton(selected = titleGenModel == model, onClick = {
-                                    viewModel.settings.setTitleGenerationModel(model)
+                                    titles.titleGenerationModel.set(model)
                                     showTitleModelDialog = false
                                 })
                             },
                             modifier = Modifier.optionClickable {
-                                viewModel.settings.setTitleGenerationModel(model)
+                                titles.titleGenerationModel.set(model)
                                 showTitleModelDialog = false
                             }
                         )
@@ -179,7 +188,7 @@ fun SettingsTitleGenPage(viewModel: ChatViewModel, onBack: () -> Unit) {
             title = stringResource(R.string.title_gen_prompt),
             initialPrompt = titleGenPrompt,
             onDismiss = { showPromptDialog = false },
-            onSave = { viewModel.settings.setTitleGenerationPrompt(it) }
+            onSave = { titles.titleGenerationPrompt.set(it) }
         )
     }
 }

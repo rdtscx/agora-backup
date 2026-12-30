@@ -69,6 +69,18 @@ internal fun isBackupArtifactName(name: String): Boolean =
 internal fun newestCompleteBackup(entries: List<BackupEntry>): BackupEntry? =
     entries.filter { isCompleteBackupName(it.name) }.maxByOrNull { it.name }
 
+/** Protect the just-published file even if the device clock moved backwards.
+ * If the provider has not exposed it yet, leave the previous set intact. */
+internal fun backupCleanupCandidates(entries: List<BackupEntry>, published: String, maxCount: Int): List<BackupEntry> {
+    if (maxCount <= 0 || !isCompleteBackupName(published) || entries.count { it.name == published } != 1) {
+        return emptyList()
+    }
+    val older = entries.filter { it.name != published && isCompleteBackupName(it.name) }
+        .sortedByDescending { it.name }.drop(maxCount - 1)
+    // Keep unidentified provider entries even if they exceed the requested limit.
+    return (older + entries.filter { isTemporaryBackupName(it.name) }).filter { it.lastModified != null }
+}
+
 /** A destination addressed by a filesystem path. */
 internal class FileBackupTarget(private val directory: File) : AutoBackupTarget {
     fun prepare(): Boolean = (directory.exists() && directory.canWrite()) || directory.mkdirs()
@@ -86,13 +98,13 @@ internal class FileBackupTarget(private val directory: File) : AutoBackupTarget 
     override fun baseline(): File? = newestCompleteBackup(entries())?.file
 
     override suspend fun write(name: String, write: suspend (Uri) -> Unit): Boolean {
+        val destination = File(directory, name)
+        if (Files.exists(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
         val temporary = File(directory, "$name.tmp")
+        if (!temporary.createNewFile()) return false
         try {
             write(Uri.fromFile(temporary))
-            if (!temporary.renameTo(File(directory, name))) {
-                temporary.delete()
-                return false
-            }
+            Files.move(temporary.toPath(), destination.toPath())
             return true
         } catch (error: Throwable) {
             temporary.delete()
@@ -124,7 +136,9 @@ internal class SafBackupTarget(
             DocumentsContract.getDocumentId(treeDocument),
         )
         val entries = mutableListOf<BackupEntry>()
-        resolver.query(children, PROJECTION, null, null, null)?.use { cursor ->
+        val listing = resolver.query(children, PROJECTION, null, null, null)
+            ?: throw java.io.IOException("Unable to list backup directory")
+        listing.use { cursor ->
             while (cursor.moveToNext()) {
                 val name = cursor.stringOrNull(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                     ?: continue

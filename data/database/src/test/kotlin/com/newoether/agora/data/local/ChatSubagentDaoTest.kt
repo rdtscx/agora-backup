@@ -2,7 +2,10 @@ package com.newoether.agora.data.local
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
+import com.newoether.agora.model.MessageStatus
+import com.newoether.agora.model.Participant
 import com.newoether.agora.model.RunEndReason
 import com.newoether.agora.model.RunStatus
 import kotlinx.coroutines.flow.first
@@ -99,6 +102,24 @@ class ChatSubagentDaoTest {
         dao.upsertConversation(ChatEntity("new", "New", parentConversationId = "parent",
             createdAt = 30L, lastUpdated = 0L))
         assertOrder(expected + "new")
+    }
+
+    @Test fun countsAndImportIdsUseTheSameVisibilityAsExport() = runTest {
+        suspend fun verify(expected: Set<String>) {
+            val exported = dao.getAllConversationsList().map { it.id }
+            assertEquals(expected, exported.toSet())
+            assertEquals(exported.sorted(), dao.visibleConversationIds().sorted())
+            assertEquals(exported.size, dao.visibleConversationCount())
+        }
+        verify(emptySet())
+        seed("parent")
+        seed("child", "parent")
+        dao.upsertConversation(ChatEntity("execution", "Execution", taskId = "task"))
+        for (mode in listOf("active", "paused", "trash", "recovery", "removed", "reopening", "empty")) {
+            seed(mode)
+            database.syncHistoryDao().saveState(SyncLifecycle("root-$mode", "pair", mode, mode, null))
+        }
+        verify(setOf("parent", "child", "execution", "active", "paused"))
     }
 
     @Test fun navigationListsHideChildrenBeforePaginationButPreserveTheirStoredState() = runTest {
@@ -200,6 +221,55 @@ class ChatSubagentDaoTest {
         dao.insertRun(success.copy(id = "tied"))
         dao.upsertMessage(answer.copy(id = "tied-answer", runId = "tied"))
         assertEquals("idle", dao.observeSubagents("parent").first().single().status)
+    }
+
+    @Test fun observationAndRepairChooseOnlyTheUniqueLatestOrdinaryRun() = runTest {
+        seed("parent")
+        seed("child", "parent")
+        seed("other")
+        val child = requireNotNull(dao.getConversation("child"))
+        val success = run("child").copy(status = RunStatus.COMPLETED, activeSlot = null,
+            startedAt = 600L, endedAt = 601L, endReason = RunEndReason.MODEL_COMPLETED)
+        val answer = MessageEntity(id = "answer", conversationId = "child", text = "done",
+            participant = Participant.MODEL, status = MessageStatus.SUCCESS, timestamp = 2L,
+            runId = success.id, runSequence = 1L)
+        suspend fun verify(expected: String) {
+            assertEquals(expected, dao.getValidatedSubagentStatus("child")?.status)
+            assertEquals(expected, dao.observeSubagents("parent").first().single().status)
+        }
+        verify("idle")
+        database.withTransaction {
+            dao.insertRun(success)
+            dao.upsertMessage(answer)
+            repeat(256) { index ->
+                val older = success.copy(id = "prior-$index", startedAt = 500L - index,
+                    status = RunStatus.STOPPED, endReason = RunEndReason.USER_STOPPED)
+                dao.insertRun(older)
+                dao.upsertMessage(answer.copy(id = "prior-message-$index", runId = older.id,
+                    timestamp = 10_000L + index, status = MessageStatus.STOPPED))
+            }
+        }
+        verify("completed")
+        dao.upsertConversation(child.copy(subagentResultStatus = "failed"))
+        val tied = success.copy(id = "second")
+        dao.insertRun(tied)
+        dao.upsertMessage(answer.copy(id = "second-answer", runId = tied.id))
+        verify("failed")
+        dao.upsertRun(tied.copy(startedAt = 640L, endedAt = 641L, legacyAmbiguous = true))
+        verify("failed")
+        dao.upsertRun(tied.copy(startedAt = 640L, endedAt = 641L))
+        verify("completed")
+        dao.upsertMessage(answer.copy(id = "same-sequence", runId = tied.id))
+        verify("failed")
+        dao.upsertMessage(answer.copy(id = "second-tail", runId = tied.id, runSequence = 2L))
+        verify("completed")
+        dao.upsertMessage(answer.copy(id = "compact_tail", runId = tied.id, runSequence = 3L))
+        verify("failed")
+        dao.upsertConversation(child.copy(parentConversationId = "other"))
+        assertTrue(dao.observeSubagents("parent").first().isEmpty())
+        assertEquals(0, dao.compareAndSetSubagentStatus("child", "parent", null, "completed", 20L))
+        dao.upsertConversation(child.copy(parentConversationId = null))
+        assertNull(dao.getValidatedSubagentStatus("child"))
     }
 
     @Test fun exactReceiptsAreOneShotAndCannotConsumeReplacementOrOtherParent() = runTest {

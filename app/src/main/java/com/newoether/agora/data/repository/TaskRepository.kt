@@ -25,15 +25,29 @@ class TaskRepository(
 
     suspend fun upsertTask(task: TaskEntity) = chatDao.upsertTask(task)
 
+    internal suspend fun updateTaskScheduleIfCurrent(
+        expected: TaskEntity,
+        enabled: Boolean,
+        nextRunAt: Long,
+        finishedAt: Long? = null,
+    ): Boolean = chatDao.updateTaskScheduleIfCurrent(
+        id = expected.id,
+        createdAt = expected.createdAt,
+        expectedEnabled = expected.enabled,
+        cronExpr = expected.cronExpr,
+        runAt = expected.runAt,
+        expectedNextRunAt = expected.nextRunAt,
+        enabled = enabled,
+        nextRunAt = nextRunAt,
+        finishedAt = finishedAt,
+    ) == 1
+
     suspend fun updateTaskNextRunAtIfUnchanged(
         task: TaskEntity,
         replacementNextRunAt: Long,
-    ): Boolean = chatDao.updateTaskNextRunAtIfUnchanged(
-        id = task.id,
-        expectedCronExpr = task.cronExpr,
-        expectedNextRunAt = task.nextRunAt,
-        replacementNextRunAt = replacementNextRunAt,
-    ) > 0
+    ): Boolean = task.enabled && updateTaskScheduleIfCurrent(
+        task, enabled = true, nextRunAt = replacementNextRunAt,
+    )
 
     suspend fun deleteTask(id: String) = chatDao.deleteTask(id)
 
@@ -50,6 +64,14 @@ class TaskRepository(
     fun observeActiveLoops(): Flow<List<LoopEntity>> = chatDao.observeActiveLoops()
 
     suspend fun upsertLoop(loop: LoopEntity) = chatDao.upsertLoop(loop)
+
+    internal suspend fun updateLoopTimerIfCurrent(
+        expected: LoopEntity,
+        active: Boolean,
+        revision: Long,
+        maxCycles: Int?,
+        nextFireAt: Long?,
+    ): Boolean = chatDao.updateLoopTimerIfCurrent(expected, active, revision, maxCycles, nextFireAt)
 
     suspend fun updateLoopNextFireAtIfUnchanged(
         loop: LoopEntity,

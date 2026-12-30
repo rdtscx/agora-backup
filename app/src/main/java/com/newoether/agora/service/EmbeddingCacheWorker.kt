@@ -13,7 +13,7 @@ import androidx.work.workDataOf
 import com.newoether.agora.AgoraApplication
 import com.newoether.agora.api.EmbeddingClient
 import com.newoether.agora.api.LlamaEngine
-import com.newoether.agora.api.ProviderDefaults
+import com.newoether.agora.data.resolveEmbeddingConnection
 import com.newoether.agora.data.EmbeddingIndexer
 import com.newoether.agora.data.EmbeddingModelConfig
 import com.newoether.agora.data.EmbeddingModelType
@@ -121,12 +121,14 @@ class EmbeddingCacheWorker(
         sliceExpired: () -> Boolean = { false },
         continueWork: (suspend () -> Unit)? = null,
     ): Result {
-        val model = settingsManager.embeddingModels.first().find { it.id == modelId }
-            ?: return Result.success()
         val semanticDao = database.semanticIndexDao()
 
         return try {
+            // A concurrent import publishes the catalog before advancing the generation. Capture
+            // the ledger first so an old endpoint can never be paired with the new generation.
             val ledger = semanticDao.getLedger(modelId) ?: return Result.success()
+            val model = settingsManager.search.embeddingModels.first().singleOrNull { it.id == modelId }
+                ?: return Result.success()
             if (!database.semanticMetadataDao().ensureMetadataState().complete) return Result.retry()
             val completed = if (ledger.state == SemanticIndexLedgerEntity.STATE_CURRENT) {
                 true
@@ -157,7 +159,7 @@ class EmbeddingCacheWorker(
                 if (latest?.state == SemanticIndexLedgerEntity.STATE_CURRENT || generationWasSuperseded) {
                     Result.success(workDataOf(KEY_FAILED to 0))
                 } else if (continueWork != null &&
-                    (sliceExpired() || latest?.sourceRevision != ledger.sourceRevision)
+                    (sliceExpired() || latest.sourceRevision != ledger.sourceRevision)
                 ) {
                     continueWork()
                     Result.success(workDataOf(KEY_FAILED to 0))
@@ -171,7 +173,7 @@ class EmbeddingCacheWorker(
             DebugLog.e(TAG, "Cache worker failed", error)
             val displayError = replaceCustomProviderIdsForDisplay(
                 error.localizedMessage ?: "Unknown error",
-                settingsManager.customProviders.first(),
+                settingsManager.modelPreferenceStore.customProviders.first(),
             )
             Result.failure(workDataOf(KEY_ERROR to displayError))
         }
@@ -190,8 +192,7 @@ class EmbeddingCacheWorker(
         var processed = 0
         var afterRevision = 0L
         var afterMessageId = ""
-        var embeddingConfigResolved = false
-        var remoteConfig: Pair<String, String>? = null
+        var resolved: EmbeddingModelConfig? = null
         var complete = true
         if (workTotal > 0) {
             publishProgress(
@@ -240,14 +241,12 @@ class EmbeddingCacheWorker(
                     }
                 }
             }
-            if (candidates.isNotEmpty() && !embeddingConfigResolved) {
-                remoteConfig = resolveEmbeddingConfig(model, settingsManager)
-                embeddingConfigResolved = true
+            if (candidates.isNotEmpty() && resolved == null) {
+                resolved = resolveEmbeddingConfig(model, settingsManager)
             }
             if (
                 !embedCandidates(
-                    model = model,
-                    remoteConfig = remoteConfig,
+                    model = resolved ?: model,
                     candidates = candidates,
                     database = database,
                     expectedReconcileRevision = expectedReconcileRevision,
@@ -291,8 +290,7 @@ class EmbeddingCacheWorker(
         val semanticDao = database.semanticIndexDao()
         val metadataDao = database.semanticMetadataDao()
         var afterConversationId: String? = null
-        var embeddingConfigResolved = false
-        var remoteConfig: Pair<String, String>? = null
+        var resolved: EmbeddingModelConfig? = null
         var complete = true
         val embeddingBatchSize = model.batchSize.coerceIn(1, MAX_BATCH_SIZE)
         while (true) {
@@ -370,9 +368,8 @@ class EmbeddingCacheWorker(
                         )
                         if (!reusable) candidates += row.toCandidate(fingerprint, text)
                     }
-                    if (candidates.isNotEmpty() && !embeddingConfigResolved) {
-                        remoteConfig = resolveEmbeddingConfig(model, settingsManager)
-                        embeddingConfigResolved = true
+                    if (candidates.isNotEmpty() && resolved == null) {
+                        resolved = resolveEmbeddingConfig(model, settingsManager)
                     }
                     for (batch in candidates.chunked(embeddingBatchSize)) {
                         currentCoroutineContext().ensureActive()
@@ -382,8 +379,7 @@ class EmbeddingCacheWorker(
                         }
                         if (
                             !embedCandidates(
-                                model = model,
-                                remoteConfig = remoteConfig,
+                                model = resolved ?: model,
                                 candidates = batch,
                                 database = database,
                                 expectedReconcileRevision = expectedReconcileRevision,
@@ -447,7 +443,6 @@ class EmbeddingCacheWorker(
 
     private suspend fun embedCandidates(
         model: EmbeddingModelConfig,
-        remoteConfig: Pair<String, String>?,
         candidates: List<EmbeddingCandidate>,
         database: ChatDatabase,
         expectedReconcileRevision: Long? = null,
@@ -459,12 +454,11 @@ class EmbeddingCacheWorker(
         val embeddings = if (model.type == EmbeddingModelType.LOCAL) {
             LlamaEngine.computeEmbeddings(texts, model.localFilePath)
         } else {
-            val (apiKey, baseUrl) = requireNotNull(remoteConfig)
             EmbeddingClient.computeEmbeddings(
                 texts = texts,
-                apiKey = apiKey,
+                apiKey = model.remoteApiKey,
                 model = model.remoteModelName,
-                baseUrl = baseUrl,
+                baseUrl = model.remoteBaseUrl,
             )
         }
         if (embeddings.size != candidates.size) return false
@@ -524,24 +518,15 @@ class EmbeddingCacheWorker(
     private suspend fun resolveEmbeddingConfig(
         model: EmbeddingModelConfig,
         settingsManager: SettingsManager,
-    ): Pair<String, String>? {
+    ): EmbeddingModelConfig {
         if (model.type == EmbeddingModelType.LOCAL) {
             check(LlamaEngine.isModelReady(model.localFilePath)) { "Local model file not found" }
-            return null
+            return model
         }
-        val apiKey = model.remoteApiKey.ifBlank { resolveApiKey(settingsManager) ?: "" }
-        check(apiKey.isNotBlank()) { "No API key configured" }
-        return apiKey to model.remoteBaseUrl.ifBlank { resolveBaseUrl(settingsManager) }
+        val resolved = model.resolveEmbeddingConnection { settingsManager.providerCatalog.read() }
+        check(resolved.remoteBaseUrl.isNotBlank()) { "No API key configured" }
+        return resolved
     }
-
-    private suspend fun resolveApiKey(settingsManager: SettingsManager): String? {
-        val keys = settingsManager.apiKeys.first()
-        return keys.firstOrNull { ProviderDefaults.isOpenAiCompatibleEmbedding(it.provider) }?.key
-            ?: keys.firstOrNull()?.key
-    }
-
-    private suspend fun resolveBaseUrl(settingsManager: SettingsManager): String =
-        ProviderDefaults.openAiCompatibleBaseUrl(settingsManager.providerBaseUrls.first())
 
     companion object {
         const val KEY_MODEL_ID = "model_id"

@@ -5,11 +5,8 @@ import androidx.room.withTransaction
 import com.newoether.agora.data.local.ChatDao
 import com.newoether.agora.data.local.ChatDatabase
 import com.newoether.agora.data.local.ChatEntity
+import com.newoether.agora.data.local.ChatProviderContextDao
 import com.newoether.agora.data.local.DrawerConversationRow
-import com.newoether.agora.data.local.ConversationSettingsImportTransferEntity
-import com.newoether.agora.data.local.ConversationSettingsTransferEntity
-import com.newoether.agora.data.local.EmbeddingEntity
-import com.newoether.agora.data.local.EmbeddingModelCount
 import com.newoether.agora.data.local.EmbeddingSearchRow
 import com.newoether.agora.data.local.EmbeddingCacheCounts
 import com.newoether.agora.data.local.HistorySearchFilter
@@ -26,7 +23,6 @@ import com.newoether.agora.data.local.SemanticIndexLedgerEntity
 import com.newoether.agora.data.local.SemanticLedgerStateRow
 import com.newoether.agora.data.local.SemanticModelSnapshot
 import com.newoether.agora.data.local.ToolRoundCommit
-import com.newoether.agora.data.local.commitSemanticEmbedding
 import com.newoether.agora.data.local.deleteSemanticModel
 import com.newoether.agora.data.local.invalidateSemanticModel
 import com.newoether.agora.data.local.semanticModelSnapshot
@@ -38,9 +34,6 @@ import com.newoether.agora.model.ChatConversation
 import com.newoether.agora.model.MessageStatus
 import com.newoether.agora.model.RunEndReason
 import com.newoether.agora.model.RunStatus
-import com.newoether.agora.model.SelectedAttachment
-import com.newoether.agora.service.MaintenanceDebtWorker
-import com.newoether.agora.util.AttachmentFiles
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.decodeFromString
@@ -51,18 +44,20 @@ class ConversationRepository(
     internal val chatDao: ChatDao,
     /** Non-null in production; null is an explicit DAO-isolated unit-test seam. */
     internal val database: ChatDatabase?,
-    internal val scheduleMaintenance: () -> Unit = { MaintenanceDebtWorker.schedule() },
+    internal val scheduleMaintenance: () -> Unit,
     internal val maintenanceDebtDao: MaintenanceDebtDao? = database?.maintenanceDebtDao(),
     internal val generationErrorFormatter: (String) -> String = { it.ifBlank { "Failed to generate" } },
     private val semanticModelSnapshotProvider: suspend () -> SemanticModelSnapshot = {
         semanticModelSnapshot("", emptyList())
     },
     internal val snapshotContext: Context? = null,
-    internal val subagentGenerationIds: kotlinx.coroutines.flow.StateFlow<Set<String>> = kotlinx.coroutines.flow.MutableStateFlow(emptySet()),
+    subagentGenerationIds: kotlinx.coroutines.flow.StateFlow<Set<String>> = kotlinx.coroutines.flow.MutableStateFlow(emptySet()),
 ) {
-    private val branchSelections = ConversationBranchSelections(chatDao)
-    // SubagentManager alone admits/removes these jobs; observers share their exact lifetime.
-    internal val subagentJobs = kotlinx.coroutines.flow.MutableStateFlow<Map<String, kotlinx.coroutines.Job>>(emptyMap())
+    internal val branchSelections = ConversationBranchSelections(chatDao)
+    internal val drafts = ConversationDraftPersistence(
+        chatDao, ::withDatabaseTransaction, ::enqueueAttachmentDebt, scheduleMaintenance,
+    )
+    internal val subagents = ConversationSubagentLifecycle(subagentGenerationIds)
 
     // ── Conversations ─────────────────────────────────────────
 
@@ -78,65 +73,6 @@ class ConversationRepository(
     internal suspend fun isHiddenBySync(id: String): Boolean =
         database?.syncHistoryDao()?.isHidden(id) == true
 
-    fun observeNewChatPersist(): Flow<NewChatPersistEntity?> =
-        chatDao.observeNewChatPersist()
-
-    suspend fun getNewChatPersist(): NewChatPersistEntity? =
-        chatDao.getNewChatPersist()
-
-    suspend fun upsertNewChatPersist(entity: NewChatPersistEntity) {
-        var scheduled = false
-        withDatabaseTransaction {
-            val previousRaw = chatDao.getNewChatPersist()?.draftAttachments
-            val previous = previousRaw.decodeSelectedAttachments()
-            val replacement = entity.draftAttachments.decodeSelectedAttachments()
-            chatDao.upsertNewChatPersist(entity)
-            scheduled = when {
-                previousRaw == null -> false
-                previous == null || (entity.draftAttachments != null && replacement == null) ->
-                    enqueueAttachmentReconcile()
-                else -> enqueueAttachmentDebt(previous.removedReclaimablePaths(replacement))
-            }
-        }
-        if (scheduled) scheduleMaintenance()
-    }
-
-    suspend fun deleteNewChatPersist(reclaimAttachments: Boolean = true): Boolean {
-        var deleted = false
-        var scheduled = false
-        withDatabaseTransaction {
-            val previousRaw = chatDao.getNewChatPersist()?.draftAttachments
-            val previous = previousRaw.decodeSelectedAttachments()
-            deleted = chatDao.deleteNewChatPersist() > 0
-            if (deleted && reclaimAttachments) {
-                scheduled = if (previousRaw != null && previous == null) {
-                    enqueueAttachmentReconcile()
-                } else {
-                    enqueueAttachmentDebt(previous.orEmpty().reclaimablePaths())
-                }
-            }
-        }
-        if (scheduled) scheduleMaintenance()
-        return deleted
-    }
-
-    suspend fun getConversationSettingsTransfer(
-        conversationId: String,
-    ): ConversationSettingsTransferEntity? =
-        chatDao.getConversationSettingsTransfer(conversationId)
-
-    suspend fun getPendingConversationSettingsTransfers(): List<ConversationSettingsTransferEntity> =
-        chatDao.getPendingConversationSettingsTransfers()
-
-    suspend fun deleteConversationSettingsTransfer(conversationId: String): Boolean =
-        chatDao.deleteConversationSettingsTransfer(conversationId) > 0
-
-    suspend fun getConversationSettingsImportTransfer(): ConversationSettingsImportTransferEntity? =
-        chatDao.getConversationSettingsImportTransfer()
-
-    suspend fun deleteConversationSettingsImportTransfer(transferId: String): Boolean =
-        chatDao.deleteConversationSettingsImportTransfer(transferId) > 0
-
     /** Executions spawned by [taskId], newest first — the task's execution log. */
     fun getExecutionsForTask(taskId: String): Flow<List<ChatConversation>> =
         chatDao.getExecutionsForTask(taskId).map { entities -> entities.map { it.toConversation() } }
@@ -147,18 +83,6 @@ class ConversationRepository(
 
     suspend fun getConversation(id: String): ChatEntity? =
         chatDao.getConversation(id)
-
-    suspend fun createConversation(title: String, systemPromptId: String? = null, modelId: String? = null): String {
-        val id = java.util.UUID.randomUUID().toString()
-        val now = System.currentTimeMillis()
-        chatDao.upsertConversation(
-            ChatEntity(
-                id = id, title = title, lastUpdated = now, dataChangedAt = now,
-                systemPromptId = systemPromptId, modelId = modelId,
-            )
-        )
-        return id
-    }
 
     suspend fun upsertConversation(entity: ChatEntity) = withSemanticTransaction(
         conversationId = entity.id,
@@ -179,17 +103,6 @@ class ConversationRepository(
         unread: Boolean,
     ): Boolean = chatDao.setConversationUnreadGeneration(id, unread) == 1
 
-    suspend fun updateConversationTitleIfUnchanged(
-        id: String,
-        expectedTitle: String,
-        newTitle: String,
-    ): Boolean = chatDao.updateConversationTitleIfUnchanged(
-        id,
-        expectedTitle,
-        newTitle,
-        System.currentTimeMillis(),
-    ) == 1
-
     suspend fun touchConversationData(conversationId: String): Boolean =
         chatDao.touchConversationData(conversationId, System.currentTimeMillis()) == 1
 
@@ -199,9 +112,8 @@ class ConversationRepository(
         conversationId, runId, pass, messageId, snapshot, System.currentTimeMillis(),
     )
 
-    var prepareConversationDeletion: suspend (String) -> Unit = {}
-
-    suspend fun deleteConversation(id: String) = deleteConversationWithChildren(id)
+    internal suspend fun deleteConversation(id: String, confirmed: ConfirmedDeletion? = null) =
+        deleteConversationWithChildren(id, confirmed)
 
     /** Direct Subagent children removed together with [parentId]. */
     suspend fun getSubagentIds(parentId: String): List<String> = chatDao.getSubagentIds(parentId)
@@ -227,7 +139,7 @@ class ConversationRepository(
         chatDao.getProviderContextTopologySnapshot(conversationId)
 
     /** Production reads use an independent pool. Null context is a DAO/in-memory test seam. */
-    suspend fun <T> withReadSnapshot(block: suspend (ChatDao) -> T): T = readSnapshot(block)
+    internal suspend fun <T> withReadSnapshot(block: suspend (ChatProviderContextDao) -> T): T = readSnapshot(block)
 
     /** Atomic read/modify/write boundary for recovery, queue ownership, and child state. */
     suspend fun <T> withProviderContextSnapshot(block: suspend () -> T): T =
@@ -235,9 +147,6 @@ class ConversationRepository(
 
     suspend fun getMessage(messageId: String): MessageEntity? =
         chatDao.getMessage(messageId)
-
-    suspend fun getLastMessageForConversation(conversationId: String): MessageEntity? =
-        chatDao.getLastMessageForConversation(conversationId)
 
     suspend fun upsertMessage(entity: MessageEntity) {
         require(entity.runId.isNotBlank()) { "Message ${entity.id} has no Run" }
@@ -341,7 +250,6 @@ class ConversationRepository(
         claimMessageDirectories(messages)
     }
 
-    internal var onSubagentWaitCommitted: (suspend (String, Map<String, String>) -> Unit)? = null
     suspend fun appendToolRoundToRun(
         messages: List<MessageEntity>,
         expectedPass: Int,
@@ -375,9 +283,6 @@ class ConversationRepository(
     )
 
     suspend fun getRun(runId: String): RunEntity? = chatDao.getRun(runId)
-
-    fun getRunsForConversation(conversationId: String): Flow<List<RunEntity>> =
-        chatDao.getRunsForConversation(conversationId)
 
     suspend fun getRunsForConversationSnapshot(conversationId: String): List<RunEntity> =
         chatDao.getRunsForConversationSnapshot(conversationId)
@@ -472,8 +377,6 @@ class ConversationRepository(
             ).also { if (it) claimMessageDirectories(listOfNotNull(chatDao.getMessage(message.id))) }
         }
 
-    var onSubagentTerminal: ((String) -> Unit)? = null
-
     /** Atomically persists a terminal model snapshot and terminalizes its Run. */
     suspend fun finishGeneration(
         message: ChatMessage,
@@ -500,7 +403,7 @@ class ConversationRepository(
             }
             committed
         }
-        if (applied) onSubagentTerminal?.invoke(conversationId)
+        if (applied) subagents.terminal(conversationId)
         return applied
     }
 
@@ -535,7 +438,7 @@ class ConversationRepository(
             committed
         }
         if (applied) {
-            onSubagentTerminal?.invoke(conversationId)
+            subagents.terminal(conversationId)
             return true
         }
         // Idempotent retry: a previous attempt may have committed but its caller was cancelled
@@ -592,43 +495,6 @@ class ConversationRepository(
     suspend fun getSearchableMessagesByIds(ids: List<String>): List<MessageEntity> =
         if (ids.isEmpty()) emptyList() else chatDao.getSearchableMessagesByIds(ids)
 
-    suspend fun isMessageSearchable(messageId: String): Boolean =
-        chatDao.isMessageSearchable(messageId)
-
-    // ── Branch Selection ──────────────────────────────────────
-
-    suspend fun saveBranchSelections(
-        conversationId: String,
-        selections: Map<String?, String>,
-    ) = branchSelections.saveBranchSelections(conversationId, selections)
-
-    suspend fun restoreBranchSelections(conversationId: String): Map<String?, String> =
-        branchSelections.restoreBranchSelections(conversationId)
-
-    suspend fun saveRunBranchSelections(
-        conversationId: String,
-        selections: Map<String?, String>,
-    ) = branchSelections.saveRunBranchSelections(conversationId, selections)
-
-    suspend fun restoreRunBranchSelections(conversationId: String): Map<String?, String> =
-        branchSelections.restoreRunBranchSelections(conversationId)
-
-    suspend fun selectRunBranch(
-        conversationId: String,
-        parentRunId: String?,
-        runId: String,
-    ) = branchSelections.selectRunBranch(conversationId, parentRunId, runId)
-
-    /** Persists Run and legacy message selection maps in the same row update. */
-    suspend fun selectRunBranch(
-        conversationId: String,
-        parentRunId: String?,
-        runId: String,
-        messageSelections: Map<String?, String>,
-    ) = branchSelections.selectRunBranch(conversationId, parentRunId, runId, messageSelections)
-
-    // ── Embeddings ────────────────────────────────────────────
-
     suspend fun getOrAdmitSemanticLedgerState(modelId: String): String =
         checkNotNull(database) { "Semantic ledger admission requires the production database" }
             .semanticIndexDao().admitModel(modelId, System.currentTimeMillis()).state
@@ -653,14 +519,6 @@ class ConversationRepository(
         scheduleMaintenance()
     }
 
-    suspend fun commitSemanticEmbedding(
-        entity: EmbeddingEntity,
-        expectedFingerprint: String,
-        updatedAt: Long = System.currentTimeMillis(),
-    ): Boolean = checkNotNull(database) {
-        "Semantic embedding commit requires the production database"
-    }.commitSemanticEmbedding(entity, expectedFingerprint, updatedAt)
-
     suspend fun findExistingMessageIds(ids: List<String>): List<String> =
         chatDao.findExistingMessageIds(ids)
 
@@ -676,15 +534,6 @@ class ConversationRepository(
         chatDao.getFilteredEmbeddingSearchPage(modelId, afterId, minimumTextLength, limit, filter)
     }
 
-    suspend fun getEmbeddingCountByModel(modelId: String): Int =
-        chatDao.getEmbeddingCountByModel(modelId)
-
-    suspend fun getEmbeddingCountsByModels(modelIds: List<String>): List<EmbeddingModelCount> =
-        chatDao.getEmbeddingCountsByModels(modelIds)
-
-    suspend fun getIndexableMessageCount(): Int =
-        chatDao.getIndexableMessageCount()
-
     suspend fun getEmbeddingCacheCounts(modelIds: List<String>): EmbeddingCacheCounts =
         chatDao.getEmbeddingCacheCounts(modelIds)
 
@@ -696,8 +545,8 @@ class ConversationRepository(
         filter: HistorySearchFilter = HistorySearchFilter.NONE,
     ): List<MessageEntity> = searchConversationMessages(chatDao, query, limit, filter)
 
-    suspend fun getAllConversationsList(): List<ChatEntity> =
-        chatDao.getAllConversationsList()
+    suspend fun visibleConversationIds(): List<String> = chatDao.visibleConversationIds()
+    suspend fun visibleConversationCount(): Int = chatDao.visibleConversationCount()
 
     suspend fun getSearchableConversation(id: String, ownerConversationId: String? = null): ChatEntity? =
         chatDao.getSearchableConversation(id, ownerConversationId)
@@ -713,52 +562,6 @@ class ConversationRepository(
         chatDao.getSearchableConversationsPageDescending(offset, limit)
     } else {
         chatDao.getSearchableConversationsPageAscending(offset, limit)
-    }
-
-    /** Persists the composer draft (text + serialized attachments) for a conversation. */
-    suspend fun updateDraft(
-        conversationId: String,
-        draftText: String,
-        draftAttachments: String?,
-        reclaimRemovedAttachments: Boolean = true,
-    ) {
-        var scheduled = false
-        withDatabaseTransaction {
-            val previousRaw = chatDao.getConversation(conversationId)?.draftAttachments
-            val previous = previousRaw.decodeSelectedAttachments()
-            val replacement = draftAttachments.decodeSelectedAttachments()
-            chatDao.updateDraft(
-                conversationId,
-                draftText,
-                draftAttachments,
-                System.currentTimeMillis(),
-            )
-            if (reclaimRemovedAttachments) {
-                scheduled = when {
-                    previousRaw == null -> false
-                    previous == null || (draftAttachments != null && replacement == null) ->
-                        enqueueAttachmentReconcile()
-                    else -> enqueueAttachmentDebt(
-                        previous.removedReclaimablePaths(replacement),
-                    )
-                }
-            }
-        }
-        if (scheduled) scheduleMaintenance()
-    }
-
-    /** Enqueues exact paths whose non-draft owner has already been settled by the caller. */
-    suspend fun deleteUnreferencedDraftAttachmentFiles(
-        attachments: List<SelectedAttachment>,
-    ) {
-        var scheduled = false
-        withDatabaseTransaction {
-            scheduled = enqueueAttachmentDebt(attachments.reclaimablePaths())
-        }
-        if (scheduled) scheduleMaintenance()
-        AttachmentFiles.deleteEmptySandboxParents(
-            attachments.filter { it.storage.reclaimWhenAbandoned },
-        )
     }
 
     internal suspend fun <T> withSemanticTransaction(
@@ -781,7 +584,7 @@ class ConversationRepository(
         }
     }
 
-    private suspend fun <T> withDatabaseTransaction(block: suspend () -> T): T =
+    internal suspend fun <T> withDatabaseTransaction(block: suspend () -> T): T =
         if (database == null) block() else database.withTransaction { block() }
 
     internal suspend fun enqueueAttachmentDebt(paths: Collection<String>): Boolean =

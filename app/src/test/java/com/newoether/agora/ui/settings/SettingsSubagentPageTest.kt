@@ -41,8 +41,8 @@ import androidx.compose.ui.unit.dp
 import com.newoether.agora.R
 import com.newoether.agora.data.CustomProviderConfig
 import com.newoether.agora.data.DEFAULT_SIDEBAR_WIDTH_DP
-import com.newoether.agora.data.repository.SettingsRepository
-import com.newoether.agora.viewmodel.ChatViewModel
+import com.newoether.agora.data.repository.AppearanceSettings
+import com.newoether.agora.data.repository.FontScaleSettings
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,7 +83,9 @@ class SettingsSubagentPageTest {
     private var expectedPrimary = Color.Unspecified
     private var backs = 0
     private var appearanceReference by mutableStateOf(false)
-    private var appearanceViewModel: ChatViewModel? = null
+    private val appearance = mockk<AppearanceSettings>(relaxed = true)
+    private val fontScales = mockk<FontScaleSettings>(relaxed = true)
+    private val documentation = MutableStateFlow(false)
 
     @Composable
     private fun Host(content: @Composable () -> Unit) {
@@ -124,27 +126,31 @@ class SettingsSubagentPageTest {
     private fun Content() {
         SettingsSubagentContent(
             subagentToolsEnabled = enabled,
-            subagentEnabledModels = configured,
-            subagentRecommendedModel = recommended,
-            enabledModels = globalModels,
-            modelAliases = mapOf(alpha to "Alpha", beta to "Beta", gamma to "Gamma"),
-            customProviders = emptyList<CustomProviderConfig>(),
+            models = SubagentModelSelection(
+                subagentEnabledModels = configured,
+                subagentRecommendedModel = recommended,
+                onAddModels = {
+                    additions += it
+                    configured = configured.orEmpty() + it
+                },
+                onRemoveModel = {
+                    removals += it
+                    configured = configured.orEmpty() - it
+                    if (recommended == it) recommended = null
+                },
+                onRecommendedModelChange = {
+                    recommendations += it
+                    recommended = it
+                },
+            ),
+            catalog = ModelCatalog(
+                enabledModels = globalModels,
+                modelAliases = mapOf(alpha to "Alpha", beta to "Beta", gamma to "Gamma"),
+                customProviders = emptyList<CustomProviderConfig>(),
+            ),
             onSubagentToolsEnabledChange = {
                 enableChanges += it
                 enabled = it
-            },
-            onAddModels = {
-                additions += it
-                configured = configured.orEmpty() + it
-            },
-            onRemoveModel = {
-                removals += it
-                configured = configured.orEmpty() - it
-                if (recommended == it) recommended = null
-            },
-            onRecommendedModelChange = {
-                recommendations += it
-                recommended = it
             },
             onBack = { backs++ },
             capsuleDisplayMode = capsuleMode,
@@ -245,33 +251,28 @@ class SettingsSubagentPageTest {
     @Test
     fun capsuleDisplayPopupMatchesTheProductionAppearanceTrailingAnchor() {
         enabled = false
-        val settings = mockk<SettingsRepository>(relaxed = true)
-        val viewModel = mockk<ChatViewModel>(relaxed = true)
-        every { viewModel.settings } returns settings
-        every { settings.themeMode } returns MutableStateFlow("LIGHT")
-        every { settings.amoledEnabled } returns MutableStateFlow(false)
-        every { settings.colorScheme } returns MutableStateFlow("FOREST")
-        every { settings.schemeStyle } returns MutableStateFlow("TONAL_SPOT")
-        every { settings.dynamicColor } returns MutableStateFlow(false)
-        every { settings.blurEffectsEnabled } returns MutableStateFlow(false)
-        every { settings.reduceMotion } returns MutableStateFlow(true)
-        every { settings.stickToBottom } returns MutableStateFlow(true)
-        every { settings.sidebarWidthDp } returns MutableStateFlow(DEFAULT_SIDEBAR_WIDTH_DP)
-        every { settings.messageNavigation } returns MutableStateFlow(true)
-        every { settings.parseInlineDollarMath } returns MutableStateFlow(false)
-        every { settings.autoWrapCodeBlocks } returns MutableStateFlow(false)
-        every { settings.codeBlockFontSizeSp } returns MutableStateFlow(14)
-        every { settings.fontScales.uiFontScalePercent } returns MutableStateFlow(100)
-        every { settings.fontScales.chatFontScalePercent } returns MutableStateFlow(100)
-        every { settings.hapticsEnabled } returns MutableStateFlow(false)
-        every { settings.toolCallDisplayMode } returns MutableStateFlow("expanded")
-        every { settings.thinkingSegmentDisplayMode } returns MutableStateFlow("card")
-        every { settings.autoExpandActiveGroup } returns MutableStateFlow(false)
-        every { settings.fontPreference } returns MutableStateFlow("default")
-        every { settings.customFontPath } returns MutableStateFlow("")
-        every { settings.customFontName } returns MutableStateFlow("")
-        every { settings.showDocumentationFab } returns MutableStateFlow(false)
-        appearanceViewModel = viewModel
+        every { appearance.themeMode.state } returns MutableStateFlow("LIGHT")
+        every { appearance.amoledEnabled.state } returns MutableStateFlow(false)
+        every { appearance.colorScheme.state } returns MutableStateFlow("FOREST")
+        every { appearance.schemeStyle.state } returns MutableStateFlow("TONAL_SPOT")
+        every { appearance.dynamicColor.state } returns MutableStateFlow(false)
+        every { appearance.blurEffectsEnabled.state } returns MutableStateFlow(false)
+        every { appearance.reduceMotion.state } returns MutableStateFlow(true)
+        every { appearance.stickToBottom.state } returns MutableStateFlow(true)
+        every { appearance.sidebarWidthDp.state } returns MutableStateFlow(DEFAULT_SIDEBAR_WIDTH_DP)
+        every { appearance.messageNavigation.state } returns MutableStateFlow(true)
+        every { appearance.parseInlineDollarMath.state } returns MutableStateFlow(false)
+        every { appearance.autoWrapCodeBlocks.state } returns MutableStateFlow(false)
+        every { fontScales.codeBlockFontSizeSp } returns MutableStateFlow(14)
+        every { fontScales.uiFontScalePercent } returns MutableStateFlow(100)
+        every { fontScales.chatFontScalePercent } returns MutableStateFlow(100)
+        every { appearance.hapticsEnabled.state } returns MutableStateFlow(false)
+        every { appearance.toolCallDisplayMode.state } returns MutableStateFlow("expanded")
+        every { appearance.thinkingSegmentDisplayMode.state } returns MutableStateFlow("card")
+        every { appearance.autoExpandActiveGroup.state } returns MutableStateFlow(false)
+        every { appearance.fontPreference.state } returns MutableStateFlow("default")
+        every { appearance.customFontPath.state } returns MutableStateFlow("")
+        every { appearance.customFontName.state } returns MutableStateFlow("")
         show()
         compose.onNodeWithTag("subagent-capsule-display").performScrollTo().performClick()
         val choice = compose.onNode(
@@ -332,7 +333,7 @@ class SettingsSubagentPageTest {
 
     private fun show() = compose.setContent {
         Host {
-            if (appearanceReference) SettingsAppearancePage(checkNotNull(appearanceViewModel), {})
+            if (appearanceReference) SettingsAppearancePage(appearance, fontScales, documentation) {}
             else Content()
         }
     }

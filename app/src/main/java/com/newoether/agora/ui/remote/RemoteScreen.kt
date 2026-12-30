@@ -1,6 +1,10 @@
 package com.newoether.agora.ui.remote
 
+import android.content.Context
 import androidx.activity.compose.BackHandler
+import com.newoether.agora.util.appLocaleFor
+import com.newoether.agora.util.appLanguageResources
+import java.util.Locale
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.togetherWith
@@ -48,7 +52,7 @@ import com.newoether.agora.SettingsOverlayHost
 import com.newoether.agora.data.repository.SettingsRepository
 import com.newoether.agora.remote.FiloPairingCode
 import com.newoether.agora.remote.remoteDeviceName
-import com.newoether.agora.remote.displayTitle
+import com.newoether.agora.remote.catalogDisplayTitle
 import com.newoether.agora.remote.displayDirectory
 import com.newoether.agora.remote.RemoteState
 import com.newoether.agora.remote.RemoteViewModel
@@ -153,7 +157,7 @@ internal fun RemoteOverlay(
 
 @Composable
 internal fun rememberRemoteHaptics(settings: SettingsRepository, presented: Boolean): AgoraHaptics {
-    val preference by settings.hapticsEnabled.collectAsState()
+    val preference by settings.appearance.hapticsEnabled.state.collectAsState()
     val enabled = preference && presented
     val haptics = rememberAgoraHaptics(enabled)
     // Changing the provided instance also disposes any active answer texture immediately.
@@ -191,215 +195,7 @@ internal fun RemoteScreen(vm: RemoteViewModel, settings: SettingsRepository, act
         when {
             page.third != null -> RemoteAddDevice(displayed, vm, active && current, back) { forward = false; focus.clearFocus() }
             page.second != null -> RemoteConversation(displayed, vm, settings, active && current, back, onMediaClick, onSnackbarOffsetChanged)
-            page.first != null -> {
-                var showUsage by remember(displayed.deviceId, displayed.confirmationPath) { mutableStateOf(false) }
-                if (showUsage && current && active) RemoteUsageSheet(vm, remoteSourceName(displayed.selectedAdapter)) { showUsage = false }
-                lateinit var listState: androidx.compose.foundation.lazy.LazyListState
-                key(displayed.deviceId, displayed.confirmationPath) {
-                    CompositionLocalProvider(
-                        LocalSettingsScrollPath provides listOf("remote-catalog", displayed.deviceId, displayed.confirmationPath),
-                        LocalSettingsScrollRetentionActive provides (current && active),
-                    ) { listState = rememberSettingsLazyListState() }
-                }
-                val visibleRows = remember { mutableStateMapOf<String, Boolean>() }
-                val roots = remember(displayed.sessions, displayed.otherTerminals, displayed.selectedAdapter, displayed.devices) {
-                    displayed.catalogSessions().catalogRoots()
-                }
-                // Remember the previous catalog size so a cold tab can sketch the same number of skeleton rows.
-                var lastSessionRowCount by remember(displayed.deviceId) { mutableStateOf(0) }
-                SideEffect { if (roots.isNotEmpty()) lastSessionRowCount = roots.size }
-                LaunchedEffect(current, active, displayed.deviceId, displayed.sessions) {
-                    if (!current || !active) return@LaunchedEffect
-                    snapshotFlow { roots.map { it.id }.filter { visibleRows[it] == true } }
-                        .collect { vm.observeSessions(page.first!!, it) }
-                }
-                LaunchedEffect(current, active, displayed.sessionCursor, displayed.loading, displayed.loadingMore, displayed.error) {
-                    if (!current || !active || displayed.sessionCursor == null ||
-                        displayed.loading || displayed.loadingMore || displayed.error) return@LaunchedEffect
-                    snapshotFlow {
-                        roots.isEmpty() ||
-                            listState.layoutInfo.visibleItemsInfo.any { it.key == "sessions" } && !listState.canScrollForward
-                    }.collect { atBottom -> if (atBottom) vm.loadMore() }
-                }
-                // The pull indicator belongs to a user pull only; background polling keeps the bottom bar.
-                var pulled by remember(displayed.deviceId) { mutableStateOf(false) }
-                LaunchedEffect(pulled, displayed.loading) { if (pulled && !displayed.loading) pulled = false }
-                CollapsingSettingsLazyScaffold(
-                    listState = listState,
-                    contentBottomPadding = 104.dp,
-                    refreshing = pulled && displayed.loading,
-                    // Always present so admission changes never rebuild the list (and its open menus).
-                    onRefresh = { if (current && active && !displayed.controlling) { pulled = true; vm.refreshNow() } },
-                    title = displayed.devices.firstOrNull { it.id == displayed.deviceId }?.name
-                        ?.ifBlank { null } ?: stringResource(R.string.remote_device), onBack = back,
-                    actions = {
-                        if (displayed.capabilities.usage) IconButton(onClick = { showUsage = true }, enabled = current && active) {
-                            Icon(Icons.Rounded.DataUsage, stringResource(R.string.remote_usage))
-                        }
-                    },
-                    floatingActionButton = {
-                        if (displayed.canCreate) Box(
-                            Modifier.fillMaxWidth().padding(end = 24.dp, bottom = 8.dp), contentAlignment = Alignment.BottomEnd,
-                        ) {
-                            FloatingActionButton(
-                                modifier = Modifier.size(64.dp), shape = CircleShape,
-                                onClick = {
-                                    if (current && active && !displayed.controlling) {
-                                        forward = true
-                                        vm.newSession()
-                                    }
-                                },
-                            ) { Icon(Icons.Rounded.Add, stringResource(R.string.new_chat), Modifier.size(32.dp)) }
-                        }
-                    },
-                ) {
-                    item(key = "agents") {
-                        val sources = displayed.devices.firstOrNull { it.id == displayed.deviceId }?.let {
-                            if (it.multiAdapter) it.adapters else listOf(displayed.selectedAdapter)
-                        }.orEmpty()
-                        if (displayed.selectedAdapter.legacy) RemoteAgentChipRow(displayed.selectedAdapter.status)
-                        else RemoteAgentChipRow(sources, displayed.selectedAdapter.id, vm::selectAdapter,
-                            enabled = current && active)
-                    }
-                    item(key = "sessions") {
-                        val frame = RemoteSessionListFrame(displayed.selectedAdapter.id, roots,
-                            displayed.loading || (roots.isEmpty() && displayed.sessionCursor != null && !displayed.error))
-                        // Source switches and loading/empty/list changes cross-fade; edits within one list do not.
-                        AnimatedContent(frame, label = "remoteSessionList",
-                            transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(200)) using null },
-                            contentKey = { it.adapterId to it.phase }) { shown ->
-                        SettingsGroup(
-                            title = stringResource(R.string.remote_sessions),
-                            items = buildList {
-                                if (shown.sessions.isEmpty() && shown.loading) {
-                                    // Skeleton rows with real-row geometry; data swaps in without a height jump.
-                                    repeat(remoteSessionSkeletonCount(lastSessionRowCount)) { index ->
-                                        add { RemoteSessionSkeletonRow(index) }
-                                    }
-                                } else if (shown.sessions.isEmpty()) add {
-                                    SettingsItem(
-                                        modifier = Modifier.heightIn(min = 64.dp),
-                                        headlineContent = {
-                                            Text(stringResource(R.string.remote_empty),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        },
-                                        supportingContent = {
-                                            Text(stringResource(R.string.remote_empty_hint),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
-                                        },
-                                        leadingContent = {
-                                            Icon(Icons.Rounded.Devices, null,
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
-                                        },
-                                    )
-                                }
-                                for (session in shown.sessions) {
-                                    val listing = displayed.forCatalogRow(session) ?: continue
-                                    add {
-                                        key(displayed.confirmationPath, session.terminalRoute, session.id) {
-                                            var action by remember { mutableStateOf<String?>(null) }
-                                            val actionsEnabled = current && active && !displayed.controlling
-                                            val capabilities = listing.capabilitiesFor(session)
-                                            val archived = session.status == "archived"
-                                            val directory = session.displayDirectory().takeIf { it.isNotBlank() }
-                                            var showMenu by remember(archived, capabilities.rename, capabilities.archive) {
-                                                mutableStateOf(false)
-                                            }
-                                            LaunchedEffect(archived, capabilities.rename, capabilities.archive) {
-                                                if ((action == "rename" && !capabilities.rename) ||
-                                                    (action == "archive" && (archived || !capabilities.archive))) action = null
-                                            }
-                                            DisposableEffect(session.id) { onDispose { visibleRows.remove(session.id) } }
-                                            SettingsItem(
-                                                modifier = Modifier.testTag("remote-session-row").onGloballyPositioned { coordinates ->
-                                                    val bounds = coordinates.boundsInWindow()
-                                                    val shown = bounds.width > 0 && bounds.height > 0
-                                                    if (shown) visibleRows[session.id] = true else visibleRows.remove(session.id)
-                                                }.clickable(enabled = current) {
-                                                    forward = true; focus.clearFocus(); vm.selectSession(session)
-                                                },
-                                                headlineContent = { Text(session.displayTitle(stringResource(R.string.new_chat)), maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                                                supportingContent = if (directory == null) null else {
-                                                    { Text(directory, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                                                },
-                                                leadingContent = { Icon(Icons.Rounded.ChatBubbleOutline, null) },
-                                                trailingContent = {
-                                                    // Fixed-height action area: rows keep one height with or without a menu button.
-                                                    Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                        if (listing.sessionStatuses[listing.sessionKey(session.id)]?.requestId != null)
-                                                            Text("?", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-                                                        else RemoteSessionIndicator(resolveDrawerConversationIndicator(
-                                                            isGenerating = listing.sessionStatuses[listing.sessionKey(session.id)]?.status == "active",
-                                                            isSelected = false,
-                                                            hasUnreadGeneration = listing.hasUnreadGeneration(session.id),
-                                                        ))
-                                                        Box {
-                                                            IconButton(onClick = { showMenu = true }, enabled = current && active) {
-                                                                Icon(Icons.Rounded.MoreVert, stringResource(R.string.more))
-                                                            }
-                                                            AgoraDropdownMenu(
-                                                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                                                tonalElevation = 16.dp,
-                                                                expanded = showMenu, onDismissRequest = { showMenu = false },
-                                                            ) {
-                                                                AgoraDropdownMenuItem(
-                                                                    text = { Text(stringResource(R.string.info)) },
-                                                                    leadingIcon = { Icon(Icons.Rounded.Info, null) },
-                                                                    onClick = { showMenu = false; action = "info" },
-                                                                )
-                                                                if (capabilities.rename) AgoraDropdownMenuItem(
-                                                                    text = { Text(stringResource(R.string.rename)) },
-                                                                    leadingIcon = { Icon(Icons.Rounded.Edit, null) },
-                                                                    enabled = actionsEnabled,
-                                                                    onClick = { showMenu = false; action = "rename" },
-                                                                )
-                                                                if (capabilities.archive && archived && capabilities.controlsFor(displayed.selectedAdapter.id).restore) {
-                                                                    AgoraDropdownMenuItem(
-                                                                        text = { Text(stringResource(R.string.remote_unarchive)) },
-                                                                        leadingIcon = { Icon(Icons.Rounded.Unarchive, null) },
-                                                                        enabled = actionsEnabled,
-                                                                        onClick = { showMenu = false; vm.archiveSession(session.id, restore = true) },
-                                                                    )
-                                                                }
-                                                                if (capabilities.archive && !archived) AgoraDropdownMenuItem(
-                                                                    text = { Text(stringResource(R.string.remote_archive), color = MaterialTheme.colorScheme.error) },
-                                                                    leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = MaterialTheme.colorScheme.error) },
-                                                                    enabled = actionsEnabled,
-                                                                    onClick = { showMenu = false; action = "archive" },
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                },
-                                            )
-                                            if (action == "info") RemoteSessionInfoDialog(session) { action = null }
-                                            if (action == "rename") ChatRenameDialog(
-                                                initialName = session.title,
-                                                initialDisplayName = session.displayTitle(stringResource(R.string.new_chat)),
-                                                onSave = {
-                                                    if (session.terminalRoute != null) vm.renameTerminal(session, it)
-                                                    else vm.renameSession(session.id, it)
-                                                    action = null
-                                                },
-                                                onDismiss = { action = null },
-                                            )
-                                            if (action == "archive") ChatDeleteConfirmDialog(
-                                                phase = ChatDeleteDialogPhase.CONFIRM,
-                                                title = stringResource(R.string.remote_archive_title),
-                                                message = stringResource(R.string.remote_archive_message, remoteSourceName(displayed.selectedAdapter)),
-                                                confirmLabel = stringResource(R.string.remote_archive),
-                                                onConfirm = { vm.archiveSession(session.id); action = null },
-                                                onDismiss = { action = null },
-                                            )
-                                        }
-                                    }
-                                }
-                            },
-                        )
-                        }
-                    }
-                }
-            }
+            page.first != null -> RemoteCatalog(displayed, vm, current, active, back) { forward = true }
             else -> RemoteDevices(displayed, vm, back) { forward = true }
         }
     }
@@ -421,11 +217,11 @@ internal fun RemoteScreen(vm: RemoteViewModel, settings: SettingsRepository, act
 }
 
 @Composable
-private fun RemoteSessionInfoDialog(session: RemoteSession, dismiss: () -> Unit) {
+private fun RemoteSessionInfoDialog(session: RemoteSession, title: String, dismiss: () -> Unit) {
     InfoDialog(
         title = stringResource(R.string.info),
         lines = buildList {
-            add(session.displayTitle(stringResource(R.string.new_chat)))
+            add(title)
             session.displayDirectory().takeIf { it.isNotBlank() }?.let { add(it) }
         },
         onDismiss = dismiss,
@@ -433,13 +229,36 @@ private fun RemoteSessionInfoDialog(session: RemoteSession, dismiss: () -> Unit)
     )
 }
 
+/** A remote owner may use a different language. Read only installed app translations. */
+internal fun Context.newChatLabels(): Set<String> {
+    val codes = assets.locales.mapNotNullTo(linkedSetOf()) { tag ->
+        val locale = Locale.forLanguageTag(tag.replace('_', '-'))
+        when {
+            locale.language == "zh" && (locale.script == "Hant" || locale.country in setOf("TW", "HK", "MO")) -> "zh-Hant"
+            appLocaleFor(locale.toLanguageTag()) != null -> locale.toLanguageTag()
+            appLocaleFor(locale.language) != null -> locale.language
+            else -> null
+        }
+    }
+    return codes.mapTo(hashSetOf()) { appLanguageResources(it).getString(R.string.new_chat) }
+}
+
 /** One rendered session list; the fading-out frame keeps its own source's rows. */
 private data class RemoteSessionListFrame(
-    val adapterId: String,
+    val deviceId: String?,
+    val source: String?,
     val sessions: List<RemoteSession>,
     val loading: Boolean,
 ) {
     val phase: Int get() = when { sessions.isNotEmpty() -> 2; loading -> 1; else -> 0 }
+
+    /** Callbacks may already be queued when state changes, before the next composition. */
+    fun contains(state: RemoteState, row: RemoteSession, labels: Set<String>): Boolean {
+        if (state.deviceId != deviceId || state.confirmationPath != source || state.session != null) return false
+        return state.catalogSessions(labels).any {
+            it.id == row.id && it.terminalRoute == row.terminalRoute && it.access == row.access && it.title == row.title
+        }
+    }
 }
 
 /**
@@ -564,7 +383,7 @@ private fun RemoteDevices(state: RemoteState, vm: RemoteViewModel, onBack: () ->
                 add {
                     SettingsAddItem(label = stringResource(R.string.remote_add_device),
                         enabled = enabled,
-                        onClick = { onForward(); vm.addDevice() })
+                        onClick = { onForward(); vm.editDevice(null) })
                 }
             },
         )
@@ -657,5 +476,257 @@ internal fun RemoteAddDevice(state: RemoteState, vm: RemoteViewModel, active: Bo
         }
     }
         }
+    }
+}
+
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun RemoteCatalog(
+    displayed: RemoteState, vm: RemoteViewModel, current: Boolean, active: Boolean,
+    back: () -> Unit, navigate: () -> Unit,
+) {
+    var showUsage by remember(displayed.deviceId, displayed.confirmationPath) { mutableStateOf(false) }
+    if (showUsage && current && active) RemoteUsageSheet(vm, remoteSourceName(displayed.selectedAdapter)) { showUsage = false }
+    lateinit var listState: androidx.compose.foundation.lazy.LazyListState
+    key(displayed.deviceId, displayed.confirmationPath) {
+        CompositionLocalProvider(
+            LocalSettingsScrollPath provides listOf("remote-catalog", displayed.deviceId, displayed.confirmationPath),
+            LocalSettingsScrollRetentionActive provides (current && active),
+        ) { listState = rememberSettingsLazyListState() }
+    }
+    val visibleRows = remember(displayed.deviceId, displayed.confirmationPath) { mutableStateMapOf<String, Boolean>() }
+    val context = LocalContext.current
+    val currentLabel = stringResource(R.string.new_chat)
+    val labels = remember(context, currentLabel) { context.newChatLabels() + currentLabel }
+    val roots = remember(displayed.sessions, displayed.otherTerminals, displayed.selectedAdapter, displayed.devices, labels) {
+        displayed.catalogSessions(labels)
+    }
+    // Remember the previous catalog size so a cold tab can sketch the same number of skeleton rows.
+    var lastSessionRowCount by remember(displayed.deviceId) { mutableStateOf(0) }
+    SideEffect { if (roots.isNotEmpty()) lastSessionRowCount = roots.size }
+    LaunchedEffect(current, active, displayed.deviceId, displayed.confirmationPath, roots) {
+        if (!current || !active) return@LaunchedEffect
+        snapshotFlow { roots.map { it.id }.filter { visibleRows[it] == true } }
+            .collect { vm.observeSessions(displayed.deviceId ?: return@collect, it, displayed.confirmationPath) }
+    }
+    LaunchedEffect(
+        current, active, listState, roots.isEmpty(), displayed.sessionCursor,
+        displayed.loading, displayed.loadingMore, displayed.error,
+    ) {
+        if (!current || !active || displayed.sessionCursor == null ||
+            displayed.loading || displayed.loadingMore || displayed.error) return@LaunchedEffect
+        snapshotFlow {
+            roots.isEmpty() ||
+                listState.layoutInfo.visibleItemsInfo.any { it.key == "sessions" } && !listState.canScrollForward
+        }.collect { atBottom -> if (atBottom) vm.loadMore() }
+    }
+    // The pull indicator belongs to a user pull only; background polling keeps the bottom bar.
+    var pulled by remember(displayed.deviceId) { mutableStateOf(false) }
+    LaunchedEffect(pulled, displayed.loading) { if (pulled && !displayed.loading) pulled = false }
+    CollapsingSettingsLazyScaffold(
+        listState = listState,
+        contentBottomPadding = 104.dp,
+        refreshing = pulled && displayed.loading,
+        // Always present so admission changes never rebuild the list (and its open menus).
+        onRefresh = { if (current && active && !displayed.controlling) { pulled = true; vm.refreshNow() } },
+        title = displayed.devices.firstOrNull { it.id == displayed.deviceId }?.name
+            ?.ifBlank { null } ?: stringResource(R.string.remote_device), onBack = back,
+        actions = {
+            if (displayed.capabilities.usage) IconButton(onClick = { showUsage = true }, enabled = current && active) {
+                Icon(Icons.Rounded.DataUsage, stringResource(R.string.remote_usage))
+            }
+        },
+        floatingActionButton = {
+            if (displayed.canCreate) Box(
+                Modifier.fillMaxWidth().padding(end = 24.dp, bottom = 8.dp), contentAlignment = Alignment.BottomEnd,
+            ) {
+                FloatingActionButton(
+                    modifier = Modifier.size(64.dp), shape = CircleShape,
+                    onClick = {
+                        if (current && active && !displayed.controlling) {
+                            navigate()
+                            vm.newSession()
+                        }
+                    },
+                ) { Icon(Icons.Rounded.Add, stringResource(R.string.new_chat), Modifier.size(32.dp)) }
+            }
+        },
+    ) {
+        item(key = "agents") {
+            val sources = displayed.devices.firstOrNull { it.id == displayed.deviceId }?.let {
+                if (it.multiAdapter) it.adapters else listOf(displayed.selectedAdapter)
+            }.orEmpty()
+            if (displayed.selectedAdapter.legacy) RemoteAgentChipRow(displayed.selectedAdapter.status)
+            else RemoteAgentChipRow(sources, displayed.selectedAdapter.id, vm::selectAdapter,
+                enabled = current && active)
+        }
+        item(key = "sessions") {
+            RemoteCatalogRows(displayed, vm, current && active, roots, labels, visibleRows, lastSessionRowCount, navigate)
+        }
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun RemoteCatalogRows(
+    displayed: RemoteState, vm: RemoteViewModel, enabled: Boolean, roots: List<RemoteSession>,
+    labels: Set<String>, visibleRows: MutableMap<String, Boolean>, lastSessionRowCount: Int, navigate: () -> Unit,
+) {
+    val focus = LocalFocusManager.current
+    val currentLabel = stringResource(R.string.new_chat)
+    val frame = RemoteSessionListFrame(displayed.deviceId, displayed.confirmationPath, roots,
+        displayed.loading || (roots.isEmpty() && displayed.sessionCursor != null && !displayed.error))
+    // Source switches and loading/empty/list changes cross-fade; edits within one list do not.
+    AnimatedContent(frame, label = "remoteSessionList",
+        transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(200)) using null },
+            contentKey = { it.source to it.phase }) { shown ->
+        val ownsViewport = shown.source == frame.source && shown.phase == frame.phase
+        val receivesInput = enabled && ownsViewport
+        SettingsGroup(
+            title = stringResource(R.string.remote_sessions),
+            items = buildList {
+                if (shown.sessions.isEmpty() && shown.loading) {
+                    // Skeleton rows with real-row geometry; data swaps in without a height jump.
+                    repeat(remoteSessionSkeletonCount(lastSessionRowCount)) { index ->
+                        add { RemoteSessionSkeletonRow(index) }
+                    }
+                } else if (shown.sessions.isEmpty()) add {
+                    SettingsItem(
+                        modifier = Modifier.heightIn(min = 64.dp),
+                        headlineContent = {
+                            Text(stringResource(R.string.remote_empty),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        },
+                        supportingContent = {
+                            Text(stringResource(R.string.remote_empty_hint),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
+                        },
+                        leadingContent = {
+                            Icon(Icons.Rounded.Devices, null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f))
+                        },
+                    )
+                }
+                for (session in shown.sessions) {
+                    val listing = displayed.forCatalogRow(session) ?: continue
+                    add {
+                        key(shown.source, session.terminalRoute, session.id, session.access?.binding) {
+                            var action by remember { mutableStateOf<String?>(null) }
+                            val actionsEnabled = receivesInput && !displayed.controlling
+                            fun acceptsInput() = receivesInput && shown.contains(vm.state.value, session, labels)
+                            val capabilities = listing.capabilitiesFor(session)
+                            val archived = session.status == "archived"
+                            val title = remember(session.id, session.title, currentLabel, labels) {
+                                session.catalogDisplayTitle(currentLabel, labels)
+                            }
+                            val directory = session.displayDirectory().takeIf { it.isNotBlank() }
+                            var showMenu by remember(archived, capabilities.rename, capabilities.archive) {
+                                mutableStateOf(false)
+                            }
+                            LaunchedEffect(archived, capabilities.rename, capabilities.archive) {
+                                if ((action == "rename" && !capabilities.rename) ||
+                                    (action == "archive" && (archived || !capabilities.archive))) action = null
+                            }
+                            DisposableEffect(session.id, ownsViewport, displayed.deviceId, displayed.confirmationPath) {
+                                onDispose { if (ownsViewport) visibleRows.remove(session.id) }
+                            }
+                            SettingsItem(
+                                modifier = Modifier.testTag("remote-session-row").onGloballyPositioned { coordinates ->
+                                    if (!ownsViewport) return@onGloballyPositioned
+                                    val bounds = coordinates.boundsInWindow()
+                                    val shown = bounds.width > 0 && bounds.height > 0
+                                    if (shown) visibleRows[session.id] = true else visibleRows.remove(session.id)
+                                }.clickable(enabled = receivesInput) {
+                                    if (acceptsInput()) {
+                                        navigate(); focus.clearFocus(); vm.selectSession(session)
+                                    }
+                                },
+                                headlineContent = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                                supportingContent = if (directory == null) null else {
+                                    { Text(directory, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                },
+                                leadingContent = { Icon(Icons.Rounded.ChatBubbleOutline, null) },
+                                trailingContent = {
+                                    // Fixed-height action area: rows keep one height with or without a menu button.
+                                    Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        if (listing.sessionStatuses[listing.sessionKey(session.id)]?.requestId != null)
+                                            Text("?", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                                        else RemoteSessionIndicator(resolveDrawerConversationIndicator(
+                                            isGenerating = listing.sessionStatuses[listing.sessionKey(session.id)]?.status == "active",
+                                            isSelected = false,
+                                            hasUnreadGeneration = listing.hasUnreadGeneration(session.id),
+                                        ))
+                                        Box {
+                                            IconButton(onClick = { if (acceptsInput()) showMenu = true }, enabled = receivesInput) {
+                                                Icon(Icons.Rounded.MoreVert, stringResource(R.string.more))
+                                            }
+                                            AgoraDropdownMenu(
+                                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                                tonalElevation = 16.dp,
+                                                expanded = receivesInput && showMenu, onDismissRequest = { showMenu = false },
+                                            ) {
+                                                AgoraDropdownMenuItem(
+                                                    text = { Text(stringResource(R.string.info)) },
+                                                    leadingIcon = { Icon(Icons.Rounded.Info, null) },
+                                                    onClick = { showMenu = false; action = "info" },
+                                                )
+                                                if (capabilities.rename) AgoraDropdownMenuItem(
+                                                    text = { Text(stringResource(R.string.rename)) },
+                                                    leadingIcon = { Icon(Icons.Rounded.Edit, null) },
+                                                    enabled = actionsEnabled,
+                                                    onClick = { showMenu = false; action = "rename" },
+                                                )
+                                                if (capabilities.archive && archived && capabilities.controlsFor(displayed.selectedAdapter.id).restore) {
+                                                    AgoraDropdownMenuItem(
+                                                        text = { Text(stringResource(R.string.remote_unarchive)) },
+                                                        leadingIcon = { Icon(Icons.Rounded.Unarchive, null) },
+                                                        enabled = actionsEnabled,
+                                                        onClick = {
+                                                            showMenu = false
+                                                            if (acceptsInput()) vm.archiveSession(session.id, restore = true)
+                                                        },
+                                                    )
+                                                }
+                                                if (capabilities.archive && !archived) AgoraDropdownMenuItem(
+                                                    text = { Text(stringResource(R.string.remote_archive), color = MaterialTheme.colorScheme.error) },
+                                                    leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                                                    enabled = actionsEnabled,
+                                                    onClick = { showMenu = false; action = "archive" },
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                            if (receivesInput && action == "info") RemoteSessionInfoDialog(session, title) { action = null }
+                            if (receivesInput && action == "rename") ChatRenameDialog(
+                                initialName = session.title,
+                                initialDisplayName = title,
+                                onSave = {
+                                    if (acceptsInput()) {
+                                        if (session.terminalRoute != null) vm.renameTerminal(session, it)
+                                        else vm.renameSession(session.id, it)
+                                    }
+                                    action = null
+                                },
+                                onDismiss = { action = null },
+                            )
+                            if (receivesInput && action == "archive") ChatDeleteConfirmDialog(
+                                phase = ChatDeleteDialogPhase.CONFIRM,
+                                title = stringResource(R.string.remote_archive_title),
+                                message = stringResource(R.string.remote_archive_message, remoteSourceName(displayed.selectedAdapter)),
+                                confirmLabel = stringResource(R.string.remote_archive),
+                                onConfirm = {
+                                    if (acceptsInput()) vm.archiveSession(session.id)
+                                    action = null
+                                },
+                                onDismiss = { action = null },
+                            )
+                        }
+                    }
+                }
+            },
+        )
     }
 }

@@ -1,5 +1,7 @@
 package com.newoether.agora.viewmodel
 
+import com.newoether.agora.model.selectedMessageBranch
+import com.newoether.agora.data.repository.decodeStoredSelections
 import android.content.Context
 import com.newoether.agora.api.util.projectGenerationStatusesForApi
 import com.newoether.agora.data.local.MessageContextTopology
@@ -11,7 +13,6 @@ import com.newoether.agora.model.MessageStatus
 import com.newoether.agora.util.Constants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 
 internal data class DurableSelectedContextRequest(
     val conversationId: String,
@@ -154,17 +155,12 @@ private object ProviderContextTopologyPlanner {
     private fun selectedVisiblePath(
         snapshot: ProviderContextTopologySnapshot,
     ): List<MessageContextTopology> {
-        val selections = decodeSelections(snapshot.selectedBranchesJson)
+        val selections = decodeStoredSelections(snapshot.selectedBranchesJson)
         return try {
-            resolveSelectedPath(
-                allMessages = snapshot.messages,
-                streamingMessage = null,
-                selectedChildren = selections,
-                idOf = MessageContextTopology::id,
-                parentIdOf = MessageContextTopology::parentId,
-                timestampOf = MessageContextTopology::timestamp,
-                isSynthetic = { it.isProtocolRow() },
-            )
+            checkNotNull(selectedMessageBranch(
+                snapshot.messages, selections, compareBy(MessageContextTopology::timestamp),
+                MessageContextTopology::id, MessageContextTopology::parentId,
+            )) { "Selected message path contains a cycle" }.filterNot { it.isSynthetic() }
         } catch (error: IllegalStateException) {
             throw DurableContextLoadException(
                 "Selected Provider context contains a cycle",
@@ -193,16 +189,4 @@ private object ProviderContextTopologyPlanner {
         }
         return path.toList()
     }
-
-    private fun decodeSelections(raw: String?): Map<String?, String> {
-        if (raw.isNullOrBlank()) return emptyMap()
-        return runCatching {
-            Json.decodeFromString<Map<String, String>>(raw)
-                .mapKeys { (key, _) -> key.takeUnless { it == "null" } }
-        }.getOrDefault(emptyMap())
-    }
-
-    private fun MessageContextTopology.isProtocolRow(): Boolean =
-        id.startsWith(Constants.TOOL_MSG_PREFIX) ||
-            id.startsWith(Constants.RESULT_MSG_PREFIX)
 }

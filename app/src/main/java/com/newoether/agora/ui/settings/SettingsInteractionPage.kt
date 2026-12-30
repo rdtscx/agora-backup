@@ -1,33 +1,27 @@
 package com.newoether.agora.ui.settings
 
-import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.newoether.agora.R
-import com.newoether.agora.viewmodel.ChatViewModel
+import com.newoether.agora.data.repository.ToolsSettings
 
 /**
  * Settings for the ways the assistant interrupts the user: right now the `ask_user` tool, which
  * puts a decision back to the user instead of guessing at it.
  */
 @Composable
-fun SettingsInteractionPage(viewModel: ChatViewModel, onBack: () -> Unit) {
-    val askUserEnabled by viewModel.settings.askUserEnabled.collectAsState()
-    val timeoutMinutes by viewModel.settings.askUserTimeoutMinutes.collectAsState()
+internal fun SettingsInteractionPage(tools: ToolsSettings, onBack: () -> Unit) {
+    val askUserEnabled by tools.askUserEnabled.state.collectAsState()
+    val timeoutMinutes by tools.askUserTimeoutMinutes.state.collectAsState()
     SettingsInteractionContent(
         askUserEnabled = askUserEnabled,
         timeoutMinutes = timeoutMinutes,
-        onEnabledChange = viewModel.settings::setAskUserEnabled,
-        onTimeoutChange = viewModel.settings::setAskUserTimeoutMinutes,
+        onEnabledChange = tools.askUserEnabled::set,
+        onTimeoutChange = tools.askUserTimeoutMinutes::set,
         onBack = onBack,
     )
 }
@@ -51,27 +45,12 @@ internal fun SettingsInteractionContent(
                 title = stringResource(R.string.settings_interaction),
                 items = buildList {
                     add {
-                        SettingsItem(
-                            headlineContent = { Text(stringResource(R.string.ask_user_enable)) },
-                            supportingContent = {
-                                Text(stringResource(R.string.ask_user_enable_desc))
-                            },
-                            leadingContent = {
-                                Icon(
-                                    Icons.AutoMirrored.Outlined.HelpOutline,
-                                    null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            },
-                            trailingContent = {
-                                Switch(
-                                    checked = askUserEnabled,
-                                    onCheckedChange = onEnabledChange,
-                                )
-                            },
-                            modifier = Modifier.clickable {
-                                onEnabledChange(!askUserEnabled)
-                            },
+                        SettingsSwitchItem(
+                            title = stringResource(R.string.ask_user_enable),
+                            description = stringResource(R.string.ask_user_enable_desc),
+                            icon = Icons.AutoMirrored.Outlined.HelpOutline,
+                            checked = askUserEnabled,
+                            onCheckedChange = onEnabledChange,
                         )
                     }
                     add {

@@ -169,6 +169,7 @@ internal class ConversationCompactController(
                 conversationId = conversationId,
                 config = generationSnapshot.config,
                 context = generationSnapshot.context,
+                imageTranscriptionEnabled = generationSnapshot.transcription.imageTranscriptionEnabled,
             ),
         )
         val transform = retainedTextTransform(
@@ -184,13 +185,15 @@ internal class ConversationCompactController(
                 modelMessageId = messageId,
                 replacementMessageId = target?.id,
                 requestKind = "compact",
-                planSnapshotJson = snapshot.context.compactSnapshot()?.encode(),
+                planSnapshotJson = snapshot.context.planInput.compactSnapshot()?.encode(),
                 conversationModelId = null,
                 touchConversationOnAdmission = touchConversationOnAdmission,
                 alreadyHoldsConversationLock = alreadyHoldsConversationLock,
-                queueDrainRequiresSuccess = true,
-                continuesAfterSuccess = continuesAfterSuccess,
-                transformFinalText = transform,
+                delivery = ContinuationDelivery(
+                    queueDrainRequiresSuccess = true,
+                    continuesAfterSuccess = continuesAfterSuccess,
+                    transformFinalText = transform,
+                ),
             ),
             state,
         ) ?: return null to CompactResult.Failed(CompactFailureReason.GENERATION_BUSY)
@@ -241,6 +244,8 @@ internal class ConversationCompactController(
         selectedModelId = config.request.model,
         config = config.generationConfig,
         context = config.generationContext,
+        transcription = config.transcription,
+        managedExternally = config.managedExternally,
         providerInstances = config.providerInstances,
         automaticCompact = config.copy(enabled = false),
         titleGenerationEnabled = false,
@@ -255,7 +260,9 @@ internal class ConversationCompactController(
         // the prefix keeps hitting the prompt cache, but every call is refused and kept in memory.
         copy(
             config = config.copy(
-                initialUserPrompt = request.prompt + "\n\n" + BuiltInPrompts.CONTEXT_COMPACT_USER,
+                prompt = config.prompt.copy(
+                    initialUserPrompt = request.prompt + "\n\n" + BuiltInPrompts.CONTEXT_COMPACT_USER,
+                ),
                 rejectToolCalls = true,
             ),
             automaticCompact = automaticCompact.copy(enabled = false),
@@ -263,40 +270,24 @@ internal class ConversationCompactController(
         )
     } else copy(
         config = config.copy(
-            // The Compact Prompt replaces the system prompt and leads the summary request.
-            effectiveSystemPrompt = request.prompt,
-            initialUserPrompt = BuiltInPrompts.CONTEXT_COMPACT_USER,
-            userPrepend = null,
-            userPostpend = null,
-            assistantPrepend = null,
-            assistantPostpend = null,
-            promptTemplate = null,
-            requestResolver = null,
-            codeExecutionEnabled = false,
-            googleSearchEnabled = false,
-            openAiWebSearchEnabled = false,
-            // Keep the admitted reasoning and sampling controls, including explicit thinking-off.
+            prompt = config.prompt.copy(
+                // The Compact Prompt replaces the system prompt and leads the summary request.
+                effectiveSystemPrompt = request.prompt,
+                initialUserPrompt = BuiltInPrompts.CONTEXT_COMPACT_USER,
+                userPrepend = null,
+                userPostpend = null,
+                assistantPrepend = null,
+                assistantPostpend = null,
+                promptTemplate = null,
+                requestResolver = null,
+            ),
+            providerOptions = config.providerOptions.copy(
+                codeExecutionEnabled = false,
+                googleSearchEnabled = false,
+                openAiWebSearchEnabled = false,
+            ),
         ),
-        context = context.copy(
-            phoneEnabled = false,
-            todoEnabled = false,
-            goalEnabled = false,
-            planAfterCompact = false,
-            subagentToolsEnabled = false,
-            accessSavedMemories = false,
-            accessActiveMemory = false,
-            skillReadAccess = false,
-            skillModifyAccess = false,
-            accessPastConversations = false,
-            webSearchEnabled = false,
-            imageGenEnabled = false,
-            askUserEnabled = false,
-            automationToolsEnabled = false,
-            mcpToolsEnabled = false,
-            shellEnabled = false,
-            sandboxEnabled = false,
-            sandboxSharedStorageEnabled = false,
-        ),
+        context = context.withoutTools(),
         automaticCompact = automaticCompact.copy(enabled = false),
         titleGenerationEnabled = false,
     )

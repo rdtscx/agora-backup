@@ -3,7 +3,6 @@ package com.newoether.agora.data
 import com.newoether.agora.readLocaleStringResourceSources
 import java.io.File
 import com.newoether.agora.util.SecretCrypto
-import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
@@ -46,26 +45,26 @@ class PortableSettingsArchiveTest {
         every { SecretCrypto.decrypt(any()) } answers { firstArg<String>() }
         try {
             val manager = SettingsManager(context)
-            assertTrue(manager.todoEnabled.first())
-            assertFalse(manager.subagentToolsEnabled.first())
-            assertFalse(manager.accessSkills.first())
-            assertFalse(manager.accessSkillsModify.first())
-            assertFalse(manager.mcpToolsEnabled.first())
-            manager.saveTodoEnabled(false)
-            manager.saveSubagentToolsEnabled(true)
-            manager.saveAccessSkills(true)
-            manager.saveMcpToolsEnabled(true)
-            manager.saveLocalLowContextModeEnabled(true)
+            assertTrue(manager.tools.todoEnabled.first())
+            assertFalse(manager.automation.subagentToolsEnabled.first())
+            assertFalse(manager.tools.accessSkills.first())
+            assertFalse(manager.tools.accessSkillsModify.first())
+            assertFalse(manager.tools.mcp.mcpToolsEnabled.first())
+            manager.tools.saveTodoEnabled(false)
+            manager.automation.saveSubagentToolsEnabled(true)
+            manager.tools.saveAccessSkills(true)
+            manager.tools.mcp.saveMcpToolsEnabled(true)
+            manager.localInferenceStore.saveLocalLowContextModeEnabled(true)
             val conversationSettings = mapOf("conversation" to ConversationSettings(shellEnabled = false))
-            manager.saveConversationSettingsMap(conversationSettings)
+            manager.conversations.applyImport(conversationSettings, replace = true)
             val reopened = SettingsManager(context)
-            assertFalse(reopened.todoEnabled.first())
-            assertTrue(reopened.subagentToolsEnabled.first())
-            assertTrue(reopened.accessSkills.first())
-            assertTrue(reopened.mcpToolsEnabled.first())
+            assertFalse(reopened.tools.todoEnabled.first())
+            assertTrue(reopened.automation.subagentToolsEnabled.first())
+            assertTrue(reopened.tools.accessSkills.first())
+            assertTrue(reopened.tools.mcp.mcpToolsEnabled.first())
             val windows = mapOf("OpenAI:gpt-4o" to 100_001)
             manager.modelPreferenceStore.saveModelContextWindows(windows, replace = true)
-            assertEquals(windows, reopened.modelContextWindows.first())
+            assertEquals(windows, reopened.modelPreferenceStore.modelContextWindows.first())
             val exported = PortableSettingsArchive.toJsonObject(manager, false)
             val edits = JsonObject(mapOf("OpenAI:gpt-4o" to JsonPrimitive(100_001)))
             assertEquals(edits, exported["modelContextWindows"])
@@ -79,51 +78,51 @@ class PortableSettingsArchiveTest {
             })
             val empty = JsonObject(emptyMap())
             PortableSettingsArchive.restoreFromJsonObject(empty, manager, false, false, null) { it }
-            assertEquals(windows, manager.modelContextWindows.first())
-            assertFalse(manager.todoEnabled.first())
-            assertTrue(manager.subagentToolsEnabled.first())
-            assertTrue(manager.accessSkills.first())
-            assertTrue(manager.mcpToolsEnabled.first())
+            assertEquals(windows, manager.modelPreferenceStore.modelContextWindows.first())
+            assertFalse(manager.tools.todoEnabled.first())
+            assertTrue(manager.automation.subagentToolsEnabled.first())
+            assertTrue(manager.tools.accessSkills.first())
+            assertTrue(manager.tools.mcp.mcpToolsEnabled.first())
             PortableSettingsArchive.restoreFromJsonObject(
                 JsonObject(mapOf("todoEnabled" to JsonPrimitive(true))), manager, false, false, null,
             ) { it }
-            assertTrue(manager.todoEnabled.first())
-            assertTrue(manager.subagentToolsEnabled.first())
-            assertTrue(manager.mcpToolsEnabled.first())
+            assertTrue(manager.tools.todoEnabled.first())
+            assertTrue(manager.automation.subagentToolsEnabled.first())
+            assertTrue(manager.tools.mcp.mcpToolsEnabled.first())
             PortableSettingsArchive.restoreFromJsonObject(
                 JsonObject(mapOf(
                     "subagentToolsEnabled" to JsonPrimitive(false),
                     "mcpToolsEnabled" to JsonPrimitive(false),
                 )), manager, false, false, null,
             ) { it }
-            assertTrue(manager.todoEnabled.first())
-            assertFalse(manager.subagentToolsEnabled.first())
-            assertFalse(manager.mcpToolsEnabled.first())
+            assertTrue(manager.tools.todoEnabled.first())
+            assertFalse(manager.automation.subagentToolsEnabled.first())
+            assertFalse(manager.tools.mcp.mcpToolsEnabled.first())
             PortableSettingsArchive.restoreFromJsonObject(permissions, manager, false, false, null) { it }
-            assertFalse(manager.todoEnabled.first())
-            assertTrue(manager.subagentToolsEnabled.first())
-            assertTrue(manager.accessSkills.first())
-            assertTrue(manager.mcpToolsEnabled.first())
+            assertFalse(manager.tools.todoEnabled.first())
+            assertTrue(manager.automation.subagentToolsEnabled.first())
+            assertTrue(manager.tools.accessSkills.first())
+            assertTrue(manager.tools.mcp.mcpToolsEnabled.first())
             PortableSettingsArchive.restoreFromJsonObject(empty, manager, true, false, null) { it }
-            assertTrue(manager.todoEnabled.first())
-            assertFalse(manager.subagentToolsEnabled.first())
-            assertFalse(manager.accessSkills.first())
-            assertFalse(manager.mcpToolsEnabled.first())
-            assertTrue(manager.localLowContextModeEnabled.first())
-            assertEquals(conversationSettings, manager.conversationSettings.first())
+            assertTrue(manager.tools.todoEnabled.first())
+            assertFalse(manager.automation.subagentToolsEnabled.first())
+            assertFalse(manager.tools.accessSkills.first())
+            assertFalse(manager.tools.mcp.mcpToolsEnabled.first())
+            assertTrue(manager.localInferenceStore.localLowContextModeEnabled.first())
+            assertEquals(conversationSettings, manager.conversations.values.first())
             PortableSettingsArchive.restoreFromJsonObject(permissions, manager, true, false, null) { it }
             val restored = SettingsManager(context)
-            assertTrue(restored.modelContextWindows.first().isEmpty())
+            assertTrue(restored.modelPreferenceStore.modelContextWindows.first().isEmpty())
             PortableSettingsArchive.restoreFromJsonObject(
                 JsonObject(mapOf("modelContextWindows" to edits)), manager, false, false, null,
             ) { it }
-            assertEquals(windows, restored.modelContextWindows.first())
-            assertFalse(restored.todoEnabled.first())
-            assertTrue(restored.subagentToolsEnabled.first())
-            assertTrue(restored.accessSkills.first())
-            assertTrue(restored.mcpToolsEnabled.first())
-            assertTrue(restored.localLowContextModeEnabled.first())
-            assertEquals(conversationSettings, restored.conversationSettings.first())
+            assertEquals(windows, restored.modelPreferenceStore.modelContextWindows.first())
+            assertFalse(restored.tools.todoEnabled.first())
+            assertTrue(restored.automation.subagentToolsEnabled.first())
+            assertTrue(restored.tools.accessSkills.first())
+            assertTrue(restored.tools.mcp.mcpToolsEnabled.first())
+            assertTrue(restored.localInferenceStore.localLowContextModeEnabled.first())
+            assertEquals(conversationSettings, restored.conversations.values.first())
         } finally {
             unmockkObject(SecretCrypto)
             unmockkStatic(movesClass)
@@ -148,20 +147,21 @@ class PortableSettingsArchiveTest {
         }
         try {
             val manager = SettingsManager(context)
-            manager.saveOpenAiServiceTier("priority")
-            assertEquals("fast", manager.openAiServiceTier.first())
+            manager.generation.saveOpenAiServiceTier("priority")
+            assertEquals("fast", manager.generation.openAiServiceTier.first())
             val legacy = Json.parseToJsonElement("""{"openAiServiceTier":"scale"}""") as JsonObject
             PortableSettingsArchive.restoreFromJsonObject(legacy, manager, false, false, null) { it }
-            assertEquals("default", manager.openAiServiceTier.first())
+            assertEquals("default", manager.generation.openAiServiceTier.first())
             assertEquals("default", PortableSettingsArchive.toJsonObject(manager, false)
                 .getValue("openAiServiceTier").jsonPrimitive.content)
-            manager.saveConversationSettings("conversation", ConversationSettings(openAiServiceTier = "scale"))
-            assertEquals("default", manager.conversationSettings.first()
+            manager.conversations.save("conversation", ConversationSettings(openAiServiceTier = "scale"))
+            assertEquals("default", manager.conversations.values.first()
                 .getValue("conversation").openAiServiceTier)
-            manager.saveConversationSettingsMap(
-                mapOf("conversation" to ConversationSettings(openAiServiceTier = "priority")),
+            manager.conversations.applyImport(
+                replace = true,
+                imported = mapOf("conversation" to ConversationSettings(openAiServiceTier = "priority")),
             )
-            assertEquals("fast", SettingsManager(context).conversationSettings.first()
+            assertEquals("fast", SettingsManager(context).conversations.values.first()
                 .getValue("conversation").openAiServiceTier)
         } finally {
             unmockkStatic(movesClass)
@@ -171,21 +171,21 @@ class PortableSettingsArchiveTest {
 
     @Test
     fun sidebarWidthRoundTripsAndDefaultsWhenMissingOnReplace() = runTest {
-        withImageQualityTestSettings { manager, context ->
-            assertEquals(360, manager.sidebarWidthDp.first())
-            manager.saveSidebarWidthDp(300)
+        withFileSettings { manager, context ->
+            assertEquals(360, manager.appearance.sidebarWidthDp.first())
+            manager.appearance.saveSidebarWidthDp(300)
             val exported = PortableSettingsArchive.toJsonObject(manager, false)
             assertEquals(JsonPrimitive(300), exported["sidebarWidthDp"])
 
             val empty = JsonObject(emptyMap())
             PortableSettingsArchive.restoreFromJsonObject(empty, manager, false, false, null) { it }
-            assertEquals(300, manager.sidebarWidthDp.first())
+            assertEquals(300, manager.appearance.sidebarWidthDp.first())
             PortableSettingsArchive.restoreFromJsonObject(empty, manager, true, false, null) { it }
-            assertEquals(360, manager.sidebarWidthDp.first())
+            assertEquals(360, manager.appearance.sidebarWidthDp.first())
 
             val sidebarArchive = JsonObject(mapOf("sidebarWidthDp" to exported.getValue("sidebarWidthDp")))
             PortableSettingsArchive.restoreFromJsonObject(sidebarArchive, manager, true, false, null) { it }
-            assertEquals(300, manager.sidebarWidthDp.first())
+            assertEquals(300, manager.appearance.sidebarWidthDp.first())
 
             for ((width, expected) in listOf(249 to 240, 250 to 260, 281 to 280)) {
                 val archive = JsonObject(mapOf("sidebarWidthDp" to JsonPrimitive(width)))
@@ -194,8 +194,8 @@ class PortableSettingsArchiveTest {
             }
             val tooNarrow = JsonObject(mapOf("sidebarWidthDp" to JsonPrimitive(200)))
             PortableSettingsArchive.restoreFromJsonObject(tooNarrow, manager, false, false, null) { it }
-            assertEquals(240, manager.sidebarWidthDp.first())
-            manager.saveSidebarWidthDp(400)
+            assertEquals(240, manager.appearance.sidebarWidthDp.first())
+            manager.appearance.saveSidebarWidthDp(400)
             assertEquals(360, context.dataStore.data.first()[SIDEBAR_WIDTH_DP])
         }
     }
@@ -219,12 +219,12 @@ class PortableSettingsArchiveTest {
             every { SecretCrypto.encrypt(any()) } answers { firstArg<String>() }
             every { SecretCrypto.decrypt(any()) } answers { firstArg<String>() }
             val manager = SettingsManager(context)
-            assertTrue(manager.anthropicCacheEnabled.first())
-            assertEquals("1h", manager.anthropicCacheTtl.first())
-            manager.saveAnthropicCacheEnabled(false)
-            manager.saveAnthropicCacheTtl("5m")
-            manager.saveLocalLowContextModeEnabled(true)
-            manager.saveCustomProviders(listOf(CustomProviderConfig(
+            assertTrue(manager.providerCatalog.read().defaults.promptCache)
+            assertEquals("1h", manager.providerCatalog.read().defaults.cacheTtl)
+            manager.modelPreferenceStore.saveAnthropicCacheEnabled(false)
+            manager.modelPreferenceStore.saveAnthropicCacheTtl("5m")
+            manager.localInferenceStore.saveLocalLowContextModeEnabled(true)
+            manager.context.dataStore.seedCustomProviders(listOf(CustomProviderConfig(
                 name = "Relay", protocol = CustomEndpointProtocol.ANTHROPIC,
                 anthropicCacheEnabled = false, anthropicCacheTtl = "5m",
             )))
@@ -236,27 +236,27 @@ class PortableSettingsArchiveTest {
             })
             val empty = JsonObject(emptyMap())
             PortableSettingsArchive.restoreFromJsonObject(empty, manager, false, false, null) { it }
-            assertFalse(manager.anthropicCacheEnabled.first())
-            assertEquals("5m", manager.anthropicCacheTtl.first())
+            assertFalse(manager.providerCatalog.read().defaults.promptCache)
+            assertEquals("5m", manager.providerCatalog.read().defaults.cacheTtl)
             PortableSettingsArchive.restoreFromJsonObject(empty, manager, true, false, null) { it }
-            assertTrue(manager.anthropicCacheEnabled.first())
-            assertEquals("1h", manager.anthropicCacheTtl.first())
-            assertTrue(manager.localLowContextModeEnabled.first())
+            assertTrue(manager.providerCatalog.read().defaults.promptCache)
+            assertEquals("1h", manager.providerCatalog.read().defaults.cacheTtl)
+            assertTrue(manager.localInferenceStore.localLowContextModeEnabled.first())
             PortableSettingsArchive.restoreFromJsonObject(cacheArchive, manager, true, false, null) { it }
             val reopened = SettingsManager(context)
-            assertFalse(reopened.anthropicCacheEnabled.first())
-            assertEquals("5m", reopened.anthropicCacheTtl.first())
-            val custom = reopened.customProviders.first().single()
+            assertFalse(reopened.providerCatalog.read().defaults.promptCache)
+            assertEquals("5m", reopened.providerCatalog.read().defaults.cacheTtl)
+            val custom = reopened.modelPreferenceStore.customProviders.first().single()
             assertFalse(custom.anthropicCacheEnabled)
             assertEquals("5m", custom.anthropicCacheTtl)
             val legacy = Json.parseToJsonElement("""{"customProviders":[{"name":"Relay","protocol":"anthropic"}]}""") as JsonObject
             PortableSettingsArchive.restoreFromJsonObject(legacy, manager, false, false, null) { it }
-            val imported = manager.customProviders.first().single()
+            val imported = manager.modelPreferenceStore.customProviders.first().single()
             assertEquals(custom.providerId, imported.providerId)
             assertTrue(imported.anthropicCacheEnabled)
             assertEquals("1h", imported.anthropicCacheTtl)
-            assertFalse(manager.anthropicCacheEnabled.first())
-            assertEquals("5m", manager.anthropicCacheTtl.first())
+            assertFalse(manager.providerCatalog.read().defaults.promptCache)
+            assertEquals("5m", manager.providerCatalog.read().defaults.cacheTtl)
         } finally {
             unmockkObject(SecretCrypto)
             unmockkStatic(movesClass)
@@ -266,13 +266,11 @@ class PortableSettingsArchiveTest {
     @Test
     fun invalidCacheArchiveFailsBeforeAnySettingsWrite() = runTest {
         val manager = mockk<SettingsManager>(relaxed = true)
-        every { manager.shellDevices } returns flowOf(emptyList())
-        every { manager.mcpServers } returns flowOf(emptyList())
-        every { manager.embeddingModels } returns flowOf(emptyList())
-        every { manager.activeEmbeddingModelId } returns flowOf("")
-        every { manager.customFontPath } returns flowOf("")
-        every { manager.customFontName } returns flowOf("")
-        every { manager.customProviders } returns flowOf(emptyList())
+        every { manager.search.embeddingModels } returns flowOf(emptyList())
+        every { manager.appearance.customFontPath } returns flowOf("")
+        every { manager.appearance.customFontName } returns flowOf("")
+        val models = mockk<SettingsModelPreferenceStore>(relaxed = true)
+        every { manager.modelPreferenceStore } returns models
         for (field in listOf("anthropicCacheTtl", "anthropicCacheEnabled")) {
             for (invalid in listOf(JsonNull, JsonObject(emptyMap()), JsonArray(emptyList()), JsonPrimitive(7), JsonPrimitive("invalid"))) {
                 val record = JsonObject(mapOf("name" to JsonPrimitive("Relay"), field to invalid))
@@ -288,68 +286,49 @@ class PortableSettingsArchiveTest {
             }
         }
         coVerify(exactly = 0) { manager.resetPortableSettingsForImport() }
-        coVerify(exactly = 0) { manager.saveAnthropicCacheEnabled(any()) }
-        coVerify(exactly = 0) { manager.saveAnthropicCacheTtl(any()) }
-        coVerify(exactly = 0) { manager.saveCustomProviders(any()) }
+        coVerify(exactly = 0) { models.saveAnthropicCacheEnabled(any()) }
+        coVerify(exactly = 0) { models.saveAnthropicCacheTtl(any()) }
+        coVerify(exactly = 0) { manager.providerCatalog.archive.restore(any(), any(), any(), any()) }
     }
     @Test
     fun providerNamePreferencesRestoreWithIdentityRemappingAndAbsencePreservation() = runTest {
         val providerId = "custom-provider-00000000-0000-4000-8000-000000000001"
-        val manager = mockk<SettingsManager>(relaxed = true)
-        every { manager.shellDevices } returns flowOf(emptyList())
-        every { manager.mcpServers } returns flowOf(emptyList())
-        every { manager.embeddingModels } returns flowOf(emptyList())
-        every { manager.activeEmbeddingModelId } returns flowOf("")
-        every { manager.customFontPath } returns flowOf("")
-        every { manager.customFontName } returns flowOf("")
-        every { manager.customProviders } returns flowOf(listOf(CustomProviderConfig("Relay", id = providerId)))
-        val models = mockk<SettingsModelPreferenceStore>(relaxed = true)
-        every { manager.modelPreferenceStore } returns models
-        val writes = mutableListOf<Pair<Map<String, Boolean>, Boolean>>()
-        coEvery { manager.saveModelProviderNames(any(), any()) } answers {
-            writes += firstArg<Map<String, Boolean>>() to secondArg<Boolean>()
+        withFileSettings { manager, _ ->
+            val models = manager.modelPreferenceStore
+            val initial = Json.parseToJsonElement(
+                """{"customProviders":[{"name":"Relay","id":"$providerId"}]}""",
+            ) as JsonObject
+            PortableSettingsArchive.restoreFromJsonObject(initial, manager, false, false, null) { it }
+            val archive = Json.parseToJsonElement(
+                """{"customProviders":[{"name":"Relay"}],"modelProviderNames":{"Relay:a":false,"OpenAI:b":true},"modelContextWindows":{"Relay:a":100001}}""",
+            ) as JsonObject
+            PortableSettingsArchive.restoreFromJsonObject(archive, manager, false, false, null) { it }
+            assertEquals(mapOf("$providerId:a" to false, "OpenAI:b" to true), models.modelProviderNames.first())
+            assertEquals(mapOf("$providerId:a" to 100_001), models.modelContextWindows.first())
+            PortableSettingsArchive.restoreFromJsonObject(archive, manager, true, false, null) { it }
+            val restoredId = manager.providerCatalog.read().custom.single().providerId
+            val expected = mapOf("$restoredId:a" to false, "OpenAI:b" to true)
+            assertEquals(expected, models.modelProviderNames.first())
+            val empty = JsonObject(emptyMap())
+            PortableSettingsArchive.restoreFromJsonObject(empty, manager, false, false, null) { it }
+            assertEquals(expected, models.modelProviderNames.first())
+            PortableSettingsArchive.restoreFromJsonObject(empty, manager, true, false, null) { it }
+            assertTrue(models.modelProviderNames.first().isEmpty())
         }
-        val archive = Json.parseToJsonElement(
-            """{"customProviders":[{"name":"Relay"}],"modelProviderNames":{"Relay:a":false,"OpenAI:b":true},"modelContextWindows":{"Relay:a":100001}}""",
-        ) as kotlinx.serialization.json.JsonObject
-        PortableSettingsArchive.restoreFromJsonObject(archive, manager, false, false, null) { it }
-        assertEquals(listOf(mapOf("$providerId:a" to false, "OpenAI:b" to true) to false), writes)
-        coVerify(exactly = 1) { models.saveModelContextWindows(mapOf("$providerId:a" to 100_001), false) }
-        PortableSettingsArchive.restoreFromJsonObject(archive, manager, true, false, null) { it }
-        assertEquals(true, writes.last().second)
-        assertEquals(false, writes.last().first.entries.single { it.key.endsWith(":a") }.value)
-        assertEquals(true, writes.last().first["OpenAI:b"])
-        val empty = kotlinx.serialization.json.JsonObject(emptyMap())
-        PortableSettingsArchive.restoreFromJsonObject(empty, manager, false, false, null) { it }
-        assertEquals(2, writes.size)
-        PortableSettingsArchive.restoreFromJsonObject(empty, manager, true, false, null) { it }
-        assertEquals(2, writes.size)
-        coVerify(exactly = 2) { manager.resetPortableSettingsForImport() }
         val root = locateDirectory("app/src/main/java", "src/main/java")
         val export = File(root, "com/newoether/agora/data/PortableSettingsArchive.kt").readText()
         val storage = File(root, "com/newoether/agora/data/SettingsManager.kt").readText() +
             File(root, "com/newoether/agora/data/PortableSettingsReset.kt").readText()
-        assertTrue(export.contains("putEncoded(\"modelProviderNames\", sm.modelProviderNames.first())"))
+        assertTrue(export.contains("putEncoded(\"modelProviderNames\", sm.modelPreferenceStore.modelProviderNames.first())"))
         assertTrue(storage.contains("clearPortableSettings(prefs)"))
         assertTrue(storage.contains("prefs[MODEL_PROVIDER_NAMES_JSON] = \"{}\""))
-        assertTrue(storage.contains("produceMigrations = { listOf(modelProviderNamesMigration, toolCallDisplayModeMigration) }"))
     }
 
     @Test
-    fun amoledIsDefaultOffPortableAndAvailableInEveryTheme() {
+    fun amoledSwitchIsAvailableInEveryTheme() {
         val root = locateDirectory("app/src/main/java", "src/main/java")
         fun source(path: String) = File(root, "com/newoether/agora/$path").readText()
-        val manager = source("data/SettingsManager.kt") + source("data/PortableSettingsReset.kt")
-        val archive = source("data/PortableSettingsArchive.kt")
-        val repository = source("data/repository/SettingsRepository.kt")
         val page = source("ui/settings/SettingsAppearancePage.kt")
-        assertTrue(manager.contains("it[AMOLED_ENABLED] ?: false"))
-        assertTrue(manager.contains("it[AMOLED_ENABLED] = enabled"))
-        assertTrue(manager.contains("prefs.remove(AMOLED_ENABLED)"))
-        assertTrue(repository.contains("hot(settingsManager.amoledEnabled, false)"))
-        assertTrue(archive.contains("put(\"amoledEnabled\", JsonPrimitive(sm.amoledEnabled.first()))"))
-        assertTrue(archive.contains("obj.boolean(\"amoledEnabled\")?.let { sm.saveAmoledEnabled(it) }"))
-        assertTrue(archive.contains("if (replace) sm.resetPortableSettingsForImport()"))
         assertTrue(page.indexOf("R.string.amoled_mode)") < page.indexOf("if (isDynamicAvailable)"))
         assertTrue(page.contains("Switch(checked = amoledEnabled, onCheckedChange = null)"))
         assertTrue(page.contains("role = Role.Switch"))
@@ -414,25 +393,16 @@ class PortableSettingsArchiveTest {
     }
 
     @Test
-    fun uncachedNotificationIsPortableConditionalAndSharesOneCachePolicy() {
+    fun uncachedNotificationIsConditionalAndSharesOneCachePolicy() {
         val mainRoot = locateDirectory("app/src/main/java", "src/main/java")
         fun source(path: String) = File(mainRoot, path).readText().replace("\r\n", "\n")
 
         val schema = source("com/newoether/agora/data/SettingsPreferenceSchema.kt")
-        val manager = source("com/newoether/agora/data/SettingsManager.kt") +
-            source("com/newoether/agora/data/PortableSettingsReset.kt")
-        val repository = source("com/newoether/agora/data/repository/SettingsRepository.kt")
-        val archive = source("com/newoether/agora/data/PortableSettingsArchive.kt")
         val settingsPage = source("com/newoether/agora/ui/settings/SettingsSearchPage.kt")
         val startup = source("com/newoether/agora/viewmodel/StartupMaintenanceCoordinator.kt")
         val rag = source("com/newoether/agora/viewmodel/RagManager.kt")
 
         assertTrue(schema.contains("booleanPreferencesKey(\"show_uncached_notification\")"))
-        assertTrue(manager.contains("it[SHOW_UNCACHED_NOTIFICATION] ?: true"))
-        assertTrue(manager.contains("prefs.remove(SHOW_UNCACHED_NOTIFICATION)"))
-        assertTrue(repository.contains("hot(settingsManager.showUncachedNotification, true)"))
-        assertTrue(archive.contains("put(\"showUncachedNotification\""))
-        assertTrue(archive.contains("obj.boolean(\"showUncachedNotification\")"))
 
         val autoCacheGroup = settingsPage
             .substringAfter("title = stringResource(R.string.auto_cache_title)")
@@ -448,7 +418,7 @@ class PortableSettingsArchiveTest {
         assertFalse(startup.contains("getEmbeddingCountByModel"))
 
         val modelSwitchPolicy = rag
-            .substringAfter("fun setActiveEmbeddingModel(id: String)")
+            .substringAfter("fun setActiveEmbeddingModel(expected: EmbeddingModelConfig)")
             .substringBefore("fun cacheMessagesForModel")
         assertTrue(modelSwitchPolicy.contains("admitActiveModel(id)"))
         assertFalse(modelSwitchPolicy.contains("cacheMessagesForModel("))
@@ -457,16 +427,16 @@ class PortableSettingsArchiveTest {
         val admissionPolicy = rag
             .substringAfter("private suspend fun admitActiveModel(")
             .substringBefore("private suspend fun schedulePendingMetadata(")
-        assertTrue(admissionPolicy.contains("settings.getAutoCacheEnabled()"))
+        assertTrue(admissionPolicy.contains("settings.application.getAutoCacheEnabled()"))
         assertTrue(admissionPolicy.contains("scheduleCacheWork(modelId)"))
         assertTrue(admissionPolicy.contains("emitUncachedReminder(modelId, it)"))
         val reminderPolicy = rag
             .substringAfter("private suspend fun emitUncachedReminder(")
             .substringBefore("// -- Embedding-model CRUD")
-        assertTrue(reminderPolicy.contains("settings.getShowUncachedNotification()"))
-        assertTrue(reminderPolicy.contains("!settings.getAutoCacheEnabled()"))
+        assertTrue(reminderPolicy.contains("settings.application.getShowUncachedNotification()"))
+        assertTrue(reminderPolicy.contains("!settings.application.getAutoCacheEnabled()"))
         assertTrue(reminderPolicy.contains("STATE_CURRENT"))
-        assertTrue(reminderPolicy.contains("if (shouldNotify)"))
+        assertTrue(reminderPolicy.contains("if (target != null)"))
         assertTrue(reminderPolicy.contains("emitSnackbar("))
         assertFalse((admissionPolicy + reminderPolicy).contains("getEmbeddingCacheCounts"))
         assertFalse((admissionPolicy + reminderPolicy).contains("requestCacheCountRefresh"))

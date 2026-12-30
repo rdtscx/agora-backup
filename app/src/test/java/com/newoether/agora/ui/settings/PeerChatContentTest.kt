@@ -23,7 +23,7 @@ import com.newoether.agora.R
 import com.newoether.agora.model.ChatConversation
 import com.newoether.agora.sync.PeerRecord
 import com.newoether.agora.ui.chat.activeRecord
-import com.newoether.agora.ui.chat.managementActions
+import com.newoether.agora.viewmodel.managementActions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -68,8 +68,10 @@ class PeerChatContentTest {
                         onRefresh = { refreshes++ },
                         onBack = {},
                         onChange = { id, enable -> changes.add(id to enable) },
-                        records = records,
-                        onDetails = details,
+                        management = PeerManagement(
+                            records = records,
+                            onDetails = details,
+                        ),
                     ) { Text("Connection") }
                 }
             }

@@ -11,6 +11,7 @@ import com.newoether.agora.data.local.MaintenanceDebtDao
 import com.newoether.agora.data.local.MaintenanceDebtEntity
 import com.newoether.agora.util.DebugLog
 import com.newoether.agora.viewmodel.AttachmentOrphanSweeper
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -29,7 +30,9 @@ class MaintenanceDebtWorker(
             database = container.database,
             filesDirectory = applicationContext.filesDir,
         )
-        val claimId = id.toString()
+        // WorkManager reuses the request id on retry. A stale lease can be reclaimed
+        // at the same revision, so the claim must identify this attempt only.
+        val claimId = UUID.randomUUID().toString()
         var retryNeeded = false
 
         repeat(MAX_CLAIM_BATCHES_PER_RUN) {
@@ -57,6 +60,8 @@ class MaintenanceDebtWorker(
                     DebugLog.e(TAG, "Maintenance debt failed: ${claim.kind}/${claim.identity}", error)
                     try {
                         debtDao.release(claim, System.currentTimeMillis())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     } catch (releaseError: Exception) {
                         DebugLog.e(TAG, "Maintenance debt release failed", releaseError)
                         return@withContext Result.retry()
@@ -153,11 +158,11 @@ class MaintenanceDebtWorker(
         private const val RECONCILE_PAGE_SIZE = 64
         private const val CLAIM_STALE_AFTER_MS = 15 * 60 * 1000L
 
-        fun schedule(workManager: WorkManager = WorkManager.getInstance()) {
+        fun schedule(context: Context) {
             val request = OneTimeWorkRequestBuilder<MaintenanceDebtWorker>()
                 .addTag(TAG)
                 .build()
-            workManager.enqueueUniqueWork(
+            WorkManager.getInstance(context).enqueueUniqueWork(
                 UNIQUE_WORK_NAME,
                 ExistingWorkPolicy.APPEND_OR_REPLACE,
                 request,

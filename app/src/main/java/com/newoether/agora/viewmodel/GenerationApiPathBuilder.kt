@@ -16,8 +16,9 @@ internal data class GenerationApiPathRequest(
     val parentId: String?,
     val conversationId: String,
     val config: GenerationConfig,
-    val context: GenerationContext,
+    val context: ToolAdmission,
     val loadedMessages: List<MessageEntity>? = null,
+    val imageTranscriptionEnabled: Boolean = false,
 )
 
 internal data class GenerationApiPath(
@@ -26,7 +27,7 @@ internal data class GenerationApiPath(
 )
 
 internal fun interface GenerationToolDefinitionSource {
-    fun definitions(context: GenerationContext): List<ToolDefinition>
+    fun definitions(context: ToolAdmission): List<ToolDefinition>
 
     /**
      * Low Context Mode pays only for the two surfaces its composer still exposes: shell_list,
@@ -35,7 +36,7 @@ internal fun interface GenerationToolDefinitionSource {
      * authorization, and the kept schemas use compact descriptions so the small window stays
      * affordable.
      */
-    fun minimalDefinitions(context: GenerationContext): List<ToolDefinition> =
+    fun minimalDefinitions(context: ToolAdmission): List<ToolDefinition> =
         definitions(context)
 }
 
@@ -56,7 +57,7 @@ internal class GenerationApiPathBuilder(
     /** The only path that may append a plan change. Tool continuations replay that input. */
     suspend fun buildInitial(runId: String, pass: Int, request: GenerationApiPathRequest): GenerationApiPath {
         val path = build(request)
-        val messages = request.context.reconcileInputPlan(path.messages, runId) { id, snapshot ->
+        val messages = request.context.planInput.reconcileInputPlan(path.messages, runId) { id, snapshot ->
             conversations.recordInputPlan(request.conversationId, runId, pass, id, snapshot)
         }
         return if (messages === path.messages) path else path.copy(messages = messages)
@@ -71,23 +72,23 @@ internal class GenerationApiPathBuilder(
                 toolDefinitions.definitions(request.context)
             }
             val includeAssistantReasoning = config.includesAssistantReasoning { definitions.isNotEmpty() }
-            val fixedTokenCost = if (config.requestResolver == null) {
+            val fixedTokenCost = if (config.prompt.requestResolver == null) {
                 ContextTokenEstimator.forModel(
                     config.modelId, com.newoether.agora.api.LocalModelRuntime::exactTokenCountOrNull,
                 ).estimateFixed(
-                    systemPrompt = config.effectiveSystemPrompt,
+                    systemPrompt = config.prompt.effectiveSystemPrompt,
                     tools = definitions,
                     // The API-only invocation is materialized as a message of the path below,
                     // so counting it here would bill it twice and shrink the history budget.
                     initialUserPrompt = null,
-                    codeExecutionEnabled = config.codeExecutionEnabled,
-                    googleSearchEnabled = config.googleSearchEnabled,
-                    openAiWebSearchEnabled = config.openAiWebSearchEnabled,
+                    codeExecutionEnabled = config.providerOptions.codeExecutionEnabled,
+                    googleSearchEnabled = config.providerOptions.googleSearchEnabled,
+                    openAiWebSearchEnabled = config.providerOptions.openAiWebSearchEnabled,
                 )
             } else {
                 0
             }
-            val providerTokenBudget = if (config.requestResolver == null) {
+            val providerTokenBudget = if (config.prompt.requestResolver == null) {
                 (config.maxContextWindow - fixedTokenCost).coerceAtLeast(1)
             } else {
                 config.maxContextWindow
@@ -97,60 +98,60 @@ internal class GenerationApiPathBuilder(
                     parentId = request.parentId,
                     loadedMessages = loaded,
                     includeStoredTranscriptions =
-                        request.context.imageTranscriptionEnabled,
+                        request.imageTranscriptionEnabled,
                 )
             } ?: contextLoader.load(
                 DurableSelectedContextRequest(
                     conversationId = request.conversationId,
                     anchorMessageId = request.parentId,
                     includeStoredTranscriptions =
-                        request.context.imageTranscriptionEnabled,
+                        request.imageTranscriptionEnabled,
                 ),
             ).messages
 
             GenerationApiPath(
-                messages = request.context.withCompactPlan(currentPath),
+                messages = request.context.planInput.withCompactPlan(currentPath),
                 providerConfig = ProviderConfig(
-                    apiKey = config.apiKey,
+                    apiKey = config.endpoint.apiKey,
                     modelId = config.modelId,
                     // Successful stored descriptions have already removed their own image range.
                     // Undescribed images remain part of dispatch and context accounting.
                     includeImages = true,
                     includeAssistantReasoning = includeAssistantReasoning,
-                    replayReasoningInHistory = config.replayReasoningInHistory,
+                    replayReasoningInHistory = config.reasoning.replayReasoningInHistory,
                     retries = config.retries,
-                    userCa = config.userCa,
-                    systemPrompt = config.effectiveSystemPrompt,
+                    userCa = config.endpoint.userCa,
+                    systemPrompt = config.prompt.effectiveSystemPrompt,
                     maxContextWindow = providerTokenBudget,
-                    codeExecutionEnabled = config.codeExecutionEnabled,
-                    googleSearchEnabled = config.googleSearchEnabled,
-                    thinkingEnabled = config.thinkingEnabled,
-                    thinkingLevel = config.thinkingLevel,
-                    thinkingBudgetEnabled = config.thinkingBudgetEnabled,
-                    thinkingBudgetTokens = config.thinkingBudgetTokens,
-                    openAiServiceTier = config.openAiServiceTier,
-                    responsesApiEnabled = config.responsesApiEnabled,
-                    anthropicCacheEnabled = config.anthropicCacheEnabled,
-                    anthropicCacheTtl = config.anthropicCacheTtl,
-                    openAiWebSearchEnabled = config.openAiWebSearchEnabled,
-                    baseUrl = config.baseUrl,
+                    codeExecutionEnabled = config.providerOptions.codeExecutionEnabled,
+                    googleSearchEnabled = config.providerOptions.googleSearchEnabled,
+                    thinkingEnabled = config.reasoning.thinkingEnabled,
+                    thinkingLevel = config.reasoning.thinkingLevel,
+                    thinkingBudgetEnabled = config.reasoning.thinkingBudgetEnabled,
+                    thinkingBudgetTokens = config.reasoning.thinkingBudgetTokens,
+                    openAiServiceTier = config.providerOptions.openAiServiceTier,
+                    responsesApiEnabled = config.providerOptions.responsesApiEnabled,
+                    anthropicCacheEnabled = config.providerOptions.anthropicCacheEnabled,
+                    anthropicCacheTtl = config.providerOptions.anthropicCacheTtl,
+                    openAiWebSearchEnabled = config.providerOptions.openAiWebSearchEnabled,
+                    baseUrl = config.endpoint.baseUrl,
                     tools = definitions,
-                    userPrepend = config.userPrepend,
-                    userPostpend = config.userPostpend,
-                    temperature = config.temperature,
-                    maxTokens = config.maxTokens,
-                    topP = config.topP,
-                    frequencyPenalty = config.frequencyPenalty,
-                    presencePenalty = config.presencePenalty,
+                    userPrepend = config.prompt.userPrepend,
+                    userPostpend = config.prompt.userPostpend,
+                    temperature = config.sampling.temperature,
+                    maxTokens = config.sampling.maxTokens,
+                    topP = config.sampling.topP,
+                    frequencyPenalty = config.sampling.frequencyPenalty,
+                    presencePenalty = config.sampling.presencePenalty,
                     promptCacheKey = request.conversationId.takeIf {
-                        config.promptCacheKeyEnabled
+                        config.providerOptions.promptCacheKeyEnabled
                     },
                     sessionId = request.conversationId.takeIf {
                         config.providerName == Constants.PROVIDER_OPENCODE_GO ||
                             config.providerName == Constants.PROVIDER_OPENCODE_ACCOUNT ||
                             config.providerName == Constants.PROVIDER_CHATGPT
                     },
-                    requestResolver = config.requestResolver,
+                    requestResolver = config.prompt.requestResolver,
                 ),
             )
         }

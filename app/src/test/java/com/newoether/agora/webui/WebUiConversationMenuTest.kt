@@ -4,6 +4,9 @@ import com.newoether.agora.data.CustomProviderConfig
 import com.newoether.agora.data.local.DrawerConversationRow
 import com.newoether.agora.data.local.ChatEntity
 import com.newoether.agora.data.local.SyncRoot
+import com.newoether.agora.data.repository.ConversationSubagentLifecycle
+import com.newoether.agora.sync.ChatSyncChange
+import com.newoether.agora.sync.PeerSyncState
 import com.newoether.agora.sync.PeerRecord
 import com.newoether.agora.sync.PeerSyncService
 import com.newoether.agora.data.repository.ConversationRepository
@@ -64,11 +67,11 @@ class WebUiConversationMenuTest {
         every { database } returns mockk {
             every { syncHistoryDao() } returns mockk {
                 coEvery { local("b") } answers { binding }
+                coEvery { state(any()) } returns null
             }
         }
         every { observeDrawerConversations(any()) } answers { list.map { rows -> rows.take(firstArg<Int>()) } }
-        every { subagentJobs } returns MutableStateFlow(emptyMap())
-        every { subagentGenerationIds } returns MutableStateFlow(emptySet())
+        every { subagents } returns ConversationSubagentLifecycle(MutableStateFlow(emptySet()))
         every { chatDao } returns mockk {
             every { observeSubagentParentIds(any()) } returns kotlinx.coroutines.flow.flowOf(emptyList())
             every { observeParentConversationId(any()) } returns kotlinx.coroutines.flow.flowOf(null)
@@ -106,6 +109,49 @@ class WebUiConversationMenuTest {
 
     private val questions = com.newoether.agora.viewmodel.AskUserController()
     private val approval = com.newoether.agora.viewmodel.ShellConfirmationController(MutableStateFlow(true), {})
+
+    @Test
+    fun syncUsesOneDrawerTargetAndReReadsTheGrantBeforeStatusFlowsCatchUp() = sync { send, received ->
+        every { peer.state } returns MutableStateFlow(PeerSyncState(enabled = true, paired = true))
+        every { peer.pauseGeneration } returns 0L
+        every { peer.lastConfirmed } returns MutableStateFlow(emptyMap())
+        coEvery { peer.changeChatSync("b", any(), "pair", any()) } coAnswers {
+            check(arg<suspend () -> Boolean>(3)())
+            binding = when (arg<ChatSyncChange>(1)) {
+                ChatSyncChange.START -> SyncRoot("secret-root", "pair", "b")
+                ChatSyncChange.STOP -> null
+                else -> error("Unexpected operation")
+            }
+        }
+        val connection = received().single { it.type == "connection" }.string("connectionId")
+        suspend fun request(action: String, number: Int, token: String = ""): JsonObject {
+            send("""{"type":"conversation_sync","value":"$action","conversationId":"b","connectionId":"$connection","seq":0,"actionId":$number,"requestId":"$token"}""")
+            val event = received().single { it.type == "conversation_sync" }
+            assertEquals(connection, event.string("connectionId"))
+            assertEquals("b", event.string("conversationId"))
+            assertEquals("0", event.string("seq"))
+            assertEquals(number.toString(), event.string("actionId"))
+            assertEquals("true", event.string("success"))
+            assertEquals("true", event.string("available"))
+            assertEquals("false", event.string("paused"))
+            assertEquals("false", event.string("canRetry"))
+            assertEquals("Desktop · test", event.string("device"))
+            assertTrue(!event.toString().contains("secret-root"))
+            return event
+        }
+        val first = request("inspect", 1)
+        assertEquals("false", first.string("shared"))
+        coVerify(exactly = 0) { peer.changeChatSync(any(), any(), any(), any()) }
+        val started = request("start", 2, first.string("requestId"))
+        assertEquals("true", started.string("shared"))
+        assertEquals("pending", started.string("status"))
+        assertTrue(started.string("requestId") != first.string("requestId"))
+        val stopped = request("stop", 3, started.string("requestId"))
+        assertEquals("false", stopped.string("shared"))
+        coVerify(exactly = 0) { session.open(any(), any()) }
+        coVerify(exactly = 0) { peer.manage(any(), any(), any()) }
+        coVerify(exactly = 0) { conversations.deleteConversation(any()) }
+    }
 
     @Test
     fun drawerUpdatesAndClearsDeliveryWithoutOpeningAConversation() = sync { _, received ->
@@ -217,6 +263,17 @@ class WebUiConversationMenuTest {
     }
 
     @Test
+    fun localConfirmationDoesNotDeleteANewOwnerWithTheSameIdAndTitle() = sync { send, received ->
+        coEvery { conversations.getConversation("b") } returns ChatEntity("b", "Beta", createdAt = 10L)
+        val offer = preview(send, received)
+        coEvery { conversations.getConversation("b") } returns ChatEntity("b", "Beta", createdAt = 11L)
+        send(offer.confirm(5))
+        assertEquals("false", received().single { it.type == "conversation_delete" }.string("success"))
+        verify(exactly = 0) { lifecycle.deleteLocal(any(), any(), any()) }
+        coVerify(exactly = 0) { peer.manage(any(), any(), any()) }
+    }
+
+    @Test
     fun localConfirmationDoesNotCarryOverToNewShare() = sync { send, received ->
         val offer = preview(send, received)
         binding = SyncRoot("root", "pair", "b")
@@ -303,11 +360,12 @@ class WebUiConversationMenuTest {
     private fun sync(
         block: suspend TestScope.(send: suspend (String) -> Unit, received: () -> List<JsonObject>) -> Unit,
     ) = runTest {
+        val coordinator = ConversationExecutionCoordinator()
         val sync = WebUiSync(
             peerSync = { peer },
             conversations = conversations,
             registry = registry,
-            executionCoordinator = ConversationExecutionCoordinator(),
+            executionCoordinator = coordinator,
             hydration = mockk(relaxed = true),
             customProviders = MutableStateFlow<List<CustomProviderConfig>>(emptyList()),
             display = MutableStateFlow(
@@ -320,7 +378,7 @@ class WebUiConversationMenuTest {
                     autoWrapCodeBlocks = false,
                 ),
             ),
-            openChatSession = { session },
+            openChatSession = { session.withProjection(it, conversations, registry, coordinator) },
             forkShare = mockk(relaxed = true),
             conversationLifecycle = lifecycle,
             generation = generation,

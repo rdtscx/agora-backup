@@ -55,6 +55,22 @@ class AutoBackupTargetTest {
     }
 
     @Test
+    fun `count cleanup protects the published archive and ignores manual and unknown files`() {
+        fun entry(name: String, modified: Long? = 1L) = BackupEntry(name, modified, Uri.EMPTY, null)
+        val newest = entry("Agora_backup_2026-06-01_00-00-00.agora")
+        val previous = entry("Agora_backup_2026-05-01_00-00-00.agora", 99L)
+        val oldest = entry("Agora_backup_2026-04-01_00-00-00.agora")
+        val temp = entry("Agora_backup_2026-07-01_00-00-00.agora.tmp")
+        val entries = listOf(previous, oldest, newest, temp, entry("Agora_export_2026-02-02.agora"),
+            entry("Agora_backup_2026-03-01_00-00-00.agora", null), entry("Agora_backup_notes.agora"))
+        assertEquals(listOf(oldest, temp), backupCleanupCandidates(entries, newest.name, 2))
+        assertEquals(listOf(temp), backupCleanupCandidates(entries, newest.name, 7))
+        assertEquals(listOf(newest, previous, temp), backupCleanupCandidates(entries, oldest.name, 1))
+        assertTrue(backupCleanupCandidates(entries, newest.name, 0).isEmpty())
+        assertTrue(backupCleanupCandidates(entries - newest, newest.name, 1).isEmpty())
+    }
+
+    @Test
     fun `filesystem target publishes through a temporary name`() = runTest {
         val directory = temporary.newFolder("backup")
         val target = FileBackupTarget(directory)
@@ -73,6 +89,16 @@ class AutoBackupTargetTest {
             File(directory, "Agora_backup_2026-04-01_00-00-00.agora").readText(),
         )
         assertEquals(1, directory.listFiles().orEmpty().size)
+    }
+
+    @Test
+    fun `a repeat timestamp cannot overwrite an existing archive`() = runTest {
+        val directory = temporary.newFolder("collision")
+        val name = "Agora_backup_2026-04-01_00-00-00.agora"
+        val previous = File(directory, name).apply { writeText("only copy") }
+        val target = FileBackupTarget(directory)
+        assertTrue(!target.write(name) { error("must not start writing") })
+        assertEquals("only copy", previous.readText())
     }
 
     @Test

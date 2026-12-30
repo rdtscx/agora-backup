@@ -80,10 +80,16 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.newoether.agora.R
-import com.newoether.agora.data.BUILT_IN_REMOTE_PROVIDERS
+import com.newoether.agora.data.ProviderEditorCommitResult
+import com.newoether.agora.data.WelcomeProvider
+import com.newoether.agora.data.WelcomeSave
+import com.newoether.agora.data.welcome
 import com.newoether.agora.data.CustomEndpointProtocol
 import com.newoether.agora.data.CustomProviderConfig
-import com.newoether.agora.data.LocalChatModelConfig
+import com.newoether.agora.data.LocalModelResult
+import com.newoether.agora.ui.settings.LocalChatModelDraft
+import com.newoether.agora.ui.settings.LocalChatModelImports
+import com.newoether.agora.ui.settings.importLocalChatGguf
 import com.newoether.agora.data.modelAliasDisplayName
 import com.newoether.agora.ui.components.TypewriterMode
 import com.newoether.agora.ui.components.TypewriterText
@@ -92,11 +98,11 @@ import com.newoether.agora.ui.components.clearFocusOnTap
 import com.newoether.agora.util.Constants
 import com.newoether.agora.viewmodel.ChatViewModel
 import kotlin.math.absoluteValue
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.UUID
 
 data class WelcomePage(
     val title: String,
@@ -125,9 +131,11 @@ fun WelcomeScreen(
     val motionPolicy = LocalAgoraMotionPolicy.current
 
     // ── Onboarding state ──
-    val customProviders by viewModel.settings.customProviders.collectAsState()
+    val connections by viewModel.settings.providers.connections.collectAsState()
+    val customProviders = connections.custom
     val allProviders = (onboardingProviders + customProviders.map { it.name } + "Custom").distinct()
-    var selectedProvider by remember { mutableStateOf<String?>(null) }
+    var selection by remember { mutableStateOf<WelcomeProvider?>(null) }
+    val selectedProvider = selection?.name
     val container = remember { (context.applicationContext as com.newoether.agora.AgoraApplication).requireContainer() }
     val accountProviders = remember {
         listOf(Constants.PROVIDER_CHATGPT, Constants.PROVIDER_DEEPSEEK_ACCOUNT, Constants.PROVIDER_OPENCODE_ACCOUNT)
@@ -146,35 +154,25 @@ fun WelcomeScreen(
     var customProtocol by remember { mutableStateOf(CustomEndpointProtocol.OPENAI) }
     var apiKeyVisible by remember { mutableStateOf(false) }
     var selectedModelId by remember { mutableStateOf<String?>(null) }
-    val autoBackupEnabled by viewModel.settings.autoBackupEnabled.collectAsState()
-    val availableModels by viewModel.settings.availableModels.collectAsState()
-    val modelAliases by viewModel.settings.modelAliases.collectAsState()
-    val localChatModels by viewModel.settings.localChatModels.collectAsState()
-    val existingApiKeys by viewModel.settings.apiKeys.collectAsState()
-    val existingProviderUrls by viewModel.settings.providerBaseUrls.collectAsState()
+    val backup by viewModel.settings.backup.collectAsState()
+    val availableModels by viewModel.settings.models.available.collectAsState()
+    val modelAliases by viewModel.settings.models.aliases.collectAsState()
+    val localChatModels by viewModel.settings.localModels.models.collectAsState()
+    val existingApiKeys = connections.credentials.keys
+    val existingProviderUrls = connections.urls
 
-    // Pre-fill API key / URL when switching to a configured provider
-    LaunchedEffect(selectedProvider, customProviders) {
-        val p = selectedProvider ?: return@LaunchedEffect
-        customProtocol = customProviders
-            .firstOrNull { it.name == p }
-            ?.protocol
-            ?: CustomEndpointProtocol.OPENAI
-        when {
-            p == Constants.PROVIDER_OLLAMA -> {
-                val url = existingProviderUrls[Constants.PROVIDER_OLLAMA]
-                if (!url.isNullOrBlank()) apiKeyText = url
-            }
-            p == Constants.PROVIDER_LOCAL -> { /* no pre-fill */ }
-            p != "Custom" && p !in onboardingProviders -> {
-                // Existing custom provider: pre-fill both its URL and key.
-                existingProviderUrls[p]?.takeIf { it.isNotBlank() }?.let { baseUrlText = it }
-                existingApiKeys.find { it.provider == p }?.key?.takeIf { it.isNotBlank() }?.let { apiKeyText = it }
-            }
-            else -> {
-                val key = existingApiKeys.find { it.provider == p }?.key
-                if (!key.isNullOrBlank()) apiKeyText = key
-            }
+    // Bind the form to the selected revision. No later observer emission may repopulate it.
+    fun selectProvider(name: String) {
+        val chosen = connections.welcome(name)
+        selection = chosen
+        apiKeyVisible = false
+        selectedModelId = null
+        customProtocol = chosen.custom?.protocol ?: CustomEndpointProtocol.OPENAI
+        baseUrlText = if (name !in onboardingProviders) chosen.url.orEmpty() else ""
+        apiKeyText = when (name) {
+            Constants.PROVIDER_OLLAMA -> chosen.url.orEmpty()
+            Constants.PROVIDER_LOCAL, in accountProviders -> ""
+            else -> chosen.entry?.key.orEmpty()
         }
     }
 
@@ -186,66 +184,25 @@ fun WelcomeScreen(
             isImportingGGUF = true
             scope.launch {
                 try {
-                    val imported = withContext(Dispatchers.IO) {
-                        val dest = File(context.filesDir, "chat_model_${UUID.randomUUID()}.gguf")
-                        try {
-                            val aliasName =
-                                com.newoether.agora.util.FileValidator.resolveFileName(context, uri)
-                                    ?.let {
-                                        if (
-                                            it.substringAfterLast('.', "")
-                                                .equals("gguf", ignoreCase = true)
-                                        ) {
-                                            it.substringBeforeLast('.')
-                                        } else {
-                                            it
-                                        }
-                                    }
-                                    ?.trim()
-                                    ?.ifBlank { null }
-                                    ?: dest.nameWithoutExtension
-                            val copied = context.contentResolver.openInputStream(uri)?.use { input ->
-                                dest.outputStream().use { output -> input.copyTo(output) }
-                                true
-                            } == true
-                            if (!copied) {
-                                dest.delete()
-                                return@withContext null
-                            }
-                            val magic = ByteArray(4)
-                            val bytesRead = dest.inputStream().use { it.read(magic) }
-                            val valid = bytesRead == magic.size &&
-                                magic[0] == 'G'.code.toByte() &&
-                                magic[1] == 'G'.code.toByte() &&
-                                magic[2] == 'U'.code.toByte() &&
-                                magic[3] == 'F'.code.toByte()
-                            if (valid) {
-                                Triple(dest.nameWithoutExtension, aliasName, dest.absolutePath)
-                            } else {
-                                dest.delete()
-                                null
-                            }
-                        } catch (error: Exception) {
-                            dest.delete()
-                            throw error
+                    LocalChatModelImports().use { imports ->
+                        val imported = importLocalChatGguf(context, uri, projector = false, imports = imports)
+                        if (imported == null) {
+                            showGgufError = true
+                            return@launch
+                        }
+                        val id = File(imported.path).nameWithoutExtension
+                        val name = imported.displayName
+                        val alias = if (name.endsWith(".gguf", ignoreCase = true)) name.dropLast(5) else name
+                        val model = LocalChatModelDraft(
+                            modelId = id, alias = alias.trim().ifBlank { id }, modelPath = imported.path,
+                        ).toConfig(null)
+                        val result = imports.commit(model) { viewModel.settings.localModels.catalog.add(model) }
+                        if (result != LocalModelResult.SAVED) {
+                            viewModel.emitSnackbar(context.getString(R.string.provider_save_failed))
                         }
                     }
-                    if (imported == null) {
-                        showGgufError = true
-                    } else {
-                        val (modelId, aliasName, path) = imported
-                        viewModel.modelManager.addLocalChatModel(
-                            LocalChatModelConfig(
-                                modelId = modelId,
-                                alias = aliasName,
-                                localFilePath = path,
-                                nCtx = 8192,
-                                temperature = 1.0f,
-                                topP = 0.95f,
-                                maxTokens = 4096,
-                            )
-                        )
-                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {
                     showGgufError = true
                 } finally {
@@ -299,36 +256,24 @@ fun WelcomeScreen(
     var showContent by remember { mutableStateOf(false) }
     val contentAlpha by animateFloatAsState(if (showContent) 1f else 0f, tween(600))
 
-    // Persist whatever the API Key page collected for the selected provider. Custom
-    // providers register their base URL (creating the provider if new) plus key; the
-    // built-in/Ollama/Local paths stay as before. Blank fields are skipped.
-    val saveProviderCredentials: () -> Unit = save@{
-        val p = selectedProvider ?: return@save
+    val saveFailed = stringResource(R.string.provider_save_failed)
+    var credentialSave by remember { mutableStateOf<Deferred<WelcomeSave>?>(null) }
+    val saveProviderCredentials: () -> Deferred<WelcomeSave>? = save@{
+        val expected = selection ?: return@save null
+        val name = expected.name
+        val key = apiKeyText.takeIf { it.isNotBlank() }
+        val url = baseUrlText.takeIf { it.isNotBlank() }
+        val editor = viewModel.customModelConfiguration
         when {
-            p in accountProviders -> if (p in configuredAccounts) viewModel.settings.addBuiltInProvider(p)
-            p == Constants.PROVIDER_LOCAL -> { /* handled by GGUF import */ }
-            p == Constants.PROVIDER_OLLAMA -> if (apiKeyText.isNotBlank()) {
-                viewModel.settings.setProviderBaseUrl(Constants.PROVIDER_OLLAMA, apiKeyText)
-                viewModel.settings.addBuiltInProvider(p)
+            name == Constants.PROVIDER_LOCAL -> null // handled by GGUF import
+            name in accountProviders -> if (name in configuredAccounts) {
+                editor.configureFromWelcome(expected, null, null, null)
+            } else null
+            name == Constants.PROVIDER_OLLAMA -> key?.let { editor.configureFromWelcome(expected, it, null, null) }
+            isCustomProvider -> if (url == null && key == null) null else {
+                editor.configureFromWelcome(expected, url, key, customProtocol)
             }
-            isCustomProvider -> {
-                if (baseUrlText.isNotBlank()) {
-                    val existing = customProviders.firstOrNull { it.name == p }
-                    if (existing == null) {
-                        viewModel.customModelConfiguration.addProvider(p, baseUrlText, customProtocol)
-                    } else {
-                        viewModel.settings.setProviderBaseUrl(p, baseUrlText)
-                        if (existing.protocol != customProtocol) {
-                            viewModel.customModelConfiguration.updateProviderProtocol(p, customProtocol)
-                        }
-                    }
-                }
-                if (apiKeyText.isNotBlank()) viewModel.settings.upsertApiKey(p, apiKeyText, p)
-            }
-            else -> if (apiKeyText.isNotBlank()) {
-                viewModel.settings.upsertApiKey(p, apiKeyText, p)
-                if (p in BUILT_IN_REMOTE_PROVIDERS) viewModel.settings.addBuiltInProvider(p)
-            }
+            else -> key?.let { editor.configureFromWelcome(expected, null, it, null) }
         }
     }
 
@@ -338,7 +283,19 @@ fun WelcomeScreen(
     var isFetchingModels by remember { mutableStateOf(false) }
     LaunchedEffect(pagerState.currentPage) {
         // Save provider credentials when leaving the API Key page (swipe or button).
-        if (prevPage == PAGE_API_KEY) saveProviderCredentials()
+        if (prevPage == PAGE_API_KEY) {
+            val before = selection
+            credentialSave = saveProviderCredentials()?.also { save ->
+                scope.launch {
+                    val outcome = save.await()
+                    if (outcome.result != ProviderEditorCommitResult.SAVED) {
+                        viewModel.emitSnackbar(saveFailed)
+                    } else if (selection === before && outcome.saved != null) {
+                        selection = outcome.saved
+                    }
+                }
+            }
+        }
         prevPage = pagerState.currentPage
         fm.clearFocus()
         if (pagerState.currentPage !in visitedPages) {
@@ -351,16 +308,22 @@ fun WelcomeScreen(
         // on every entry with the latest key; cancel on leave so an in-flight request
         // never lands off-screen (no list jump) and a stale key's result never wins.
         fetchJob?.cancel()
-        if (pagerState.currentPage == PAGE_MODEL_CONFIG && selectedProvider != null && selectedProvider != Constants.PROVIDER_LOCAL) {
+        val name = selectedProvider
+        if (pagerState.currentPage == PAGE_MODEL_CONFIG && name != null && name != Constants.PROVIDER_LOCAL) {
             isFetchingModels = true
+            val save = credentialSave
             fetchJob = scope.launch {
                 try {
-                    kotlinx.coroutines.delay(300) // debounce swipe-through + let async key save commit
-                    viewModel.fetchModelsForProvider(selectedProvider!!)
+                    kotlinx.coroutines.delay(300) // debounce swipe-through
+                    if (save == null || save.await().result == ProviderEditorCommitResult.SAVED) {
+                        viewModel.fetchModelsForProvider(name)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {
-                    // Cancellation or network failure: keep whatever the list already shows.
+                    // Keep the previous list on network failure.
                 } finally {
-                    isFetchingModels = false
+                    if (fetchJob === coroutineContext[Job]) isFetchingModels = false
                 }
             }
         } else {
@@ -423,7 +386,7 @@ fun WelcomeScreen(
                                 PAGE_PROVIDER -> ProviderPage(
                                     providers = allProviders,
                                     selected = selectedProvider,
-                                    onSelect = { selectedProvider = it; apiKeyText = ""; baseUrlText = "" },
+                                    onSelect = ::selectProvider,
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 36.dp).alpha(contentAlpha),
                                     configuredProviders = configuredAccounts + existingApiKeys.map { it.provider }.toSet() + existingProviderUrls.filter { it.value.isNotBlank() }.keys
                                 )
@@ -434,7 +397,7 @@ fun WelcomeScreen(
                                             state = account,
                                             modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).alpha(contentAlpha),
                                             onSignIn = {
-                                                viewModel.settings.addBuiltInProvider(providerName)
+                                                viewModel.settings.providers.addBuiltIn(providerName)
                                                 container.launchAccountAction(providerName, signIn = true)
                                             },
                                             onSignOut = { container.launchAccountAction(providerName, signIn = false) },
@@ -464,8 +427,7 @@ fun WelcomeScreen(
                                     val models = if (selectedProvider == Constants.PROVIDER_LOCAL) lModels else pModels
                                     val applyModel: (String) -> Unit = { id ->
                                         selectedModelId = id
-                                        viewModel.settings.setSelectedModel(id)
-                                        viewModel.settings.setEnabledModels(setOf(id))
+                                        viewModel.settings.models.selectWelcome(id)
                                     }
                                     // Auto-apply the first model whenever the current selection
                                     // isn't in the list (initial load, or after a provider/key change).
@@ -485,8 +447,8 @@ fun WelcomeScreen(
                                     )
                                 }
                                 PAGE_AUTO_BACKUP -> AutoBackupPage(
-                                    enabled = autoBackupEnabled,
-                                    onToggle = { viewModel.dataControl.setAutoBackupEnabled(it) },
+                                    enabled = backup.enabled,
+                                    onToggle = { viewModel.dataControl.backup.setAutoBackupEnabled(it) },
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 36.dp).alpha(contentAlpha)
                                 )
                                 else -> {
@@ -521,7 +483,7 @@ fun WelcomeScreen(
                                 index == PAGE_API_KEY && selectedProvider == Constants.PROVIDER_LOCAL -> stringResource(R.string.onboarding_gguf_desc)
                                 index == PAGE_API_KEY && selectedProvider == Constants.PROVIDER_OLLAMA -> stringResource(R.string.onboarding_ollama_desc)
                                 index == PAGE_API_KEY && isCustomProvider -> stringResource(R.string.onboarding_custom_desc)
-                                index == PAGE_API_KEY && selectedProvider != null -> stringResource(R.string.onboarding_api_key_for, selectedProvider!!)
+                                index == PAGE_API_KEY && selectedProvider != null -> stringResource(R.string.onboarding_api_key_for, selectedProvider)
                                 else -> page.description
                             }
                             val isCurrent = pagerState.currentPage == index
@@ -598,7 +560,6 @@ fun WelcomeScreen(
                                 else {
                                     // Credentials are saved by the page-leave effect (covers both
                                     // swipe and this button), so we only advance here.
-                                    if (pagerState.currentPage == PAGE_PROVIDER && selectedProvider != null && selectedProvider != Constants.PROVIDER_LOCAL) apiKeyText = ""
                                     scope.launch {
                                         val targetPage = pagerState.currentPage + 1
                                         if (motionPolicy.allowProgrammaticScrollMotion) {
@@ -741,7 +702,7 @@ private fun AutoBackupPage(enabled: Boolean, onToggle: (Boolean) -> Unit, modifi
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(stringResource(R.string.auto_backup_title), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
-                    Text(stringResource(R.string.auto_backup_subtitle), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(stringResource(if (enabled) R.string.home_backup_warning else R.string.auto_backup_subtitle), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Spacer(Modifier.width(16.dp))
                 Switch(checked = enabled, onCheckedChange = onToggle)

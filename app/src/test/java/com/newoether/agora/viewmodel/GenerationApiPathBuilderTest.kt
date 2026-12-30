@@ -31,6 +31,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GenerationApiPathBuilderTest {
+    @Test fun endpointCredentialsAreNotRenderedInSnapshotDiagnostics() {
+        val config = generationConfig().copy(endpoint = GenerationEndpoint("sensitive-api-key", "private-url"))
+        assertFalse(config.toString().contains("sensitive-api-key"))
+        assertFalse(config.toString().contains("private-url"))
+    }
+
     @Test
     fun `caller snapshot produces compact-bounded path and exact provider config`() = runTest {
         val repository = mockk<ConversationRepository>(relaxed = true)
@@ -47,8 +53,15 @@ class GenerationApiPathBuilderTest {
             GenerationApiPathRequest(
                 parentId = model.id,
                 conversationId = "conversation",
-                config = generationConfig().copy(anthropicCacheEnabled = false, anthropicCacheTtl = "5m"),
-                context = GenerationContext(),
+                config = generationConfig().let { source ->
+                    source.copy(
+                        providerOptions = source.providerOptions.copy(
+                            anthropicCacheEnabled = false,
+                            anthropicCacheTtl = "5m",
+                        ),
+                    )
+                },
+                context = ToolAdmission(),
                 loadedMessages = listOf(message("old", null, 0), compact, user, model),
             ),
         )
@@ -75,27 +88,29 @@ class GenerationApiPathBuilderTest {
             conversations = repository,
             generationErrorFormatter = { it },
             toolDefinitions = object : GenerationToolDefinitionSource {
-                override fun definitions(context: GenerationContext): List<ToolDefinition> {
+                override fun definitions(context: ToolAdmission): List<ToolDefinition> {
                     fullDefinitionReads++
                     error("Low Context Mode must not read the full tool set")
                 }
 
-                override fun minimalDefinitions(context: GenerationContext): List<ToolDefinition> =
+                override fun minimalDefinitions(context: ToolAdmission): List<ToolDefinition> =
                     listOf(minimal)
             },
         )
         val user = message("user", null, 0, Participant.USER)
-        val config = generationConfig().copy(
-            effectiveSystemPrompt = null,
-            lowContextModeEnabled = true,
-        )
+        val config = generationConfig().let { source ->
+            source.copy(
+                prompt = source.prompt.copy(effectiveSystemPrompt = null),
+                lowContextModeEnabled = true,
+            )
+        }
 
         val path = builder.build(
             GenerationApiPathRequest(
                 parentId = user.id,
                 conversationId = "conversation",
                 config = config,
-                context = GenerationContext(),
+                context = ToolAdmission(),
                 loadedMessages = listOf(user),
             ),
         )
@@ -123,30 +138,38 @@ class GenerationApiPathBuilderTest {
                     parentId = user.id,
                     conversationId = "conversation",
                     config = config,
-                    context = GenerationContext(),
+                    context = ToolAdmission(),
                     loadedMessages = listOf(user),
                 ),
             ).providerConfig.includeAssistantReasoning
-        val deepSeek = generationConfig(Constants.PROVIDER_DEEPSEEK).copy(
-            modelId = "deepseek-chat",
-            thinkingEnabled = true,
-        )
+        val deepSeek = generationConfig(Constants.PROVIDER_DEEPSEEK).let { source ->
+            source.copy(
+                modelId = "deepseek-chat",
+                reasoning = source.reasoning.copy(thinkingEnabled = true),
+            )
+        }
         assertTrue(build(deepSeek))
         assertTrue(build(deepSeek.copy(providerName = "Relay")))
         assertFalse(build(deepSeek, withTools = false))
-        assertFalse(build(deepSeek.copy(responsesApiEnabled = true)))
-        assertFalse(build(deepSeek.copy(thinkingEnabled = false)))
+        assertFalse(build(deepSeek.copy(
+            providerOptions = deepSeek.providerOptions.copy(responsesApiEnabled = true),
+        )))
+        assertFalse(build(deepSeek.copy(reasoning = deepSeek.reasoning.copy(thinkingEnabled = false))))
     }
 
     @Test
     fun `replay reasoning setting forces reasoning accounting without deepseek policy`() = runTest {
         val repository = mockk<ConversationRepository>(relaxed = true)
         val user = message("user", null, 0, Participant.USER)
-        val config = generationConfig("Custom").copy(
-            modelId = "plain-model",
-            thinkingEnabled = false,
-            replayReasoningInHistory = true,
-        )
+        val config = generationConfig("Custom").let { source ->
+            source.copy(
+                modelId = "plain-model",
+                reasoning = source.reasoning.copy(
+                    thinkingEnabled = false,
+                    replayReasoningInHistory = true,
+                ),
+            )
+        }
         val path = GenerationApiPathBuilder(
             conversations = repository,
             generationErrorFormatter = { it },
@@ -156,7 +179,7 @@ class GenerationApiPathBuilderTest {
                 parentId = user.id,
                 conversationId = "conversation",
                 config = config,
-                context = GenerationContext(),
+                context = ToolAdmission(),
                 loadedMessages = listOf(user),
             ),
         )
@@ -199,7 +222,7 @@ class GenerationApiPathBuilderTest {
                     parentId = latest.id,
                     conversationId = "conversation",
                     config = generationConfig(),
-                    context = GenerationContext(),
+                    context = ToolAdmission(),
                     loadedMessages = listOf(old, successful, middle, invalid, latest),
                 ),
             )
@@ -233,7 +256,7 @@ class GenerationApiPathBuilderTest {
                 parentId = latest.id,
                 conversationId = "conversation",
                 config = generationConfig(),
-                context = GenerationContext(),
+                context = ToolAdmission(),
                 loadedMessages = listOf(old, compact, latest),
             ),
         )
@@ -263,7 +286,7 @@ class GenerationApiPathBuilderTest {
                 parentId = placeholder.parentId,
                 conversationId = "conversation",
                 config = generationConfig(),
-                context = GenerationContext(),
+                context = ToolAdmission(),
                 loadedMessages = listOf(oldUser, stoppedModel, queuedUser, placeholder),
             ),
         )
@@ -336,7 +359,7 @@ class GenerationApiPathBuilderTest {
                 parentId = placeholder.parentId,
                 conversationId = "conversation",
                 config = generationConfig(),
-                context = GenerationContext(),
+                context = ToolAdmission(),
                 loadedMessages = listOf(oldUser, failedModel, followUp, placeholder),
             ),
         )
@@ -390,7 +413,7 @@ class GenerationApiPathBuilderTest {
                 parentId = model.id,
                 conversationId = "conversation",
                 config = generationConfig(),
-                context = GenerationContext(),
+                context = ToolAdmission(),
                 loadedMessages = listOf(old, failed, user, model),
             ),
         )
@@ -426,7 +449,7 @@ class GenerationApiPathBuilderTest {
                 parentId = "user",
                 conversationId = "conversation",
                 config = generationConfig(),
-                context = GenerationContext(),
+                context = ToolAdmission(),
             ),
         )
 
@@ -453,8 +476,12 @@ class GenerationApiPathBuilderTest {
             GenerationApiPathRequest(
                 parentId = message.id,
                 conversationId = "conversation",
-                config = generationConfig("OpenAI Compatible").copy(promptCacheKeyEnabled = true),
-                context = GenerationContext(),
+                config = generationConfig("OpenAI Compatible").let { source ->
+                    source.copy(
+                        providerOptions = source.providerOptions.copy(promptCacheKeyEnabled = true),
+                    )
+                },
+                context = ToolAdmission(),
                 loadedMessages = listOf(message),
             ),
         )
@@ -463,7 +490,7 @@ class GenerationApiPathBuilderTest {
                 parentId = message.id,
                 conversationId = "conversation",
                 config = generationConfig("OpenAI Compatible"),
-                context = GenerationContext(),
+                context = ToolAdmission(),
                 loadedMessages = listOf(message),
             ),
         )
@@ -476,7 +503,7 @@ class GenerationApiPathBuilderTest {
                 parentId = message.id,
                 conversationId = id,
                 config = generationConfig(provider),
-                context = GenerationContext(),
+                context = ToolAdmission(),
                 loadedMessages = listOf(message),
             ),
         ).providerConfig.sessionId
@@ -505,7 +532,8 @@ class GenerationApiPathBuilderTest {
         val path = builder.build(GenerationApiPathRequest(
             parentId = user.id, conversationId = "conversation",
             config = generationConfig().copy(modelId = "OpenAI:claude-sonnet-4-5"),
-            context = GenerationContext(imageTranscriptionEnabled = true),
+            context = ToolAdmission(),
+                imageTranscriptionEnabled = true,
             loadedMessages = listOf(user),
         ))
         assertTrue(path.providerConfig.includeImages)
@@ -521,12 +549,20 @@ class GenerationApiPathBuilderTest {
     private fun generationConfig(providerName: String = "provider") = GenerationConfig(
         providerName = providerName,
         modelId = "model-id",
-        apiKey = "key",
-        effectiveSystemPrompt = "system",
-        codeExecutionEnabled = false,
-        googleSearchEnabled = false,
-        thinkingEnabled = false,
-        baseUrl = null,
+        endpoint = GenerationEndpoint(
+            apiKey = "key",
+            baseUrl = null,
+        ),
+        prompt = GenerationPrompt(
+            effectiveSystemPrompt = "system",
+        ),
+        providerOptions = GenerationProviderOptions(
+            codeExecutionEnabled = false,
+            googleSearchEnabled = false,
+        ),
+        reasoning = GenerationReasoning(
+            thinkingEnabled = false,
+        ),
     )
 
     private fun toolDefinition() = ToolDefinition(

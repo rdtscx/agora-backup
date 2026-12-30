@@ -1,5 +1,8 @@
 package com.newoether.agora.mcp
 
+import com.newoether.agora.api.OAuthLogin
+import com.newoether.agora.api.OAuthSession
+import com.newoether.agora.tool.McpAccess
 import com.newoether.agora.api.LlmProvider
 import com.newoether.agora.api.OAuthTokenSource
 import com.newoether.agora.api.ProviderConfig
@@ -21,7 +24,6 @@ import com.newoether.agora.tool.ToolExecutionResult
 import com.newoether.agora.util.Constants
 import com.newoether.agora.util.DebugLog
 import com.newoether.agora.util.CloudDebugLog
-import com.newoether.agora.viewmodel.GenerationContext
 import com.sun.net.httpserver.HttpServer
 import io.mockk.Runs
 import io.mockk.every
@@ -55,7 +57,7 @@ import java.util.concurrent.TimeUnit
 /** Captures production requests; the registry is the only mocked discovery boundary. */
 class McpPromptCacheWireTest {
     private val registry = mockk<McpRegistry>()
-    private val context = mockk<GenerationContext>(relaxed = true)
+    private val context = mockk<McpAccess>(relaxed = true)
     private val mcp = McpToolProvider(registry)
     private var catalog = emptyList<McpToolDescriptor>()
     private var directory = EMPTY_DIRECTORY
@@ -72,6 +74,7 @@ class McpPromptCacheWireTest {
         every { CloudDebugLog.w(any(), any()) } just Runs
         // Configured names stay fixed while runtime catalog/directory state changes below.
         every { context.mcpToolsEnabled } returns true
+        every { registry.isEnabled } returns true
         every { registry.enabledServerNames() } returns listOf("config" to "Config Server")
         every { registry.listServers(any(), any()) } answers { directory }
         every { registry.searchTools(any(), any(), any(), any()) } answers {
@@ -375,7 +378,7 @@ class McpPromptCacheWireTest {
         transport: Transport,
         config: ProviderConfig,
         history: List<ChatMessage>,
-        provider: LlmProvider = transport.provider(),
+        provider: LlmProvider = transport.provider(server.baseUrl),
         expectedSession: String? = if (transport == Transport.ACCOUNT) CACHE_KEY else null,
     ): ByteArray {
         val definitions = mcp.definitions(context)
@@ -559,12 +562,13 @@ class McpPromptCacheWireTest {
         GEMINI("gemini-2.5-flash", "contents"),
         OLLAMA("qwen3:8b", "messages");
 
-        fun provider(): LlmProvider = when (this) {
+        fun provider(baseUrl: String): LlmProvider = when (this) {
             CHAT, RESPONSES -> OpenAiProvider()
             ACCOUNT -> ChatGptProvider(object : OAuthTokenSource {
-                override val signedIn = true
-                override suspend fun accessToken() = "local-fixture"
-                override suspend fun onUnauthorized() = false
+                override val login = OAuthLogin(baseUrl)
+                private val active = OAuthSession(login, "local-fixture")
+                override suspend fun session(expected: OAuthLogin?) = active.takeIf { it.login === expected }
+                override suspend fun onUnauthorized(rejected: OAuthSession): OAuthSession? = null
             })
             ANTHROPIC -> AnthropicProvider()
             GEMINI -> GeminiProvider()

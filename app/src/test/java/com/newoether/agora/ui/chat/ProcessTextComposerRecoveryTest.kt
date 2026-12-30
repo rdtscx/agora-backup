@@ -14,7 +14,6 @@ import com.newoether.agora.data.local.ChatDatabase
 import com.newoether.agora.data.local.ChatEntity
 import com.newoether.agora.data.repository.ConversationRepository
 import com.newoether.agora.data.repository.ConversationSettingsTransferCoordinator
-import com.newoether.agora.data.repository.SettingsRepository
 import com.newoether.agora.viewmodel.AttachmentImportProcessor
 import com.newoether.agora.viewmodel.ComposerDraftController
 import com.newoether.agora.viewmodel.ComposerDraftPersistence
@@ -192,16 +191,21 @@ internal class ProcessTextComposerRecoveryTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default).also(scopes::add)
         val repository = ConversationRepository(database.chatDao(), database, scheduleMaintenance = {})
         val workspace = ConversationWorkspaceStore(repository,
-            mockk<SettingsRepository>(relaxed = true),
+            mockk(relaxed = true),
             mockk<ConversationSettingsTransferCoordinator>(relaxed = true), scope)
         val persistence = object : ComposerDraftPersistence by workspace {
-            override suspend fun updateDraft(ownerId: String, text: String, attachmentsJson: String?) {
+            override suspend fun updateDraft(
+                ownerId: String,
+                text: String,
+                attachmentsJson: String?,
+                expected: com.newoether.agora.viewmodel.ConversationWorkspaceDraft?,
+            ) {
                 check(!failWrites()) { "Injected draft write failure" }
-                workspace.updateDraft(ownerId, text, attachmentsJson)
+                workspace.updateDraft(ownerId, text, attachmentsJson, expected)
             }
         }
         return ConversationComposerController(scope,
-            ComposerDraftController(persistence, repository), AttachmentImportProcessor(app))
+            ComposerDraftController(persistence, repository.drafts::deleteUnreferencedDraftAttachmentFiles), AttachmentImportProcessor(app))
     }
 
     private fun load(controller: ConversationComposerController): String =

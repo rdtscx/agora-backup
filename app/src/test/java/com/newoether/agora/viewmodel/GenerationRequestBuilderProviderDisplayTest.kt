@@ -1,5 +1,6 @@
 package com.newoether.agora.viewmodel
 
+import com.newoether.agora.data.ProviderRequestDefaults
 import android.content.Context
 import com.newoether.agora.R
 import com.newoether.agora.api.ProviderConfig
@@ -8,11 +9,7 @@ import com.newoether.agora.data.ConversationSettings
 import com.newoether.agora.data.CustomProviderConfig
 import com.newoether.agora.data.CustomEndpointProtocol
 import com.newoether.agora.data.MemoryManager
-import com.newoether.agora.data.PredefinedVariables
-import com.newoether.agora.data.PromptItemType
-import com.newoether.agora.data.PromptTemplateItem
 import com.newoether.agora.data.SkillManager
-import com.newoether.agora.data.SystemPromptEntry
 import com.newoether.agora.data.local.ChatEntity
 import com.newoether.agora.data.local.NewChatPersistEntity
 import com.newoether.agora.data.repository.ConversationRepository
@@ -44,15 +41,15 @@ class GenerationRequestBuilderProviderDisplayTest {
     fun askUserTimeoutIsFrozenForTheAdmittedContextAndChangesForTheNextRun() = runTest {
         val fixture = RequestBuilderFixture(Constants.PROVIDER_OPENAI, false)
         val timeoutMinutes = MutableStateFlow(1)
-        every { fixture.settings.askUserTimeoutMinutes } returns timeoutMinutes
+        every { fixture.settings.tools.askUserTimeoutMinutes.state } returns timeoutMinutes
         val first = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
-        assertEquals(1, first.context.askUserTimeoutMinutes)
+        assertEquals(1, first.context.actions.ask.askUserTimeoutMinutes)
 
         timeoutMinutes.value = 60
         val next = fixture.builder.captureAdmissionSnapshot("conversation", "next-run", fixture.modelId)
 
-        assertEquals(60, next.context.askUserTimeoutMinutes)
-        assertEquals(1, first.context.askUserTimeoutMinutes)
+        assertEquals(60, next.context.actions.ask.askUserTimeoutMinutes)
+        assertEquals(1, first.context.actions.ask.askUserTimeoutMinutes)
     }
 
     @Test
@@ -60,8 +57,8 @@ class GenerationRequestBuilderProviderDisplayTest {
         val fixture = RequestBuilderFixture(Constants.PROVIDER_OPENAI, false)
         val todoEnabled = MutableStateFlow(true)
         val subagentEnabled = MutableStateFlow(true)
-        every { fixture.settings.todoEnabled } returns todoEnabled
-        every { fixture.settings.subagentToolsEnabled } returns subagentEnabled
+        every { fixture.settings.tools.todoEnabled.state } returns todoEnabled
+        every { fixture.settings.automation.subagentToolsEnabled.state } returns subagentEnabled
         val todoTools = com.newoether.agora.tool.TodoToolProvider(fixture.conversations)
         val subagentTools = com.newoether.agora.tool.SubagentToolProvider(mockk())
         for (todo in listOf(false, true)) {
@@ -71,12 +68,12 @@ class GenerationRequestBuilderProviderDisplayTest {
                 val admitted = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
                 val projected = fixture.builder.captureContextProjectionSnapshot("conversation", fixture.modelId)
                 for (context in listOf(admitted.context, projected.context)) {
-                    assertEquals(todo, context.todoEnabled)
-                    assertEquals(subagent, context.subagentToolsEnabled)
-                    assertEquals(if (todo) 2 else 0, todoTools.definitions(context).size)
-                    assertEquals(if (subagent) 5 else 0, subagentTools.definitions(context).size)
-                    assertTrue(context.shellEnabled)
-                    assertTrue(context.accessPastConversations)
+                    assertEquals(todo, context.plans.todoEnabled)
+                    assertEquals(subagent, context.actions.subagents.subagentToolsEnabled)
+                    assertEquals(if (todo) 2 else 0, todoTools.definitionsFor(context).size)
+                    assertEquals(if (subagent) 5 else 0, subagentTools.definitionsFor(context).size)
+                    assertTrue(context.shell.shellEnabled)
+                    assertTrue(context.history.accessPastConversations)
                 }
             }
         }
@@ -87,23 +84,23 @@ class GenerationRequestBuilderProviderDisplayTest {
         val fixture = RequestBuilderFixture(Constants.PROVIDER_OPENAI, false)
         val todoEnabled = MutableStateFlow(true)
         val subagentEnabled = MutableStateFlow(true)
-        every { fixture.settings.todoEnabled } returns todoEnabled
-        every { fixture.settings.subagentToolsEnabled } returns subagentEnabled
+        every { fixture.settings.tools.todoEnabled.state } returns todoEnabled
+        every { fixture.settings.automation.subagentToolsEnabled.state } returns subagentEnabled
         val admitted = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
         todoEnabled.value = false
         subagentEnabled.value = false
-        assertTrue(admitted.context.todoEnabled)
-        assertTrue(admitted.context.subagentToolsEnabled)
+        assertTrue(admitted.context.plans.todoEnabled)
+        assertTrue(admitted.context.actions.subagents.subagentToolsEnabled)
         val disabled = fixture.builder.captureAdmissionSnapshot("conversation", "next-run", fixture.modelId)
         val projected = fixture.builder.captureContextProjectionSnapshot("conversation", fixture.modelId)
         for (context in listOf(disabled.context, projected.context)) {
-            assertFalse(context.todoEnabled)
-            assertFalse(context.subagentToolsEnabled)
+            assertFalse(context.plans.todoEnabled)
+            assertFalse(context.actions.subagents.subagentToolsEnabled)
         }
         todoEnabled.value = true
         subagentEnabled.value = true
-        assertFalse(disabled.context.todoEnabled)
-        assertFalse(disabled.context.subagentToolsEnabled)
+        assertFalse(disabled.context.plans.todoEnabled)
+        assertFalse(disabled.context.actions.subagents.subagentToolsEnabled)
     }
 
     @Test
@@ -111,8 +108,8 @@ class GenerationRequestBuilderProviderDisplayTest {
         val fixture = RequestBuilderFixture(Constants.PROVIDER_OPENAI, false)
         val todoEnabled = MutableStateFlow(true)
         val subagentEnabled = MutableStateFlow(true)
-        every { fixture.settings.todoEnabled } returns todoEnabled
-        every { fixture.settings.subagentToolsEnabled } returns subagentEnabled
+        every { fixture.settings.tools.todoEnabled.state } returns todoEnabled
+        every { fixture.settings.automation.subagentToolsEnabled.state } returns subagentEnabled
         coEvery { fixture.conversations.getConversation("conversation") } returns
             ChatEntity("conversation", "Child", parentConversationId = "parent")
         for (todo in listOf(false, true)) {
@@ -122,11 +119,11 @@ class GenerationRequestBuilderProviderDisplayTest {
                 val admitted = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
                 val projected = fixture.builder.captureContextProjectionSnapshot("conversation", fixture.modelId)
                 for (context in listOf(admitted.context, projected.context)) {
-                    assertEquals(todo, context.todoEnabled)
-                    assertFalse(context.subagentToolsEnabled)
-                    assertFalse(context.accessPastConversations)
-                    assertTrue(context.shellEnabled)
-                    assertTrue(context.skillReadAccess)
+                    assertEquals(todo, context.plans.todoEnabled)
+                    assertFalse(context.actions.subagents.subagentToolsEnabled)
+                    assertFalse(context.history.accessPastConversations)
+                    assertTrue(context.shell.shellEnabled)
+                    assertTrue(context.skills.skillReadAccess)
                 }
             }
         }
@@ -141,29 +138,19 @@ class GenerationRequestBuilderProviderDisplayTest {
         val admitted = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
         val projected = fixture.builder.captureContextProjectionSnapshot("conversation", fixture.modelId)
         for (context in listOf(admitted.context, projected.context)) {
-            assertFalse(context.subagentToolsEnabled)
-            assertFalse(context.accessPastConversations)
-            assertTrue(context.shellEnabled)
-            assertTrue(context.skillReadAccess)
-            assertEquals(listOf(fixture.modelId), context.enabledModelIds)
+            assertFalse(context.actions.subagents.subagentToolsEnabled)
+            assertFalse(context.history.accessPastConversations)
+            assertTrue(context.shell.shellEnabled)
+            assertTrue(context.skills.skillReadAccess)
+            assertTrue(context.actions.subagents.subagentModelIds.isNullOrEmpty())
         }
         coVerify(exactly = 0) { fixture.conversations.getConversation("parent") }
-    }
-    @Test
-    fun enabledModelIdsAreCompleteSortedAndFrozenAtAdmission() = runTest {
-        val fixture = RequestBuilderFixture(Constants.PROVIDER_OPENAI, false)
-        val models = MutableStateFlow(setOf("Z:last", fixture.modelId, "A:first"))
-        every { fixture.settings.enabledModels } returns models
-        val admitted = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
-        models.value = emptySet()
-        assertEquals(listOf("A:first", fixture.modelId, "Z:last"), admitted.context.enabledModelIds)
-        assertTrue(admitted.context.subagentToolsEnabled)
     }
     @Test
     fun foregroundExistingAdmissionWaitsForSettingsThenUsesCapturedConversation() = runTest {
         val fixture = RequestBuilderFixture(Constants.PROVIDER_OPENAI, false)
         val gate = CompletableDeferred<Unit>()
-        coEvery { fixture.settings.awaitInitialLoad() } coAnswers { gate.await() }
+        coEvery { fixture.settings.awaitInitialLoad() } coAnswers { gate.await(); fixture.directory }
         coEvery { fixture.conversations.getConversation("conversation") } returns
             ChatEntity("conversation", "Existing")
         val target = ForegroundSendTarget(
@@ -174,7 +161,7 @@ class GenerationRequestBuilderProviderDisplayTest {
         }
         runCurrent()
         assertFalse(pending.isCompleted)
-        coVerify(exactly = 0) { fixture.providerRegistry.awaitInitialSync() }
+        coVerify(exactly = 0) { fixture.providerRegistry.capture() }
         coVerify(exactly = 0) { fixture.conversations.getConversation(any()) }
         gate.complete(Unit)
         val admission = requireNotNull(pending.await())
@@ -207,7 +194,7 @@ class GenerationRequestBuilderProviderDisplayTest {
         }
         runCurrent()
         assertFalse(pending.isCompleted)
-        coVerify(exactly = 0) { fixture.settings.awaitActiveKey(any()) }
+        verify(exactly = 0) { fixture.directory.activeKey(any()) }
         gate.complete(persisted)
         val admission = requireNotNull(pending.await())
         assertEquals(target, admission.target)
@@ -216,7 +203,7 @@ class GenerationRequestBuilderProviderDisplayTest {
         assertEquals(capturedSettings, admission.newConversationSettings)
         assertEquals("frozen draft", admission.newChatPersistSnapshot?.draftText)
         assertEquals("older:model", admission.newChatPersistSnapshot?.modelId)
-        assertFalse(admission.generationSnapshot.config.codeExecutionEnabled)
+        assertFalse(admission.generationSnapshot.config.providerOptions.codeExecutionEnabled)
         coVerify(exactly = 0) { fixture.conversations.getConversation(any()) }
     }
 
@@ -224,7 +211,7 @@ class GenerationRequestBuilderProviderDisplayTest {
     fun foregroundAdmissionCancellationDuringProviderWaitDoesNotReadConversation() = runTest {
         val fixture = RequestBuilderFixture(Constants.PROVIDER_OPENAI, false)
         val gate = CompletableDeferred<Unit>()
-        coEvery { fixture.providerRegistry.awaitInitialSync() } coAnswers { gate.await() }
+        coEvery { fixture.providerRegistry.capture() } coAnswers { gate.await(); fixture.directory }
         val target = ForegroundSendTarget(
             "conversation", "conversation", "run", false, null, fixture.modelId,
         )
@@ -238,7 +225,7 @@ class GenerationRequestBuilderProviderDisplayTest {
         runCurrent()
         assertTrue(pending.isCancelled)
         coVerify(exactly = 0) { fixture.conversations.getConversation(any()) }
-        coVerify(exactly = 0) { fixture.settings.awaitActiveKey(any()) }
+        verify(exactly = 0) { fixture.directory.activeKey(any()) }
     }
 
     @Test
@@ -249,17 +236,17 @@ class GenerationRequestBuilderProviderDisplayTest {
         val target = ForegroundSendTarget("conversation", "conversation", "run", false, null, "")
         assertNull(fixture.builder.prepareForegroundSend(target, ConversationComposerSnapshot(), validationContext, fixture.snackbars::add))
         assertEquals(listOf("Select a model"), fixture.snackbars)
-        coVerify(exactly = 0) { fixture.providerRegistry.awaitInitialSync() }
+        coVerify(exactly = 0) { fixture.providerRegistry.capture() }
     }
 
     @Test
     fun serviceTierSnapshotUsesEachActualModelAndKeepsSavedSelection() = runTest {
         val fixture = RequestBuilderFixture(Constants.PROVIDER_OPENAI, false)
         val saved = MutableStateFlow("ultrafast")
-        every { fixture.settings.openAiServiceTierEnabled } returns MutableStateFlow(true)
-        every { fixture.settings.openAiServiceTier } returns saved
-        every { fixture.settings.openAiResponsesApiEnabled } returns MutableStateFlow(true)
-        every { fixture.settings.contextCompactModel } returns
+        every { fixture.settings.generation.openAiServiceTierEnabled.state } returns MutableStateFlow(true)
+        every { fixture.settings.generation.openAiServiceTier.state } returns saved
+        every { fixture.directory.defaults } returns ProviderRequestDefaults(responsesApi = true)
+        every { fixture.settings.compaction.contextCompactModel.state } returns
             MutableStateFlow("${Constants.PROVIDER_OPENAI}:gpt-5.6-sol")
 
         val snapshot = fixture.builder.captureAdmissionSnapshot(
@@ -269,15 +256,15 @@ class GenerationRequestBuilderProviderDisplayTest {
         assertEquals("gpt-5.6-sol", snapshot.automaticCompact.generationConfig.modelId)
         assertEquals("ultrafast", saved.value)
         saved.value = "default"
-        assertEquals("fast", snapshot.config.openAiServiceTier)
-        assertEquals("ultrafast", snapshot.automaticCompact.generationConfig.openAiServiceTier)
+        assertEquals("fast", snapshot.config.providerOptions.openAiServiceTier)
+        assertEquals("ultrafast", snapshot.automaticCompact.generationConfig.providerOptions.openAiServiceTier)
         assertEquals("default", saved.value)
 
         val disabled = fixture.builder.captureContextProjectionSnapshot(
             "conversation", "${Constants.PROVIDER_OPENAI}:gpt-4o",
             conversationSettingsOverride = ConversationSettings(openAiServiceTierEnabled = false),
         )
-        assertNull(disabled.config.openAiServiceTier)
+        assertNull(disabled.config.providerOptions.openAiServiceTier)
     }
 
     @Test
@@ -289,36 +276,42 @@ class GenerationRequestBuilderProviderDisplayTest {
             anthropicCacheEnabled = false, anthropicCacheTtl = "5m",
         )
         val providers = MutableStateFlow(listOf(custom))
-        every { fixture.settings.customProviders } returns providers
-        every { fixture.settings.contextCompactModel } returns MutableStateFlow("${custom.providerId}:model")
-        every { fixture.settings.imageTranscriptionModel } returns MutableStateFlow("${custom.providerId}:vision")
-        every { fixture.providerRegistry.providerForModel(any()) } answers { firstArg<String>().substringBefore(':') }
+        every { fixture.settings.providers.customProviders } returns providers
+        every { fixture.settings.compaction.contextCompactModel.state } returns MutableStateFlow("${custom.providerId}:model")
+        every { fixture.settings.images.imageTranscriptionEnabled.state } returns MutableStateFlow(true)
+        every { fixture.settings.images.imageTranscriptionEnabledModels } returns MutableStateFlow(setOf(fixture.modelId))
+        every { fixture.settings.images.imageTranscriptionModel.state } returns MutableStateFlow("${custom.providerId}:vision")
+        every { fixture.directory.providerForModel(any()) } answers { firstArg<String>().substringBefore(':') }
         val snapshot = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
         providers.value = listOf(custom.copy(anthropicCacheEnabled = true, anthropicCacheTtl = "1h"))
-        assertFalse(snapshot.config.anthropicCacheEnabled)
-        assertEquals("1h", snapshot.config.anthropicCacheTtl)
-        assertFalse(snapshot.automaticCompact.generationConfig.anthropicCacheEnabled)
-        assertEquals("5m", snapshot.automaticCompact.generationConfig.anthropicCacheTtl)
-        assertFalse(snapshot.context.transcriptionAnthropicCacheEnabled)
-        assertEquals("5m", snapshot.context.transcriptionAnthropicCacheTtl)
+        assertFalse(snapshot.config.providerOptions.anthropicCacheEnabled)
+        assertEquals("1h", snapshot.config.providerOptions.anthropicCacheTtl)
+        assertFalse(snapshot.automaticCompact.generationConfig.providerOptions.anthropicCacheEnabled)
+        assertEquals("5m", snapshot.automaticCompact.generationConfig.providerOptions.anthropicCacheTtl)
+        assertFalse(snapshot.transcription.transcriptionAnthropicCacheEnabled)
+        assertEquals("5m", snapshot.transcription.transcriptionAnthropicCacheTtl)
     }
     @Test
     fun cacheChoiceIsFrozenForGenerationCompactAndTranscription() = runTest {
         val fixture = RequestBuilderFixture(providerName = Constants.PROVIDER_ANTHROPIC, lowContextModeEnabled = false)
         val enabled = MutableStateFlow(false)
         val ttl = MutableStateFlow("5m")
-        every { fixture.settings.anthropicCacheEnabled } returns enabled
-        every { fixture.settings.anthropicCacheTtl } returns ttl
-        every { fixture.settings.imageTranscriptionModel } returns MutableStateFlow(fixture.modelId)
+        // The hot preview still has its defaults. Admission takes cache values from the captured directory.
+        every { fixture.directory.defaults } answers {
+            ProviderRequestDefaults(promptCache = enabled.value, cacheTtl = ttl.value)
+        }
+        every { fixture.settings.images.imageTranscriptionEnabled.state } returns MutableStateFlow(true)
+        every { fixture.settings.images.imageTranscriptionEnabledModels } returns MutableStateFlow(setOf(fixture.modelId))
+        every { fixture.settings.images.imageTranscriptionModel.state } returns MutableStateFlow(fixture.modelId)
         val snapshot = fixture.builder.captureAdmissionSnapshot("conversation", "run", fixture.modelId)
         enabled.value = true
         ttl.value = "1h"
-        assertFalse(snapshot.config.anthropicCacheEnabled)
-        assertEquals("5m", snapshot.config.anthropicCacheTtl)
-        assertFalse(snapshot.automaticCompact.generationConfig.anthropicCacheEnabled)
-        assertEquals("5m", snapshot.automaticCompact.generationConfig.anthropicCacheTtl)
-        assertFalse(snapshot.context.transcriptionAnthropicCacheEnabled)
-        assertEquals("5m", snapshot.context.transcriptionAnthropicCacheTtl)
+        assertFalse(snapshot.config.providerOptions.anthropicCacheEnabled)
+        assertEquals("5m", snapshot.config.providerOptions.anthropicCacheTtl)
+        assertFalse(snapshot.automaticCompact.generationConfig.providerOptions.anthropicCacheEnabled)
+        assertEquals("5m", snapshot.automaticCompact.generationConfig.providerOptions.anthropicCacheTtl)
+        assertFalse(snapshot.transcription.transcriptionAnthropicCacheEnabled)
+        assertEquals("5m", snapshot.transcription.transcriptionAnthropicCacheTtl)
     }
     @Test
     fun `preserve mode resolves the ordinary system prompt for the compact request`() = runTest {
@@ -338,11 +331,11 @@ class GenerationRequestBuilderProviderDisplayTest {
         // The compact request carries the ordinary template and resolver, so it renders the same
         // complete system prompt as a normal turn instead of a pre-resolved copy.
         val compactConfig = snapshot.automaticCompact.generationConfig
-        assertEquals(snapshot.config.promptTemplate, compactConfig.promptTemplate)
+        assertEquals(snapshot.config.prompt.promptTemplate, compactConfig.prompt.promptTemplate)
         assertEquals(
             RequestBuilderFixture.RESOLVED_SYSTEM_PROMPT,
             com.newoether.agora.api.ProviderConfig(
-                apiKey = "key", modelId = "model", requestResolver = compactConfig.requestResolver,
+                apiKey = "key", modelId = "model", requestResolver = compactConfig.prompt.requestResolver,
             ).resolveRequest(emptyList()).systemPrompt,
         )
     }
@@ -355,7 +348,7 @@ class GenerationRequestBuilderProviderDisplayTest {
         assertFalse(snapshot.automaticCompact.request.preserveSystemPrompt)
         assertEquals(
             RequestBuilderFixture.COMPACT_PROMPT,
-            snapshot.automaticCompact.generationConfig.effectiveSystemPrompt,
+            snapshot.automaticCompact.generationConfig.prompt.effectiveSystemPrompt,
         )
     }
     @Test
@@ -371,21 +364,21 @@ class GenerationRequestBuilderProviderDisplayTest {
                 )
             )
         )
-        every { settings.maxContextWindow } returns MutableStateFlow(128_000)
-        every { settings.defaultTemperature } returns MutableStateFlow(null)
-        every { settings.defaultMaxTokens } returns MutableStateFlow(null)
-        every { settings.defaultTopP } returns MutableStateFlow(null)
-        every { settings.defaultFrequencyPenalty } returns MutableStateFlow(null)
-        every { settings.defaultPresencePenalty } returns MutableStateFlow(null)
-        every { settings.codeExecutionEnabled } returns MutableStateFlow(false)
-        every { settings.googleSearchEnabled } returns MutableStateFlow(false)
+        every { settings.generation.maxContextWindow.state } returns MutableStateFlow(128_000)
+        every { settings.generation.defaultTemperature.state } returns MutableStateFlow(null)
+        every { settings.generation.defaultMaxTokens.state } returns MutableStateFlow(null)
+        every { settings.generation.defaultTopP.state } returns MutableStateFlow(null)
+        every { settings.generation.defaultFrequencyPenalty.state } returns MutableStateFlow(null)
+        every { settings.generation.defaultPresencePenalty.state } returns MutableStateFlow(null)
+        every { settings.generation.codeExecutionEnabled } returns MutableStateFlow(false)
+        every { settings.generation.googleSearchEnabled } returns MutableStateFlow(false)
         mockGenerationPreferences(settings)
-        every { settings.webSearchEnabled } returns MutableStateFlow(true)
+        every { settings.webSearch.webSearchEnabled.state } returns MutableStateFlow(true)
         every { settings.phoneUse } returns MutableStateFlow(com.newoether.agora.phone.PhoneUseSettings())
-        every { settings.shellEnabled } returns MutableStateFlow(true)
-        every { settings.askUserEnabled } returns MutableStateFlow(true)
-        every { settings.askUserTimeoutMinutes } returns MutableStateFlow(5)
-        every { settings.localLowContextModeEnabled } returns MutableStateFlow(true)
+        every { settings.tools.shellEnabled.state } returns MutableStateFlow(true)
+        every { settings.tools.askUserEnabled.state } returns MutableStateFlow(true)
+        every { settings.tools.askUserTimeoutMinutes.state } returns MutableStateFlow(5)
+        every { settings.localModels.lowContextMode.state } returns MutableStateFlow(true)
         val builder = GenerationRequestBuilder(
             settings = settings,
             convRepo = mockk<ConversationRepository>(),
@@ -430,19 +423,19 @@ class GenerationRequestBuilderProviderDisplayTest {
         )
 
         assertTrue(snapshot.config.lowContextModeEnabled)
-        assertNull(snapshot.config.effectiveSystemPrompt)
-        assertNull(snapshot.config.userPrepend)
-        assertNull(snapshot.config.userPostpend)
-        assertNull(snapshot.config.assistantPrepend)
-        assertNull(snapshot.config.assistantPostpend)
-        assertNull(snapshot.config.promptTemplate)
-        assertNull(snapshot.config.requestResolver)
-        assertFalse(snapshot.config.codeExecutionEnabled)
-        assertFalse(snapshot.config.googleSearchEnabled)
-        assertFalse(snapshot.config.openAiWebSearchEnabled)
-        assertFalse(snapshot.context.skillReadAccess)
-        assertFalse(snapshot.context.skillModifyAccess)
-        assertEquals("", snapshot.context.skillCatalog)
+        assertNull(snapshot.config.prompt.effectiveSystemPrompt)
+        assertNull(snapshot.config.prompt.userPrepend)
+        assertNull(snapshot.config.prompt.userPostpend)
+        assertNull(snapshot.config.prompt.assistantPrepend)
+        assertNull(snapshot.config.prompt.assistantPostpend)
+        assertNull(snapshot.config.prompt.promptTemplate)
+        assertNull(snapshot.config.prompt.requestResolver)
+        assertFalse(snapshot.config.providerOptions.codeExecutionEnabled)
+        assertFalse(snapshot.config.providerOptions.googleSearchEnabled)
+        assertFalse(snapshot.config.providerOptions.openAiWebSearchEnabled)
+        assertFalse(snapshot.context.skills.skillReadAccess)
+        assertFalse(snapshot.context.skills.skillModifyAccess)
+        assertTrue(snapshot.config.prompt.promptTemplate?.skillCatalog.isNullOrEmpty())
         coVerify(exactly = 1) { fixture.conversations.getConversation("conversation") }
         verify(exactly = 0) { fixture.memoryManager.getActiveMemory() }
         verify(exactly = 0) { fixture.skillManager.catalog() }
@@ -450,10 +443,10 @@ class GenerationRequestBuilderProviderDisplayTest {
         assertFalse(snapshot.automaticCompact.generationConfig.lowContextModeEnabled)
         assertEquals(
             RequestBuilderFixture.COMPACT_PROMPT,
-            snapshot.automaticCompact.generationConfig.effectiveSystemPrompt,
+            snapshot.automaticCompact.generationConfig.prompt.effectiveSystemPrompt,
         )
-        assertFalse(snapshot.automaticCompact.generationContext.skillReadAccess)
-        assertEquals("", snapshot.automaticCompact.generationContext.skillCatalog)
+        assertFalse(snapshot.automaticCompact.generationContext.skills.skillReadAccess)
+        assertTrue(snapshot.automaticCompact.generationConfig.prompt.promptTemplate?.skillCatalog.isNullOrEmpty())
     }
 
     @Test
@@ -469,14 +462,14 @@ class GenerationRequestBuilderProviderDisplayTest {
         )
 
         assertFalse(snapshot.config.lowContextModeEnabled)
-        assertEquals(RequestBuilderFixture.RESOLVED_SYSTEM_PROMPT, snapshot.config.effectiveSystemPrompt)
-        assertEquals("user-before|", snapshot.config.userPrepend)
-        assertEquals("|user-after", snapshot.config.userPostpend)
-        assertEquals("assistant-before|", snapshot.config.assistantPrepend)
-        assertEquals("|assistant-after", snapshot.config.assistantPostpend)
-        assertTrue(snapshot.config.promptTemplate != null)
-        assertTrue(snapshot.context.skillReadAccess)
-        assertEquals(RequestBuilderFixture.SKILL_CATALOG, snapshot.context.skillCatalog)
+        assertEquals(RequestBuilderFixture.RESOLVED_SYSTEM_PROMPT, snapshot.config.prompt.effectiveSystemPrompt)
+        assertEquals("user-before|", snapshot.config.prompt.userPrepend)
+        assertEquals("|user-after", snapshot.config.prompt.userPostpend)
+        assertEquals("assistant-before|", snapshot.config.prompt.assistantPrepend)
+        assertEquals("|assistant-after", snapshot.config.prompt.assistantPostpend)
+        assertTrue(snapshot.config.prompt.promptTemplate != null)
+        assertTrue(snapshot.context.skills.skillReadAccess)
+        assertEquals(RequestBuilderFixture.SKILL_CATALOG, snapshot.config.prompt.promptTemplate?.skillCatalog)
         verify { fixture.memoryManager.getActiveMemory() }
         verify { fixture.skillManager.catalog() }
     }
@@ -494,8 +487,8 @@ class GenerationRequestBuilderProviderDisplayTest {
             modelId = fixture.modelId,
         )
 
-        assertEquals(RequestBuilderFixture.RESOLVED_SYSTEM_PROMPT, snapshot.config.effectiveSystemPrompt)
-        assertFalse(snapshot.context.accessActiveMemory)
+        assertEquals(RequestBuilderFixture.RESOLVED_SYSTEM_PROMPT, snapshot.config.prompt.effectiveSystemPrompt)
+        assertFalse(snapshot.context.memory.accessActiveMemory)
         verify { fixture.memoryManager.getActiveMemory() }
     }
     @Test
@@ -509,7 +502,7 @@ class GenerationRequestBuilderProviderDisplayTest {
             runId = "run",
             modelId = fixture.modelId,
         )
-        val resolver = requireNotNull(snapshot.config.requestResolver)
+        val resolver = requireNotNull(snapshot.config.prompt.requestResolver)
         // Tool calls edit active memory and skills mid-run; later passes keep the captured text.
         every { fixture.memoryManager.getActiveMemory() } returns "edited mid-run"
         every { fixture.skillManager.catalog() } returns "- edited.md: edited mid-run"
@@ -537,11 +530,11 @@ class GenerationRequestBuilderProviderDisplayTest {
             assertEquals(
                 providerName,
                 RequestBuilderFixture.RESOLVED_SYSTEM_PROMPT,
-                snapshot.config.effectiveSystemPrompt,
+                snapshot.config.prompt.effectiveSystemPrompt,
             )
-            assertEquals(providerName, "user-before|", snapshot.config.userPrepend)
-            assertEquals(providerName, "|user-after", snapshot.config.userPostpend)
-            assertTrue(providerName, snapshot.config.promptTemplate != null)
+            assertEquals(providerName, "user-before|", snapshot.config.prompt.userPrepend)
+            assertEquals(providerName, "|user-after", snapshot.config.prompt.userPostpend)
+            assertTrue(providerName, snapshot.config.prompt.promptTemplate != null)
         }
     }
 
@@ -554,17 +547,18 @@ class GenerationRequestBuilderProviderDisplayTest {
         val gate = CompletableDeferred<Unit>()
         val events = mutableListOf<String>()
 
-        coEvery { providerRegistry.awaitInitialSync() } coAnswers {
+        val directory = mockk<ProviderDirectory>()
+        coEvery { providerRegistry.capture() } coAnswers {
             events += "await"
             gate.await()
             events += "synced"
+            directory
         }
-        every { providerRegistry.providerForModel(modelId) } answers {
+        every { directory.providerForModel(modelId) } answers {
             events += "resolve"
             providerName
         }
-        every { settings.resolveActiveKey(providerName) } returns "active-key"
-        every { providerRegistry.isConfigured(providerName, "active-key") } returns true
+        every { directory.isConfigured(providerName) } returns true
 
         val builder = GenerationRequestBuilder(
             settings = settings,
@@ -576,7 +570,7 @@ class GenerationRequestBuilderProviderDisplayTest {
             appContext = mockk<Context>(),
         )
 
-        val result = async { builder.awaitProviderKey(modelId) {} }
+        val result = async { builder.awaitConfiguredProvider(modelId) {} }
         runCurrent()
 
         assertEquals(listOf("await"), events)
@@ -586,14 +580,14 @@ class GenerationRequestBuilderProviderDisplayTest {
         runCurrent()
 
         assertEquals(
-            GenerationRequestBuilder.ProviderKey(providerName, "active-key"),
+            providerName,
             result.await(),
         )
         assertEquals(listOf("await", "synced", "resolve"), events)
     }
 
     @Test
-    fun `missing custom provider credentials show alias instead of stable id`() {
+    fun `missing custom provider credentials show alias instead of stable id`() = runTest {
         val providerId = "custom-provider-00000000-0000-4000-8000-000000000001"
         val providerAlias = "Relay X"
         val modelId = "$providerId:model"
@@ -602,12 +596,14 @@ class GenerationRequestBuilderProviderDisplayTest {
         val appContext = mockk<Context>()
         val snackbars = mutableListOf<String>()
 
-        every { settings.resolveActiveKey(providerId) } returns null
-        every { settings.customProviders } returns MutableStateFlow(
+        val directory = mockk<ProviderDirectory>()
+        coEvery { providerRegistry.capture() } returns directory
+        every { directory.customProviders } answers { settings.providers.customProviders.value }
+        every { settings.providers.customProviders } returns MutableStateFlow(
             listOf(CustomProviderConfig(name = providerAlias, id = providerId))
         )
-        every { providerRegistry.providerForModel(modelId) } returns providerId
-        every { providerRegistry.isConfigured(providerId, "") } returns false
+        every { directory.providerForModel(modelId) } returns providerId
+        every { directory.isConfigured(providerId) } returns false
         every {
             appContext.getString(R.string.no_api_key_for_provider, providerAlias)
         } returns "No credentials configured for $providerAlias."
@@ -622,179 +618,9 @@ class GenerationRequestBuilderProviderDisplayTest {
             appContext = appContext,
         )
 
-        assertNull(builder.resolveProviderKey(modelId, snackbars::add))
+        assertNull(builder.awaitConfiguredProvider(modelId, snackbars::add))
         assertEquals(1, snackbars.size)
         assertTrue(snackbars.single().contains(providerAlias))
         assertFalse(snackbars.single().contains(providerId))
     }
-}
-
-internal class RequestBuilderFixture(
-    providerName: String,
-    lowContextModeEnabled: Boolean,
-    compactPreserveSystemPrompt: Boolean = false,
-    accessActiveMemory: Boolean = true,
-    phoneReady: suspend (String) -> Boolean = { false },
-) {
-    companion object {
-        const val COMPACT_PROMPT = "compact prompt"
-        const val SKILL_CATALOG = "skill catalog"
-        const val RESOLVED_SYSTEM_PROMPT = "system|active memory|skill catalog"
-        private const val PROMPT_ID = "prompt-id"
-    }
-
-    val modelId = "$providerName:model"
-    val appContext = mockk<Context>()
-    val snackbars = mutableListOf<String>()
-    val settings = mockk<SettingsRepository>()
-    val conversations = mockk<ConversationRepository>()
-    val memoryManager = mockk<MemoryManager>()
-    val skillManager = mockk<SkillManager>()
-    val providerRegistry = mockk<ProviderRegistry>()
-    private val ragManager = mockk<RagManager>()
-    private val provider = mockk<com.newoether.agora.api.LlmProvider>()
-
-    val builder: GenerationRequestBuilder
-
-    init {
-        val prompt = SystemPromptEntry(
-            id = PROMPT_ID,
-            title = "Prompt",
-            systemItems = listOf(
-                PromptTemplateItem(type = PromptItemType.CUSTOM, value = "system|"),
-                PromptTemplateItem(
-                    type = PromptItemType.PREDEFINED,
-                    value = PredefinedVariables.ACTIVE_MEMORY,
-                ),
-                PromptTemplateItem(type = PromptItemType.CUSTOM, value = "|"),
-                PromptTemplateItem(
-                    type = PromptItemType.PREDEFINED,
-                    value = PredefinedVariables.SKILL_CATALOG,
-                ),
-            ),
-            userItems = listOf(
-                PromptTemplateItem(type = PromptItemType.CUSTOM, value = "user-before|"),
-                PredefinedVariables.promptItem(),
-                PromptTemplateItem(type = PromptItemType.CUSTOM, value = "|user-after"),
-            ),
-            assistantItems = listOf(
-                PromptTemplateItem(type = PromptItemType.CUSTOM, value = "assistant-before|"),
-                PredefinedVariables.promptItem(),
-                PromptTemplateItem(type = PromptItemType.CUSTOM, value = "|assistant-after"),
-            ),
-        )
-        every { settings.conversationSettings } returns MutableStateFlow(
-            mapOf(
-                "conversation" to ConversationSettings(
-                    codeExecutionEnabled = true,
-                    googleSearchEnabled = true,
-                    openAiWebSearchEnabled = true,
-                    lowContextModeEnabled = lowContextModeEnabled,
-                )
-            )
-        )
-        every { settings.enabledModels } returns MutableStateFlow(setOf(modelId))
-        every { settings.subagentEnabledModels } returns MutableStateFlow(setOf(modelId))
-        every { settings.subagentRecommendedModel } returns MutableStateFlow(null)
-        every { settings.maxContextWindow } returns MutableStateFlow(32_768)
-        every { settings.modelContextWindows } returns MutableStateFlow(emptyMap())
-        every { settings.localChatModels } returns MutableStateFlow(emptyList())
-        every { settings.defaultTemperature } returns MutableStateFlow(null)
-        every { settings.defaultMaxTokens } returns MutableStateFlow(null)
-        every { settings.defaultTopP } returns MutableStateFlow(null)
-        every { settings.defaultFrequencyPenalty } returns MutableStateFlow(null)
-        every { settings.defaultPresencePenalty } returns MutableStateFlow(null)
-        every { settings.codeExecutionEnabled } returns MutableStateFlow(true)
-        every { settings.googleSearchEnabled } returns MutableStateFlow(true)
-        mockGenerationPreferences(settings)
-        every { settings.webSearchEnabled } returns MutableStateFlow(true)
-        every { settings.phoneUse } returns MutableStateFlow(com.newoether.agora.phone.PhoneUseSettings())
-        every { settings.shellEnabled } returns MutableStateFlow(true)
-        every { settings.mcpToolsEnabled } returns MutableStateFlow(false)
-        every { settings.askUserEnabled } returns MutableStateFlow(true)
-        every { settings.askUserTimeoutMinutes } returns MutableStateFlow(5)
-        every { settings.todoEnabled } returns MutableStateFlow(true)
-        stubPlan()
-        every { settings.subagentToolsEnabled } returns MutableStateFlow(true)
-        every { settings.subagentDeleteEnabled } returns MutableStateFlow(false)
-        every { settings.localLowContextModeEnabled } returns MutableStateFlow(false)
-        every { settings.contextCompactModel } returns MutableStateFlow(null)
-        every { settings.contextCompactPrompt } returns MutableStateFlow(COMPACT_PROMPT)
-        every { settings.contextCompactEnabled } returns MutableStateFlow(true)
-        every { settings.contextCompactThresholdPercent } returns MutableStateFlow(80)
-        every { settings.contextCompactRetainCount } returns MutableStateFlow(8)
-        every { settings.contextCompactPreserveSystemPrompt } returns
-            MutableStateFlow(compactPreserveSystemPrompt)
-        every { settings.openAiResponsesApiEnabled } returns MutableStateFlow(false)
-        every { settings.anthropicCacheEnabled } returns MutableStateFlow(true)
-        every { settings.anthropicCacheTtl } returns MutableStateFlow("1h")
-        every { settings.customProviders } returns MutableStateFlow(emptyList())
-        every { settings.titleGenerationEnabled } returns MutableStateFlow(true)
-        every { settings.imageGenModel } returns MutableStateFlow(null)
-        every { settings.imageTranscriptionModel } returns MutableStateFlow(null)
-        every { settings.accessSkills } returns MutableStateFlow(true)
-        every { settings.accessSkillsModify } returns MutableStateFlow(true)
-        every { settings.accessSavedMemories } returns MutableStateFlow(true)
-        every { settings.accessActiveMemory } returns MutableStateFlow(accessActiveMemory)
-        every { settings.accessPastConversations } returns MutableStateFlow(true)
-        every { settings.modelSearchMethod } returns MutableStateFlow("keyword")
-        every { settings.ragThreshold } returns MutableStateFlow(0.5f)
-        every { settings.searchMatchLimit } returns MutableStateFlow(10)
-        every { settings.searchContextWindow } returns MutableStateFlow(8)
-        every { settings.webSearchApiKeys } returns MutableStateFlow(emptyMap())
-        every { settings.webSearchProvider } returns MutableStateFlow("duckduckgo")
-        every { settings.webSearchNumResults } returns MutableStateFlow(5)
-        every { settings.webSearchBaseUrl } returns MutableStateFlow("")
-        every { settings.imageGenEnabled } returns MutableStateFlow(false)
-        every { settings.imageGenSize } returns MutableStateFlow("1024x1024")
-        every { settings.automationToolsEnabled } returns MutableStateFlow(true)
-        every { settings.shellDevices } returns MutableStateFlow(emptyList())
-        every { settings.sandboxEnabled } returns MutableStateFlow(true)
-        every { settings.sandboxSharedStorageEnabled } returns MutableStateFlow(true)
-        every { settings.imageTranscriptionEnabled } returns MutableStateFlow(false)
-        every { settings.imageTranscriptionEnabledModels } returns MutableStateFlow(emptySet())
-        every { settings.imageTranscriptionBatchSize } returns MutableStateFlow(3)
-        every { settings.imageTranscriptionPrompt } returns MutableStateFlow("transcribe")
-        every { settings.activeSystemPromptId } returns MutableStateFlow(PROMPT_ID)
-        every { settings.systemPrompts } returns MutableStateFlow(listOf(prompt))
-        coEvery { settings.awaitActiveKey(any()) } returns "key"
-        coEvery { settings.awaitInitialLoad() } returns Unit
-        every { appContext.getString(R.string.new_chat) } returns "New chat"
-        every { settings.resolveActiveKey(any()) } returns "key"
-
-        coEvery { providerRegistry.awaitInitialSync() } returns Unit
-        every { providerRegistry.canonicalModelId(any()) } answers { firstArg() }
-        every { providerRegistry.providerForModel(any()) } returns providerName
-        every { providerRegistry.isConfigured(any(), any()) } returns true
-        every { providerRegistry.generationSnapshot() } returns mapOf(providerName to provider)
-        every { providerRegistry.getEffectiveBaseUrl(any()) } returns null
-
-        every { ragManager.activeEmbeddingModel } returns MutableStateFlow(null)
-        every { ragManager.resolveEmbeddingApiKey() } returns null
-        coEvery { conversations.getConversation(any()) } returns null
-        stubLibraryProjection(memoryManager, skillManager)
-
-        builder = GenerationRequestBuilder(
-            settings = settings,
-            convRepo = conversations,
-            memoryManager = memoryManager,
-            skillManager = skillManager,
-            providerRegistry = providerRegistry,
-            ragManager = ragManager,
-            appContext = appContext,
-            phoneReady = phoneReady,
-        )
-    }
-}
-
-private fun mockGenerationPreferences(settings: SettingsRepository) {
-    every { settings.thinkingEnabled } returns MutableStateFlow(true)
-    every { settings.providerCertificates } returns MutableStateFlow(emptyMap())
-    every { settings.generationRetries } returns MutableStateFlow(com.newoether.agora.api.GenerationRetries())
-    every { settings.replayReasoningInHistory } returns MutableStateFlow(false)
-    every { settings.thinkingLevel } returns MutableStateFlow("medium")
-    every { settings.thinkingBudgetEnabled } returns MutableStateFlow(false)
-    every { settings.thinkingBudgetTokens } returns MutableStateFlow(4096)
-    every { settings.openAiServiceTierEnabled } returns MutableStateFlow(false)
-    every { settings.openAiServiceTier } returns MutableStateFlow("auto")
 }

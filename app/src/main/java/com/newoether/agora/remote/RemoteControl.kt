@@ -1,5 +1,6 @@
 package com.newoether.agora.remote
 
+import com.newoether.agora.model.isContextCompact
 import com.newoether.agora.viewmodel.BranchReplacementTransitionCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +23,13 @@ internal class RemoteControl(
     private data class Stop(val path: String?, val turn: String, val selection: Long,
         val receipt: Boolean = false, val ended: Boolean = false)
     private val stops = mutableMapOf<String, Stop>()
+    // A connection can be replaced while an admitted native operation is still unwinding.
+    private val active = mutableMapOf<String, Any>()
+
+    fun forgetDevice(id: String) {
+        active.keys.removeAll { it.startsWith("$id/") }
+        stops.keys.removeAll { it.startsWith("$id/") }
+    }
 
     fun settle(runtime: RemoteRuntime? = mutableState.value.runtime) {
         val snapshot = mutableState.value
@@ -66,13 +74,33 @@ internal class RemoteControl(
         }
     }
 
+    fun removeQueued(owner: String, queueId: String, refresh: () -> Unit) {
+        val snapshot = mutableState.value
+        val id = snapshot.session?.id ?: return
+        if (!snapshot.canRemoveQueued(owner, queueId)) return
+        val selected = selectionEpoch()
+        run(snapshot) { client ->
+            if (selected != selectionEpoch() || !mutableState.value.canRemoveQueued(owner, queueId)) return@run
+            client.removeQueued(id, queueId)
+            // Use only the acknowledged ID. A delayed receipt from a retired
+            // access binding must not edit or refresh a replacement session.
+            if (selected == selectionEpoch() && sameSource(snapshot, client) && mutableState.value.accessOwner == owner) {
+                val current = mutableState.value
+                mutableState.value = current.copy(queued = current.queued.filterNot { it.id == queueId })
+                refresh()
+            }
+        }
+    }
+
     fun compact(refresh: () -> Unit) {
         val snapshot = mutableState.value
         val session = snapshot.session ?: return
         if (!snapshot.canCompact) return
+        val selected = selectionEpoch()
         run(snapshot) {
             it.desktopControl(session.id, null)
-            if (mutableState.value.accessOwner == snapshot.accessOwner) refresh()
+            if (selected == selectionEpoch() && sameSource(snapshot, it) &&
+                mutableState.value.accessOwner == snapshot.accessOwner) refresh()
         }
     }
 
@@ -95,7 +123,10 @@ internal class RemoteControl(
         val selected = selectionEpoch()
         if (replacements.request.value != null || branches.request.value != null) return false
         val branch = if (action == "next" || action == "previous") branches.begin(snapshot.owner ?: return false) else null
-        val transition = if (action == "regenerate" || action == "edit") {
+        // A native compact regenerates in place. Its row never leaves the timeline.
+        val recompact = action == "regenerate" &&
+            snapshot.messageGroups.single { it.stub.id == rowId }.stub.isContextCompact()
+        val transition = if (!recompact && (action == "regenerate" || action == "edit")) {
             replacements.beginRemoteReplacement(snapshot, rowId, edit = action == "edit") ?: return false
         } else null
         var turn: String? = null
@@ -146,6 +177,9 @@ internal class RemoteControl(
         val client = clientOverride ?: clientFor(snapshot) ?: return false
         val selected = selectionEpoch()
         val owner = snapshot.owner
+        val operationId = Any()
+        if (owner != null) active[owner] = operationId
+        fun ownsRequest() = owner == null || active[owner] === operationId
         if (owner != null && stoppingTurnId != null) stops[owner] = Stop(snapshot.confirmationPath, stoppingTurnId, selected)
         mutableState.value = mutableState.value.copy(controlling = true,
             pendingControls = if (owner == null || snapshot.selectedAdapter.legacy) mutableState.value.pendingControls else
@@ -156,17 +190,19 @@ internal class RemoteControl(
         scope.launch {
             var succeeded = false
             try {
-                if (!sameSource(snapshot, client)) return@launch
+                if (!ownsRequest() || !sameSource(snapshot, client)) return@launch
                 operation(client)
-                succeeded = sameSource(snapshot, client)
+                succeeded = ownsRequest() && sameSource(snapshot, client)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
-                if (selected == selectionEpoch() && sameSource(snapshot, client)) {
+                if (ownsRequest() && selected == selectionEpoch() && sameSource(snapshot, client)) {
                     val failure = report(error)
                     mutableState.value = mutableState.value.copy(failure = failure)
                 }
             } finally {
-                if (owner != null && (stoppingTurnId == null || stops[owner]?.selection == selected)) {
+                val current = ownsRequest()
+                if (owner != null && current) {
+                    active.remove(owner)
                     if (stoppingTurnId != null && succeeded) {
                         stops[owner]?.let { stops[owner] = it.copy(receipt = true) }
                     } else {
@@ -174,7 +210,7 @@ internal class RemoteControl(
                         mutableState.value = mutableState.value.copy(pendingControls = mutableState.value.pendingControls - owner)
                     }
                 }
-                if (selected == selectionEpoch()) {
+                if (current && selected == selectionEpoch()) {
                     mutableState.value = mutableState.value.copy(controlling = false,
                         settingsRevision = mutableState.value.settingsRevision + 1)
                     if (stoppingTurnId != null && !succeeded) mutableState.value = mutableState.value.copy(
@@ -185,5 +221,31 @@ internal class RemoteControl(
             }
         }
         return true
+    }
+}
+
+private val queueIdPattern = Regex("[A-Za-z0-9_-]{1,256}")
+internal fun validRemoteQueueId(id: String) = queueIdPattern.matches(id)
+
+internal fun RemoteState.allowsQueueRemoval(owner: String): Boolean =
+    selectedAdapter.verifiedSource == RemoteSource.AGORA && !isDraft && verifiedSessionAccess &&
+        selectedAdapter.status == RemoteDeviceStatus.CONNECTED &&
+        devices.any { it.id == deviceId && it.status == RemoteDeviceStatus.CONNECTED } &&
+        accessOwner == owner && hydrationEnabled && capabilities.live &&
+        capabilities.activeSend == "native-steer"
+
+internal fun RemoteState.canRemoveQueued(owner: String, queueId: String): Boolean =
+    allowsQueueRemoval(owner) && validRemoteQueueId(queueId) &&
+        queued.singleOrNull { it.id == queueId }?.removable == true
+
+// Compute once per queue update for the entire animated column. An outgoing
+// row loses its button as soon as the current snapshot withdraws permission.
+internal fun List<RemoteQueuedMessage>.removableQueueIds(): Set<String> {
+    val seen = mutableSetOf<String>()
+    return buildSet {
+        for (row in this@removableQueueIds) {
+            if (!seen.add(row.id)) remove(row.id)
+            else if (row.removable && validRemoteQueueId(row.id)) add(row.id)
+        }
     }
 }

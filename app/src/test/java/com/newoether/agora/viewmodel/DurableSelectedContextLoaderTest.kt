@@ -1,11 +1,14 @@
 package com.newoether.agora.viewmodel
 
+import com.newoether.agora.ui.chat.resolveVisibleMessagePath
+import com.newoether.agora.data.local.ChatProviderContextDao
 import com.newoether.agora.api.util.projectGenerationStatusesForApi
 import com.newoether.agora.data.local.ChatDao
 import com.newoether.agora.data.local.MessageContextTopology
 import com.newoether.agora.data.local.MessageEntity
 import com.newoether.agora.data.local.ProviderContextTopologySnapshot
 import com.newoether.agora.data.repository.ConversationRepository
+import com.newoether.agora.data.repository.failOnMaintenance
 import com.newoether.agora.model.MessageSegment
 import com.newoether.agora.model.MessageStatus
 import com.newoether.agora.model.Participant
@@ -114,7 +117,7 @@ class DurableSelectedContextLoaderTest {
         val second = message("a-second", root.id, Participant.MODEL, "second", 1, "run-b")
         val entities = listOf(root, first, second)
         val currentSnapshot = snapshot(entities)
-        val oracle = ConversationUiState.resolvePath(
+        val oracle = resolveVisibleMessagePath(
             allMessages = entities.map { it.toUiChatMessage { text -> text } },
             streamingMsg = null,
             selectedChildren = emptyMap(),
@@ -355,7 +358,7 @@ class DurableSelectedContextLoaderTest {
             firstArg<List<String>>().mapNotNull(byId::get)
         }
         val loader = DurableSelectedContextLoader(
-            conversations = ConversationRepository(dao, database = null),
+            conversations = ConversationRepository(dao, database = null, scheduleMaintenance = failOnMaintenance),
             generationErrorFormatter = { it },
         )
         val request = DurableSelectedContextRequest(
@@ -407,7 +410,7 @@ class DurableSelectedContextLoaderTest {
         } coAnswers {
             inTransaction = true
             try {
-                firstArg<suspend (ChatDao) -> List<InterruptedToolRounds.Row>>().invoke(reader)
+                firstArg<suspend (ChatProviderContextDao) -> List<InterruptedToolRounds.Row>>().invoke(reader)
             } finally {
                 inTransaction = false
             }
@@ -454,7 +457,7 @@ class DurableSelectedContextLoaderTest {
             firstArg<List<String>>().also { requestedIds += it }.mapNotNull(byId::get)
         }
         return DurableSelectedContextLoader(
-            conversations = ConversationRepository(dao, database = null),
+            conversations = ConversationRepository(dao, database = null, scheduleMaintenance = failOnMaintenance),
             generationErrorFormatter = generationErrorFormatter,
         )
     }

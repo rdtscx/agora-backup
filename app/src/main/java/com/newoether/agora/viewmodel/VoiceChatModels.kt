@@ -52,10 +52,16 @@ data class VoiceChatUiState(
     val screenPreview: Bitmap? = null,
     val boundOwnerId: String? = null,
     val turnDetail: VoiceTurnDetail? = null,
+    /** Distinguishes immediate reopenings, including the same owner and phase. */
+    internal val callId: String? = null,
+    internal val cameraId: String? = null,
 ) {
     val isConnecting: Boolean get() = phase == VoiceChatPhase.CONNECTING
     val isActive: Boolean get() = phase != VoiceChatPhase.IDLE && phase != VoiceChatPhase.CONNECTING
     val isSessionOpen: Boolean get() = phase != VoiceChatPhase.IDLE
+
+    internal fun ownsVisionPermission(requestedBy: String?): Boolean =
+        isSessionOpen && requestedBy != null && requestedBy == callId
 }
 
 /** Provides the ViewModel-scoped [VoiceChatController] to the composer and overlays. */

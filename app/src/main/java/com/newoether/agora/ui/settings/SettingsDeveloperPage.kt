@@ -22,20 +22,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import com.newoether.agora.R
+import com.newoether.agora.data.repository.ApplicationSettings
 import com.newoether.agora.diagnostics.DeveloperDiagnostics
-import com.newoether.agora.viewmodel.ChatViewModel
+import com.newoether.agora.ui.common.LocalSnackbarMessage
 import kotlinx.coroutines.launch
 
 @Composable
-fun SettingsDeveloperPage(
-    viewModel: ChatViewModel,
+internal fun SettingsDeveloperPage(
+    application: ApplicationSettings,
     onBack: () -> Unit,
     onDisabled: () -> Unit,
 ) {
+    val emitSnackbar = LocalSnackbarMessage.current
     val coroutineScope = rememberCoroutineScope()
-    val developerModeEnabled by viewModel.settings.developerOptionsEnabled.collectAsState()
-    val debugModelEnabled by viewModel.settings.debugModelEnabled.collectAsState()
-    val voicePhaseLabelEnabled by viewModel.settings.voicePhaseLabelEnabled.collectAsState()
+    val developerModeEnabled by application.developerOptionsEnabled.state.collectAsState()
+    val debugModelEnabled by application.debugModelEnabled.state.collectAsState()
+    val voicePhaseLabelEnabled by application.voicePhaseLabelEnabled.state.collectAsState()
     var showCapturePage by rememberSaveable { mutableStateOf(false) }
     var showDisableDialog by rememberSaveable { mutableStateOf(false) }
     val exportFailedMessage = stringResource(R.string.developer_options_export_failed)
@@ -56,8 +58,7 @@ fun SettingsDeveloperPage(
                         showDisableDialog = false
                         coroutineScope.launch {
                             DeveloperDiagnostics.disableAndClear()
-                            viewModel.settings
-                                .setDeveloperOptionsEnabled(false)
+                            application.developerOptionsEnabled.set(false)
                                 .join()
                             onDisabled()
                         }
@@ -82,7 +83,7 @@ fun SettingsDeveloperPage(
             SettingsSecondaryPane {
                 SettingsDeveloperCapturePage(
                     onBack = { showCapturePage = false },
-                    onExportFailed = { viewModel.emitSnackbar(exportFailedMessage) },
+                    onExportFailed = { emitSnackbar(exportFailedMessage) },
                 )
             }
         } else {
@@ -147,7 +148,7 @@ fun SettingsDeveloperPage(
                             {
                                 SettingsItem(
                                     modifier = Modifier.clickable(enabled = developerModeEnabled) {
-                                        viewModel.settings.setDebugModelEnabled(!debugModelEnabled)
+                                        application.debugModelEnabled.set(!debugModelEnabled)
                                     },
                                     headlineContent = {
                                         Text(
@@ -170,7 +171,7 @@ fun SettingsDeveloperPage(
                                         Switch(
                                             checked = debugModelEnabled,
                                             enabled = developerModeEnabled,
-                                            onCheckedChange = viewModel.settings::setDebugModelEnabled,
+                                            onCheckedChange = application.debugModelEnabled::set,
                                         )
                                     },
                                 )
@@ -178,7 +179,7 @@ fun SettingsDeveloperPage(
                             {
                                 SettingsItem(
                                     modifier = Modifier.clickable(enabled = developerModeEnabled) {
-                                        viewModel.settings.setVoicePhaseLabelEnabled(!voicePhaseLabelEnabled)
+                                        application.voicePhaseLabelEnabled.set(!voicePhaseLabelEnabled)
                                     },
                                     headlineContent = {
                                         Text(
@@ -201,7 +202,7 @@ fun SettingsDeveloperPage(
                                         Switch(
                                             checked = voicePhaseLabelEnabled,
                                             enabled = developerModeEnabled,
-                                            onCheckedChange = viewModel.settings::setVoicePhaseLabelEnabled,
+                                            onCheckedChange = application.voicePhaseLabelEnabled::set,
                                         )
                                     },
                                 )

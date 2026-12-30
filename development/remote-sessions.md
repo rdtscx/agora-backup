@@ -1,5 +1,13 @@
 # Remote Sessions
 
+A running flag can precede the first user record. Only append synthetic progress after
+the projected user bubble for that turn. Neither a progress placeholder nor a compact
+marker confirms a send, including on paged histories.
+
+An arriving Ask User row scrolls once while its conversation is open. Codex uses
+its validated answer envelope. Agora Desktop uses the optional askUserReply node
+flag derived from the stored source. Other user text is never parsed as a receipt.
+
 ## Native session acceptance (2026-12-26)
 
 Target Codex Desktop, Codex CLI, Claude Code, Claude Desktop Code, Agora Desktop,
@@ -33,7 +41,9 @@ Antigravity, render each model once with the native effort options in the
 shared thinking panel. Keep the accepted next-turn selection while pending.
 Each has its own installation, status, selection, navigation and session
 bindings. All CLI sources connect only to online native sessions. An attached
-terminal waiting for input counts as online. Server availability, a desktop
+terminal waiting for its first input or a restored session with no new turn counts as
+online. An interrupt cancels a turn on some terminals. Remove a session when its owner
+exits or changes selection. Server availability, a desktop
 window, cached history and a previously valid binding do not establish that a
 terminal still owns a session. Disable New Chat for every CLI, even against an
 older server. On detach, stop admitting the row and its actions, discard stale
@@ -116,6 +126,11 @@ also scoped in [image-processing.md](image-processing.md).
 Only the selected session owns Remote history/subscription. Changing selection, connection,
 visibility or read generation cancels old reads and rejects late results. In-flight writes
 stay bound to their original owner. No automatic POST retry or input replay is allowed.
+Retire pending body reads when a read generation ends, including a fast hide and reopen of
+the same session. A matching ID and revision can reuse an already projected body. They cannot
+admit a late response from a retired generation. Keep revision metadata proportional to
+resident projected bodies. Search must retire the old query reader and its errors with
+the read generation, while live revisions within that generation update the existing index.
 
 Protocol 2 uses the shared authenticated encrypted channel and an explicit service address.
 Legacy `/v1/*` remains the fixed Codex Desktop projection. Negotiated `extensions.multiAdapter=1`
@@ -292,11 +307,25 @@ Use the existing settings scaffolds, guarded page transitions and rows. Each cat
 returns its row statuses in the same HTTP response; do not issue a follow-up status request.
 While visible, refresh only catalog pages containing visible rows after the normal interval. The original 18dp/2dp generating circle has priority over
 the 8dp unread dot; retain 200ms fades. Real completed-turn identity owns unread state.
-Successful visible history read marks that completion viewed in the encrypted local store;
-loading/failed reads do not. Never change native Codex read state.
+An optional `silentCompletion` on a status suppresses the response-ready notification
+only for that exact `completedTurnId`. Agora Desktop marks compact and intermediate
+runs this way. Never infer silence from a subsequent turn being active, reuse it for
+another completion, or suppress a question, approval, progress update or unread marker.
+An absent flag preserves legacy behavior.
+Successful visible history reads mark the corresponding completion viewed in the encrypted local
+store. Loading and failed reads leave the marker alone. Serialize viewed writes in admission order
+and verify the saved connection's cache ID under the store lock. An edit preserves committed
+history. A late write cannot cross a replacement or removal at the same address. Never change
+native Codex read state.
 Cache the last confirmed row status by device and session for the Remote owner lifetime.
 Navigation and failed/unknown status reads retain it; visible-row reads and real chat snapshots
 update it. Removing a device/session or replacing a connection clears its cached entries.
+Detach retires pending control identities and the matching payload cache. A late reply cannot
+finish a successor action at the same address. A lost native scope changes an in-flight
+submission to UNKNOWN with its draft and receipt intact. Reappearing scopes do not resume
+the old upload. New explicit connection saves rotate a local attachment cache identifier.
+Older connection records default to an empty discriminator. Viewed-turn updates preserve
+that identifier. A detach within one running view model also isolates unfinished transfers.
 Each catalog response includes exact available row status, active-turn ID, completed-turn ID and
 native unread state. Initial entry and later list pages merge those fields together. A directly
 observed latest native terminal projects idle even after executor retirement; a missing owner,
@@ -358,6 +387,10 @@ the complete cache. Successful visible-page refresh replaces that page's members
 archives disappear instead of surviving a title-only merge; unrelated loaded pages stay present.
 The catalog reuses SettingsScrollRetention for its numeric index and offset, keyed by device and
 source/native scope. Outgoing transitions cannot overwrite the current page's retained position.
+A catalog refresh may retain the current viewport. After device or source selection changes,
+wait for visible row IDs from that selection before starting delayed page polling. The two
+live terminal sections keep their dedicated combined reader. Child status reads require live
+access at dispatch and delivery, with the same access binding and an active observer.
 Local drawer rows already use the eager ViewModel snapshot and retained drawer composition;
 no second local cache or scroll owner is introduced.
 
@@ -505,6 +538,9 @@ report a Snackbar. No base64 image data enters topology/SSE and no arbitrary pat
 exposed. Opening another session or changing the exact message revision cancels old hydration and
 rejects stale results. Collapsed cards, body observation, paging and Search never download Tool
 images; reopening an expanded preview reuses the private image cache.
+Agora Desktop View Image supplies one opaque indexed reference on the visible tool part.
+Only its expanded detail requests index zero, after checking the payload owner and revision.
+Other native tool images retain their unindexed activity route.
 Tool progress/results and genuine timing retain native semantics. Trim only terminal CR/LF
 in presentation text, not interior whitespace, tool payloads or original cached records.
 Supported native tool formats from all sources reuse the shared detail components through
@@ -535,9 +571,45 @@ native anchor and its layout settle. An older owner without an anchor must still
 remove the outgoing path before reveal. Clear the request on navigation or error.
 An idle subagent with native message grants uses the same action row and guards
 as the main conversation. Scope all actions to the selected child.
+While a session or draft switch still paints the outgoing history under the cover,
+keep its assistant buttons, branch positions and Compact affordance in place.
+The retained list accepts no commands, even if the incoming session reuses a row
+ID. Replace presentation and commands together when the incoming list takes over.
+A history-only source still has no assistant action row.
 Render pending sends in ComposerStatusColumn keyed to the current owner and
 ordered input IDs, with attachment counts when supplied. Queue changes must not
-move the text field or carry an outgoing stack into a different chat.
+move the text field or carry an outgoing stack into a different chat. For every
+source, a visible queue entry with a nonblank ID and the exact submitting client ID
+on the same owner and confirmation path releases the composer immediately. Show
+Stop for a running turn or queued work when the composer is empty. Only an active
+turn with its native control grant can dispatch Stop. New input can be sent again.
+
+### Agora Desktop queue, detail and usage
+
+Only a unique, valid queued ID explicitly marked `removable` by the native owner
+shows a remove control. Bind it to the current selection and session. Await the
+owner's result and retain a claimed preview until the matching durable input is
+present. A failed or late removal must leave the run and unrelated drafts alone.
+Older sources without a grant still show their queued previews.
+
+Use the shared `ContextCompactPill` with the explicit `showDetails` flag for
+verified Agora Desktop sessions. Render the same 18 dp vertical three-dot glyph
+in the same 32 dp action slot as main chat, including during compaction.
+Tap the pill to open the streaming detail sheet. The three-dot button opens
+the shared Recompact and Delete menu. Keep both items visible but disabled
+while busy or without the corresponding native grant. On a compact marker
+only, regenerate replaces that exact summary in place without branch motion.
+Delete requires confirmation and removes only that marker. A compact
+marker can identify a separate revision-bound detail even with empty visible
+text. Fetch it on demand and degrade to the available state on older owners.
+
+The native source supplies the context total, capacity, categories and reserve
+from its selected path. Never sum full visible history after compaction. Use
+message-level actions at ordinary response positions, including stopped replies.
+Keep busy controls visible when granted, and validate the current native action
+and revision at dispatch. A changed tool detail revision updates the open sheet
+in place. Keep the scroll state for the same record, follow only from the end,
+and discard late results from another visit or message.
 
 Top More shares ChatApp's menu and order. Every source retains Search with the original
 highlights and navigation. A verified native owner may additionally expose its saved
@@ -549,8 +621,41 @@ formatter on explicitly selected, loaded groups, in display order. Hydrate in bo
 batches. Reject changed row revisions, reordered selections and owner changes. Exclude
 native prompts, compact markers, thought and tool bodies. No automatic sharing.
 
-Absent/ID titles
-display New Chat. Remote title subtitle uses the shared Devices status dot beside Online, Offline or Connecting
+All remote sources use one Sessions list projection, including cached, refreshed, paged and
+merged terminal results. A verified live CLI catalog includes empty and New Chat prompts.
+The selected device, adapter identity, native scope, connection and history capability
+must agree. Keep child agents under their parent. Localize empty, placeholder and ID-only
+titles for display without changing the ID, rename input or access grant. Older ordinary
+OpenCode and DeepSeek Harness sources can describe an entire library as CLI. Only use
+terminal rules for those IDs when discovery includes capabilities.liveTerminalCatalog=true.
+Session permissions never establish this source property.
+
+Refresh live directories from the first page on the existing three-second observer,
+even with no rows. Rebuild the loaded range with current cursors. Never repaint a CLI
+from the history tab cache. Retire old reads on route or authority changes. A merged
+OpenCode list keeps its other terminal section when only one route loses its grant.
+
+For history catalogs, omit roots with blank or ID-only titles and exact New Chat labels.
+Compare title and ID with the same whitespace and formatting normalization. Check English and
+the installed app translations of `new_chat` regardless of the current locale, ignoring case.
+A meaningful title containing those words stays visible. A title provides no evidence of the
+presence or absence of message content. Keep the native catalog intact for status, pending
+requests, direct navigation and child bindings. The creation button and the title of an
+already open untitled chat still use New Chat.
+
+Empty visible pages continue from the native cursor. Refresh counts pages which add a row,
+so empty and duplicate-only pages cannot truncate a previously loaded range. Repeated cursors
+fail before publication. Rows fading out during a source switch cannot receive input. Check
+the live device, source, binding and row before opening a conversation or applying a menu
+action, even when two sources use the same ID.
+
+For Codex Desktop user prose, join native fragments before displaying a line-leading encoded
+space on a continuation. Preserve complete fenced examples and handle their surrounding prose
+separately. Leave ambiguous and unfinished examples literal. Keep the original wire text.
+Never decode arbitrary HTML, code samples, assistant output or a message with an outgoing
+client ID on any fragment.
+
+Remote title subtitle uses the shared Devices status dot beside Online, Offline or Connecting
 from the selected device's actual Codex Desktop state. Gateway Connecting/Offline overrides a stale
 Desktop snapshot; only authenticated native `connected` establishes Online. It replaces context
 usage there. Render the Remote composer context indicator and its menu only
@@ -559,7 +664,11 @@ Zero is a measured count. Every source follows the same rule for a draft or
 an existing session. The ring opens the used / total token display. If either
 value is missing or invalid, omit the entire indicator, including any separate
 count, placeholder, accessibility label and touch target. Dismiss the menu on
-sample loss so it stays closed on recovery.
+sample loss so it stays closed on recovery. The same admitted session and model can keep
+their last complete sample during a transport reattach until the next page arrives. Animate
+presence changes and discard the sample when a new page omits either measurement.
+Show Read Only after the first conversation page confirms history-only access. Dormant
+management operations such as Stop and Rename do not grant conversation input.
 Use the original ChatApp breakdown and Compact reserve calculation for a complete,
 consistent native context sample (budget, total, system, tools, messages and Compact policy).
 For aggregate-only telemetry show only Used in the theme's primary color. Never infer
@@ -618,11 +727,16 @@ and a new same-registration native item/turn with full matching text, and remain
 Bounded `inputReceipts` carry that evidence independently of the visible page; an
 unrelated receipt or an off-page text match cannot acknowledge a send. Native
 `completedTurnId` survives executor retirement in runtime and catalog statuses.
-`notLoaded` alone cannot settle a turn or clear a pending Stop. Client-ID confirmation clears only unchanged
-submitted text, after the original Busy acknowledgement, and emits one original animated
-scroll. Queue admission alone never targets a previous answer. Wait for the matching
-projected user row, or a bounded page ending in that confirmed turn when the user
-row is already off-page. Navigation and repeated reconciliation cannot duplicate it.
+`notLoaded` alone cannot settle a turn or clear a pending Stop. Release only the original submission once. Preserve edits
+made since the tap, even if the user retypes the same text, and consume only the submitted
+attachment IDs. Never identify a draft by its text. A queue match wins over a late HTTP
+response. Without a matching queue, a submitted receipt or off-page evidence alone
+keeps Busy and the draft until projection. Publish settlement with the corresponding page.
+Scroll once on the original selection when the matching user row appears or a bounded
+page ends in the confirmed turn after the user row has moved off-page. Queue admission
+alone never targets a previous answer. A new
+Ask User answer bubble also requests one bottom scroll using its display ID, like main chat.
+Navigation, opening history and repeated reconciliation cannot duplicate it.
 
 ## New Chat, models and settings
 
@@ -760,7 +874,7 @@ raw mismatch values, or other diagnostic markers. Confirmation remains internal;
 use the existing Snackbar. Other sources keep Send behind outstanding native application.
 Draft choices remain local until first Send. Unknown tier
 is distinct from confirmed Default (`serviceTierKnown:true` with null/default).
-Native model catalogs define model IDs. For Codex, Remote displays the nonblank native model
+Native model catalogs define model IDs. For Codex and DeepSeek, Remote displays the nonblank native model
 name with hyphens replaced by spaces in both the selector and its menu (`GPT-6.1-Sol` becomes
 `GPT 6.1 Sol`). Other families retain their native names. A missing catalog entry or blank native
 name uses the shared model-alias display fallback; neither path changes the model ID sent to Filo.
@@ -824,6 +938,13 @@ Prepending primes the bounded Remote body cache before publishing topology. Mess
 read that prepared body synchronously for its first composition; an asynchronous Flow emission
 must not insert an empty, short-lived row into an active drag. The original local caller keeps
 its existing hydration path. Verify repeated 300ms pulls with no pause across page arrivals.
+
+Run both `remote.RemoteSessionCatalogTest` and `ui.remote.RemoteSessionCatalogTest`. Verify
+refresh through empty and duplicate-only pages, reopening a cached list, the installed
+translations of New Chat and switching sources with a shared session ID during the fade.
+`RemoteCatalogVisibilityTest` also checks raw IDs, child bindings and Codex Desktop prose
+split across fragments. Include a literal `&#x20;` inside a fenced example and a separate prose
+line in the same message. Keep any message carrying an outgoing client ID unchanged.
 
 Verify auth, exact native capability/owner/turn routing, bounded transport/history,
 cancellation, stale results, original renderer bindings, local-first Devices and persistence
@@ -949,6 +1070,13 @@ a single send behind settings on the original binding, turn and draft.
 On foreground entry, pairing, or notification permission grant, monitor all paired devices
 when Remote notifications are enabled. Start the connected-device foreground service while
 resumed, after initial settings publication. Its silent status has a persistent Pause action.
+The Pause intent carries the issuing service's identity. A delivery from a retired monitor
+cannot disable its successor. Pause cancels the current listener and persists only the Remote
+notification toggle. Check the pairing revision and enabled state before publishing results.
+Apply the same checks to authorization failures. An old request returning 401 or 403 after
+pairing changes cannot dismiss the new pairing's alerts at the same address. Exercise both
+the retired and current cases with `RemoteNotificationSystemTest`.
+
 Keep polling after the user leaves Remote or backgrounds the app. Stop on disable, permission
 loss or last unpair. A force-stopped app resumes monitoring on the next eligible foreground entry.
 
@@ -1012,3 +1140,62 @@ The scrollable list reserves 104dp below its last row: the 64dp action, 24dp
 bottom inset and a 16dp clear gap. The final row must scroll fully above the FAB.
 Remote exposes the native ultrafast tier when advertised for that device/model, keeps its wire ID unchanged and uses the localized Ultra Fast label. Do not invent availability for another model/account.
 While Remote Search is open, matches and count may update as pages arrive without moving the viewport. Automatic positioning is admitted once after input settles; a page, hydration or result refresh cannot renew it. Explicit Previous/Next still positions the requested match. Selection uses match identity, not a stale index into a new list. An ongoing seek must resolve the current index of that identity as pages are prepended.
+
+## Tool row continuity
+
+Sending, reconnecting and leaving the page suspend the live runtime. Keep Todo,
+Goal and Subagent visible on return to the same verified conversation. Use the
+device, adapter, native scope, session ID and canonical reference together.
+A refreshed grant can rotate its binding. A draft, changed identity, unavailable
+source or failed access check must not inherit a preview. Clear previews when
+forgetting a device. Keep at most eight conversations in the screen state, never
+on disk. An omitted runtime or child list during refresh is pending. A supplied
+runtime replaces plan and goal together, including an empty plan or absent goal.
+An explicit empty child list removes prior children. Use current agent rows for
+selection and status subscriptions, and current verified controls for questions,
+approvals and sends. Exercise these transitions in RemoteToolPreviewTest.
+
+## Remote reads and presentation ownership
+
+RemoteViewModel owns selection, refresh generation and cancellation. RemoteReadLoop
+owns catalog reads, live subscription, reconnect classification and duplicate
+notice suppression for one captured generation. Revalidate after every
+suspension. Only an admitted grant enables controls. A fallback snapshot is
+display-only. RemoteHistoryPager owns the active load-more job, cursor and
+search pagination. It shares the head page's mutation lock and hydration cache.
+Read outside the lock, then recheck cursor, generation and publication ownership.
+Invalidate both jobs before changing selection. Keep the three-second retry,
+first recoverable disconnect grace, current prompt lifetime and newest draft.
+The composer owns transient menu and editor presentation, never credentials or
+connection state. Keep stable conversation keys separate from revocable access.
+Verify switching, reconnect, paging and search together with the shared tools row.
+
+### Remote input acceptance
+
+Use `RemoteState.sendAvailability` for the primary action, microphone and busy
+frame. The editor contributes draft presence and the last displayed attempt ID.
+A QUEUED receipt releases the matching text and marks that attempt as shown.
+A later DELIVERED receipt cannot revive the spinner. A direct receipt waits for
+its own busy frame. Preserve edits made after submission. When the draft is
+empty, show Stop for a running turn or a queued row. An actionable stop requires
+the current turn ID and grant. A queue row alone cannot authorize it. Cover these
+transitions in `RemoteSendAvailabilityTest` and rerun the Remote controller tests.
+
+### Desktop answer media
+
+A model audio or video embed with a matching Desktop artifact uses the same
+Remote player and private cache as a user attachment. Resolve by native slot,
+message revision and access owner. A link alone grants no file access.
+Download on demand, share concurrent transfers and revalidate ownership before
+reuse. Preserve the original content and caption where available. The Desktop
+contract is development/remote-answer-media.md in the peer repository.
+
+### Presentation lifetimes
+
+The device catalog owns its visible-row tracking and pagination. An outgoing
+catalog remains readable but must revalidate source and session before invoking
+actions. Chat input menus follow the access grant. History retains its original
+payload owner and loaders through the exit transition, including file and tool
+reads. Keep first positioning and drag-triggered pagination separate from
+composition. Recheck a draft-to-session transition, child return, inactive
+search, a switch during a pending file read and re-entry with cached playback.

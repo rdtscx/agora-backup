@@ -1,9 +1,10 @@
 package com.newoether.agora.tool
 
+import com.newoether.agora.viewmodel.ShellGrant
+import com.newoether.agora.viewmodel.ShellToolAccess
 import com.newoether.agora.api.HttpClient
 import com.newoether.agora.sandbox.SandboxManager
 import com.newoether.agora.viewmodel.StreamScope
-import com.newoether.agora.viewmodel.GenerationContext
 import com.newoether.agora.data.ShellDeviceConfig
 import com.newoether.agora.util.ShellClient
 import com.newoether.agora.util.shellFileSha256
@@ -205,7 +206,7 @@ class ShellFileTransferTest {
 
     @Test fun denialAndInvalidArgumentsHaveNoNetworkEffects() = runBlocking {
         val config = ShellDeviceConfig(name = "remote", serverUrl = "http://127.0.0.1:1")
-        val ctx = GenerationContext(shellEnabled = true, shellDevices = listOf(config))
+        val ctx = ShellToolAccess(ShellGrant(shellEnabled = true, shellDevices = listOf(config)))
         val arguments = """{"source_server":"remote","source_path":"/source","destination_server":"remote","destination_path":"/target"}"""
         var confirmations = 0
         val denied = executeShellFileTransfer(arguments, ctx, null, confirm = { _, _ -> confirmations++; false })

@@ -299,8 +299,8 @@ class LocalLlamaOwnershipSourceContractTest {
         val embeddingNative = mainCppSource("llama_jni.cpp")
         val chatSwitch = runtime.indexOf("unloadResident()")
         val chatLoad = runtime.indexOf("LlamaChatEngine(identity.canonicalPath, identity.nCtx, identity.nThreads, identity.kvCacheType)")
-        val chatFailure = runtime.indexOf("if (!loaded.load())", chatLoad)
-        val chatInstall = runtime.indexOf("resident = Resident.Chat", chatFailure)
+        val chatGuard = runtime.indexOf("resident = loadLocalResident(loaded::close)", chatLoad)
+        val chatInstall = runtime.indexOf("if (loaded.load()) Resident.Chat(identity, loaded) else null", chatGuard)
         val embeddingSwitch = runtime.indexOf("unloadResident()", chatSwitch + 1)
         val embeddingLoad = runtime.indexOf("LlamaEngine.loadResident", embeddingSwitch)
 
@@ -308,15 +308,28 @@ class LocalLlamaOwnershipSourceContractTest {
         assertTrue(runtime.contains("val nCtx: Int"))
         assertTrue(runtime.contains("data class Embedding("))
         assertTrue(chatSwitch >= 0 && chatLoad > chatSwitch)
-        assertTrue(chatFailure > chatLoad && chatInstall > chatFailure)
-        assertTrue(runtime.substring(chatFailure, chatInstall).contains("return@run false"))
+        assertTrue(chatGuard > chatLoad && chatInstall > chatGuard)
+        assertTrue(runtime.substring(chatInstall, embeddingSwitch).contains("return@run false"))
+        assertTrue(runtime.substring(embeddingSwitch, embeddingLoad).contains("loadLocalResident(LlamaEngine::unloadResident)"))
         assertTrue(embeddingSwitch >= 0 && embeddingLoad > embeddingSwitch)
-        assertTrue(runtime.contains("activeChatEngine = engine"))
-        assertTrue(runtime.contains("activeChatEngine = null"))
-        assertTrue(runtime.contains("activeChatEngine?.cancel()"))
+        assertTrue(runtime.contains("activeChat = cancellation"))
+        assertTrue(runtime.contains("activeChat = null"))
+        assertTrue(runtime.contains("activeChat?.cancel()"))
+        assertTrue(runtime.contains("cancellation.retire()"))
         assertTrue(embeddingNative.contains(
             "llama_memory_clear(llama_get_memory(handle->ctx), true);"
         ))
+    }
+
+    @Test
+    fun `long contexts keep bounded batches through both prefill paths`() {
+        val text = mainCppSource("llama_chat_jni.cpp")
+        val vision = mainCppSource("llama_chat_vision_jni.cpp")
+        assertTrue(text.contains("ctx_params.n_batch = std::min(512, n_ctx);"))
+        assertTrue(text.contains("n_batch = static_cast<int32_t>(llama_n_batch(handle->ctx))"))
+        assertTrue(text.contains("chunk = std::min(n_batch, n_tokens - off)"))
+        val evaluate = vision.substringAfter("mtmd_helper_eval_chunks(").substringBefore(";")
+        assertTrue(evaluate.contains("llama_n_batch(handle->ctx)"))
     }
 
     @Test
@@ -477,7 +490,7 @@ class LocalLlamaOwnershipSourceContractTest {
             Regex.escape("LocalModelRuntime.bindIdleRetention(").toRegex()
                 .findAll(appContainer).count(),
         )
-        assertTrue(appContainer.contains("it.localModelIdleRetentionMinutes, appScope"))
+        assertTrue(appContainer.contains("it.localModels.idleRetention.state, appScope"))
         assertTrue(localModelsGroup >= 0 && advancedGroup > localModelsGroup)
         val slider = mainSource(
             "com/newoether/agora/ui/settings/LocalModelIdleRetentionSlider.kt",
@@ -567,10 +580,13 @@ class LocalLlamaOwnershipSourceContractTest {
         assertEquals("4096", legacyDraft.maxTokens)
         assertEquals(LocalChatModelDraftError.OUTPUT_EXCEEDS_CONTEXT, legacyDraft.validate { false })
         assertTrue(settings.contains("draft.validate { id ->"))
-        assertTrue(settings.indexOf("draft.validate { id ->") < settings.indexOf("addLocalChatModel(config)"))
-        assertTrue(settings.indexOf("draft.validate { id ->") < settings.indexOf("updateLocalChatModel("))
-        assertTrue(onboarding.contains("nCtx = 8192"))
-        assertTrue(onboarding.contains("maxTokens = 4096"))
+        assertTrue(settings.indexOf("draft.validate { id ->") < settings.indexOf("catalog.add(config)"))
+        assertTrue(settings.indexOf("draft.validate { id ->") < settings.indexOf("catalog.update(initial, config)"))
+        assertTrue(onboarding.contains("LocalChatModelDraft("))
+        assertTrue(onboarding.contains(").toConfig(null)"))
+        val onboardingDefaults = draft.toConfig(null)
+        assertEquals(8192, onboardingDefaults.nCtx)
+        assertEquals(4096, onboardingDefaults.maxTokens)
         assertTrue(provider.contains(
             "minOf(config.maxContextWindow, modelConfig.nCtx).coerceAtLeast(1)"
         ))
@@ -621,5 +637,33 @@ class LocalLlamaOwnershipSourceContractTest {
             directory = directory.parentFile ?: error("Reached filesystem root")
         }
         error("Unable to locate the main $kind source directory")
+    }
+
+    @Test
+    fun stopRemainsLatchedAcrossTextAndVisionJniEntryUntilTheNextFifoAdmission() {
+        val runtime = mainSource("com/newoether/agora/api/LocalModelRuntime.kt")
+        val task = runtime.substringAfter("suspend fun runChat(").substringBefore("suspend fun <T> runEmbedding(")
+        val begin = task.indexOf("engine.beginTurn()")
+        val publish = task.indexOf("activeChat = cancellation")
+        val run = task.indexOf("block(engine, cancellation)")
+        val retire = task.indexOf("cancellation.retire()")
+        assertTrue(begin >= 0 && begin < publish && publish < run && run < retire)
+        val engine = mainSource("com/newoether/agora/api/LlamaChatEngine.kt")
+        val open = functionSection(engine, "beginTurn")
+        assertTrue(open.contains("lock.writeLock().lock()"))
+        assertTrue(open.contains("nativeChatBegin(nativeHandle)"))
+        val native = chatJniSources()
+        assertEquals(1, native.split("cancelled.store(false").size - 1)
+        assertTrue(nativeFunctionSection(native, "nativeChatBegin").contains("cancelled.store(false"))
+        for (name in listOf("nativeChatGenerate", "nativeChatGenerateWithImages")) {
+            val call = nativeFunctionSection(native, name)
+            val stop = call.indexOf("handle->cancelled.load")
+            assertTrue(stop >= 0 && stop < call.indexOf("read_template_metadata("))
+            assertFalse(call.contains("cancelled.store(false"))
+        }
+        val vision = nativeFunctionSection(native, "nativeChatGenerateWithImages")
+        assertTrue(vision.substringAfter("if (eval_ret != 0)").contains("Multimodal prefill failed"))
+        assertTrue(vision.substringAfter("mtmd_helper_eval_chunks(")
+            .substringBefore("if (eval_ret != 0)").contains("handle->cancelled.load"))
     }
 }

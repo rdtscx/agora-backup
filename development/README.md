@@ -1,10 +1,31 @@
-# Agora Development Contracts
+# Agora Android development workflow
 
-Status: authoritative mandatory development entry, 2026-08-13.
+## Follow the change from request to verification
 
-Every Agora development task must read this document before planning or editing. It then must read
-each module contract whose code, data, UI, persistence, automation, or behavior is in scope. These
-documents are executable product/architecture contracts, not optional background material.
+Use this route for [people and automated contributors](../CONTRIBUTING.md). Start at step 1 for
+every operation. A read-only investigation may go directly from scope and
+evidence to step 5. Record the reason when a check is inapplicable.
+
+| Step | Read | Produce |
+| --- | --- | --- |
+| 1. Establish scope | [Operations and authority](operations.md), [architecture](../ARCHITECTURE.md) | Checkout, current changes, affected paths and state owner. Separate local changes from external effects. |
+| 2. Specify behavior | [Feature template](feature-template.md), relevant domain contract, [client parity](cross-client-parity.md), [agent loop](agent-loop-parity.md) | Product goal, examples, failure cases, old data, platform exceptions and observable differences before implementation. |
+| 3. Define the interface | [Interface routes](interfaces.md), [extension rules](extension-guide.md), [UI components](ui-components.md) | API and compatibility, event sequence, integration points, resource lifetime and test plan before code. |
+| 4. Implement and review | Relevant contracts below and the owning tests | Small independently verifiable changes. Update diagrams, consumers, tests, examples and module guidance together. |
+| 5. Verify and hand off | [Required closeout](operations.md#required-closeout-for-every-task) and local checks below | Behavior comparison and regression results, exceptions, remaining risks and exact delivery status. |
+
+If no route fits, create and register the missing contract before adding code.
+Update the root architecture in the same change as any new boundary, state
+owner, dependency, lifetime or verification route. A task log cannot replace
+the maintained contract. Run `./development/verify-docs.ps1` from the root.
+
+## Choose a feature contract
+
+Use the [module registry](#7-module-contract-registry) and the
+[interface guide](interfaces.md) to find the responsible owner. Changes to
+queue admission, retry or recovery start with the
+[shared runtime contracts](interfaces.md#shared-runtime-contracts) and
+[Android reference scenarios](agent-loop-parity.md#alignment-with-android).
 
 ## 1. Authority and update rule
 
@@ -14,7 +35,7 @@ architecture prose, and historical behavior must align with them.
 
 When a user changes a contract:
 
-1. update the applicable module contract before or together with implementation;
+1. define product behavior first, then the interface and integration before implementation;
 2. map the requirement to one owning module and focused verification;
 3. update conflicting code, tests, and older documentation;
 4. do not preserve the conflict through a feature-local exception or a parallel contract.
@@ -44,6 +65,11 @@ by the owner; they reuse the presentation while leaving execution and durable tr
   transaction results, and ambiguous ownership.
 - Protect user data first: never lose, duplicate, reorder, broaden-delete, or silently overwrite
   messages, queue entries, attachments, branches, or terminal output.
+
+For a chat change, identify the [local presentation owner](chat-presentation-boundary.md)
+or [Remote session owner](remote-sessions.md) first. Record which conversation,
+visit and runtime own each callback. Link the affected route in
+[interfaces](interfaces.md), then test a second visit while the first is in flight.
 
 ## 3. Concurrency and robustness invariants
 
@@ -129,6 +155,20 @@ functional tests alone are not load-performance evidence.
   non-mutation guarantees rather than source spelling.
 - Simpler architecture means fewer authorities and paths, not fewer safety checks.
 
+### Class ownership across Kotlin files
+
+Kotlin has no C#-style `partial class`. Keep each class and its state transitions together
+by default. Do not simulate a partial class by widening visibility, passing a mutable state
+holder to unrelated helpers or scattering writes across receiver extensions to meet a file
+limit. For example, a new `ConversationRepository` extension must not expose a DAO or move
+part of a transaction outside its owner.
+
+Keep focused extensions such as pure projections and operations on a narrow public contract.
+When one responsibility must span files, explain the necessity in review and identify the
+single owner of mutation, cancellation and transaction boundaries. Apply the extraction
+criteria above to new behavior and to changes in existing groups. Review direct members,
+extensions and shared writers together, including those outside the architecture check.
+
 ## 6. Universal prohibited behaviors
 
 Never:
@@ -157,16 +197,23 @@ apply across those build boundaries.
 
 | Scope | Required module contract |
 |---|---|
+| Draft, model menus, voice and attachment handoff | [Local composer](composer-boundary.md) |
+| Local and Remote timeline, message permissions, editing and navigation | [Chat presentation](chat-presentation-boundary.md) |
+| Browser controls for an existing conversation | [WebUI sync](webui-chat-sync.md) and [application UI](application-ui.md#existing-chat-sync-in-webui) |
+| Browser detail freshness, hit testing and performance | [Long browser traces](webui-long-traces.md) |
 | Cross-device history and replica convergence | [cross-device-sync.md](cross-device-sync.md) |
 | CRDT sync for System Prompts, Skills, saved Memory and Active Memory | [Library integration](cross-device-sync.md#library-integration) |
 | External agent devices, existing sessions, independent Remote transport and shared chat presentation | [remote-sessions.md](remote-sessions.md) |
 | Conch/Filo encrypted network requests and client read limits | [encrypted-agent-transport.md](encrypted-agent-transport.md) |
 | Message generation, Run lifecycle, queue, tools, Compact, Regenerate, message actions/status, or Provider context | [message-generation.md](message-generation.md) |
+| Tool input lifetimes, queued grants and semantic search | [Generation tool inputs](generation-tool-inputs.md) |
+| Alarm delivery, task edits, worker cancellation and import exclusion | [Scheduled work](message-generation.md#scheduled-work-and-restore) |
 | Automatic model context lookup, conversation budgets and model-window editing | [model-context.md](model-context.md) |
 | Native and browser sandboxed HTML code-fence previews, static resource capabilities and transparent template guidance | [interactive-html.md](interactive-html.md) |
-| Shared streaming Markdown, timeline/detail rendering, selection, media loading, and generation motion | [streaming-markdown.md](streaming-markdown.md) |
+| Shared streaming Markdown, timeline/detail rendering, selection, media loading, and generation motion | [Streaming Markdown](streaming-markdown.md) and [long mixed messages](compose-long-traces.md) |
 | Provider-hosted output, OpenAI-compatible request controls, thinking, service tier, and hosted tools | [provider-output.md](provider-output.md) |
 | Embedded llama.cpp FIFO admission, Chat/Embedding residency, identity switching, Stop, or idle offload | [local-model-runtime.md](local-model-runtime.md) |
+| Speech, playback, screen capture, Shell approvals, durable jobs and sandbox capability boundaries | [platform-resources.md](platform-resources.md) |
 | Provider structured citations, citation persistence, marker cleanup, answer/source projection, citation copy/search/import/export, or citation accessibility | [citations.md](citations.md) |
 | Embedding-cache reads, semantic conversation search, RAG ranking, or search eligibility | [semantic-search.md](semantic-search.md) |
 | Generic Web Search providers/settings/tool execution or native provider-hosted web search | [web-search.md](web-search.md) |
@@ -187,6 +234,69 @@ Documents under [`baselines/`](baselines/) are explicitly historical and non-aut
 preserve migration or audit evidence only and never override the module contracts in this registry.
 
 ## 8. Development completion gate
+
+Run the build workflow suites and `node --test app/src/test/webui/*.test.mjs` for browser
+changes. Separately run each `app/src/test/webui/*.browser.mjs` file with Node, installed
+Playwright and headless Chrome. If Playwright lives outside this checkout, point
+`AGORA_PLAYWRIGHT_PACKAGE` at the package.json of the project that provides it. The tests
+fulfill synthetic requests from local assets. Record browser results separately from Node
+unit tests and device acceptance.
+
+On Windows use a short, writable local temporary directory for the test worker,
+with TEMP, TMP and the JVM java.io.tmpdir pointing to the same canonical path. This avoids
+short-name aliases and deeply nested SQLite sandbox paths. No device data is needed.
+
+After Gradle has populated the local dependency cache, run `./development/verify-architecture.ps1`
+with JDK 21. It parses the selected Kotlin classes with the project compiler, comparing
+non-private, non-protected direct functions and properties, primary constructor inputs
+and syntactic launch calls (including nested bodies) against reviewed limits. Synthetic
+members, extensions in other files and indirect launches require separate review. Reduce
+limits when a feature store assumes ownership. A new settings key should use its feature
+store and explicit persistence completion semantics. Keep backup preference writes and
+schedule changes on AutoBackupSettings. A screen needing just a count should use the
+visible-count projection, never the export query.
+
+The scheduler, worker and task repository limits apply to two different entry
+points. The [application container](../app/src/main/java/com/newoether/agora/di/AppContainer.kt)
+supplies the maintenance callback for conversation writes. The native import
+owner supplies the same operation for graph import. Both enqueue through their
+Android context. Semantic metadata uses the WorkManager selected by its caller.
+Keep the data layer testable with an explicit maintenance callback.
+
+### Settings ownership
+
+`SettingsManager` assembles durable stores. Read and change a complete record in its
+own preferences transaction. Preserve all unknown fields and related keys within
+the record's documented scope. Share a snapshot for related structural values and
+credentials during [backup and restore](import-export.md). Use a dedicated comparison
+when a form survives a network request, service switch or archive restore.
+
+`SettingsRepository` assembles the published settings for application consumers.
+Workers call `awaitInitialLoad()` before using eager defaults. Each owner registers
+its initial signal during construction and publishes the value before signaling.
+`EditableSetting` writes simple values in gesture order. Use `SettingWrites` per
+record for partial edits, retaining a completion result when the UI needs it.
+The store remains the publication source. Never expose the manager, publication
+barrier or coroutine scope to page code. Read the selected model, protocol and
+permissions at [generation admission](message-generation.md).
+
+Preserve gesture order at the application boundary. Use `EditableSetting`
+for independent Plan toggles and `SettingWrites` for the notification
+collection. The language selector updates its cold-start mirror immediately.
+Only the current mirrored choice may persist or offer an activity restart.
+The restart action rechecks both its activity and language. An earlier
+queued choice cannot replace a later import or reset.
+
+| Consumer | Responsibility |
+|---|---|
+| Attachments | `AttachmentSettings` separates routing from encoding writes. |
+| Appearance | `AppearanceSettings` owns message navigation and sidebar width. `FontScaleSettings` orders the three font controls. |
+| Tools | `ToolsPreferences` composes shell, MCP and archive stores. Shared storage stays disabled on Play without modifying inherited data. |
+| Providers | `ProviderSettings` publishes connections, certificates and metadata. The trust toggle stays a cold flow. |
+| Generation | `GenerationSettings` applies retry gestures to the latest committed selection. |
+| Search | [Web Search](web-search.md) separates dedicated keys from the allowed provider key. The credentials editor is cold. |
+| Speech | [Speech profile edits](platform-resources.md#speech-profile-edits) validate the profile and credential source before commit. |
+
 
 The 2026-09-11 owner requirement prohibits TypeScript in Agora, Filo and Conch.
 Agora remains Kotlin; Filo moves fully to Go with no Node.js runtime dependency.
@@ -224,3 +334,20 @@ to protect private data. Preserve this boundary when improving diagnostics.
 4. run the project-defined full build gate after the final code change;
 5. separate build/deploy evidence from unverified device UI behavior;
 6. update module documentation whenever the accepted behavior or ownership changed.
+
+## Generation, navigation and remote media
+
+[GenerationExecution and GenerationAgentLoop](generation-ownership.md)
+separate per-run settlement from provider and tool passes. Keep one owner
+across direct submission, queue drain, checkpoint and cancellation.
+[Remote scopes](remote-ownership.md) control connection access and read
+invalidation. A [remote media read](remote-sessions.md) rechecks its
+device and message slot on cache hits as well as downloads.
+[Navigation](navigation-ownership.md), [settings](settings-presentation.md)
+and [chat presentation](chat-presentation-boundary.md) define the UI lifetimes.
+
+## Choosing a consumer boundary
+
+Use the [settings route map](settings-capabilities.md) and the
+[chat consumer and lifetime rules](chat-consumers.md) when selecting a UI dependency.
+Review the [architecture gate](architecture-enforcement.md) when moving a boundary.

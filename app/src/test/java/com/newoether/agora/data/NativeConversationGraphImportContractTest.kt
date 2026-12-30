@@ -10,7 +10,7 @@ import com.newoether.agora.data.DataImporter.ImportStrategy
 import com.newoether.agora.data.local.ChatDao
 import com.newoether.agora.data.local.ChatDatabase
 import com.newoether.agora.data.local.semanticModelSnapshot
-import com.newoether.agora.data.repository.ConversationRepository
+import com.newoether.agora.data.repository.ConversationDraftPersistence
 import com.newoether.agora.model.AttachmentImportState
 import com.newoether.agora.model.AttachmentItem
 import com.newoether.agora.model.AttachmentMeta
@@ -19,7 +19,7 @@ import com.newoether.agora.model.MessageSegment
 import com.newoether.agora.model.SelectedAttachment
 import com.newoether.agora.util.ImageArtifactProcessor
 import com.newoether.agora.viewmodel.AttachmentImportProcessor
-import com.newoether.agora.viewmodel.ComposerDraftController
+import com.newoether.agora.viewmodel.roomDraftController
 import com.newoether.agora.viewmodel.hasCanonicalReadyArtifact
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -52,6 +52,10 @@ import org.robolectric.annotation.GraphicsMode
 class NativeConversationGraphImportTestRunner(testClass: Class<*>) : RobolectricTestRunner(testClass) {
     override fun createClassLoaderConfig(method: FrameworkMethod): InstrumentationConfiguration =
         InstrumentationConfiguration.Builder(super.createClassLoaderConfig(method))
+            // Robolectric 4.16 keys shared sandboxes by explicit classes but omits
+            // package exclusions. Keep a key distinct from ordinary Android 16 tests
+            // so both the ZIP reader and writer use our declared Commons Compress.
+            .doNotAcquireClass(ZipArchiveOutputStream::class.java)
             .doNotAcquirePackage("org.apache.commons.compress.")
             .build()
 }
@@ -607,12 +611,14 @@ class NativeConversationGraphImportContractTest {
                 renderAllPdfPages = { _, _, _, _ -> error("READY pages must not be rendered") },
             )
             for (encodeDefaults in listOf(false, true)) {
-                val repository = mockk<ConversationRepository>()
-                coEvery { repository.getConversation("legacy-draft") } returns restored.copy(
-                    draftAttachments = Json { this.encodeDefaults = encodeDefaults }.encodeToString(legacy),
-                )
-                coEvery { repository.updateDraft(any(), any(), any()) } returns Unit
-                val loaded = ComposerDraftController(
+                val repository = mockk<ConversationDraftPersistence>()
+                coEvery { repository.getComposerDraft("legacy-draft") } returns
+                    com.newoether.agora.data.local.ConversationWorkspaceDraft(
+                        text = restored.draftText,
+                        attachmentsJson = Json { this.encodeDefaults = encodeDefaults }.encodeToString(legacy),
+                    )
+                coEvery { repository.updateDraft(any(), any(), any(), any(), any()) } returns Unit
+                val loaded = roomDraftController(
                     repository, hydrateAttachment = processor::hydrateDraftAttachment,
                 ).load("legacy-draft")
 
@@ -635,7 +641,7 @@ class NativeConversationGraphImportContractTest {
                     assertEquals(ImageArtifactProcessor(app).inspect(artifact.path), artifact)
                 }
                 coVerify(exactly = 1) {
-                    repository.updateDraft("legacy-draft", "continue", Json.encodeToString(loaded.attachments))
+                    repository.updateDraft("legacy-draft", "continue", Json.encodeToString(loaded.attachments), expected = any())
                 }
             }
             entries.forEach { (entry, bytes) ->

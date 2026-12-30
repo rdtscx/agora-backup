@@ -169,17 +169,16 @@ internal class FiloClient(
                 require(catalog == JsonPrimitive(1) || catalog == JsonPrimitive(2))
                 requireNotNull(info.sources).also { all ->
                     require(all.size in 1..RemoteSource.entries.size)
-                    require(all.filter { RemoteSource.find(it.id)?.original == true } == info.adapters.orEmpty())
+                    require(all.filter { it.source?.original == true } == info.adapters.orEmpty())
                 }
             }
             require(sources.distinctBy { it.id }.size == sources.size)
             sources.forEach { adapter ->
                 RemoteAccessPath(adapter.id)
                 require(adapter.nativeScopeId.length <= 512 && adapter.nativeScopeId.none { it.isISOControl() })
-                val expected = requireNotNull(RemoteSource.find(adapter.id))
+                val expected = requireNotNull(adapter.verifiedSource)
                 require(expected.original || catalog != null)
                 require(expected.catalog == 1 || catalog == JsonPrimitive(2))
-                require(adapter.family == expected.family && adapter.origin == expected.origin)
                 validateCapabilities(adapter.capabilities)
             }
             adapters = sources
@@ -191,7 +190,7 @@ internal class FiloClient(
             adapters = listOf(RemoteAdapter.legacy(remoteNativeStatus(
                 (info.desktop?.get("state") as? JsonPrimitive)?.contentOrNull)))
         }
-        return adapters.orEmpty().firstOrNull { it.family == "codex" && it.origin == "desktop" }?.status
+        return adapters.orEmpty().firstOrNull { it.legacy || it.source == RemoteSource.CODEX_DESKTOP }?.status
             ?: RemoteDeviceStatus.IDLE
     }
 
@@ -327,6 +326,8 @@ internal class FiloClient(
                     it.name.length <= 192 && it.id.none(Char::isISOControl) })
             }
             page.nodes.forEach { node ->
+                if (node.hasCompactDetail) require(accessPath?.adapterId == RemoteSource.AGORA.id &&
+                    node.compaction != null && node.imageCount == 0)
                 if (node.compaction != null) require(node.role == "assistant" && node.id.isNotBlank() &&
                     node.textLength == 0 && node.activity == null &&
                     node.compaction in setOf("running", "completed", "failed", "stopped"))
@@ -417,7 +418,7 @@ internal class FiloClient(
                 val receipt = RemoteSendReceipt(it.turnId, it.clientId, it.kind, it.state, it.messageId).validated(clientId)
                 RemoteSession(it.id, it.title, it.cwd, it.updatedAt, it.status,
                     acceptedTurnId = receipt.turnId.takeIf(String::isNotBlank), access = it.access,
-                    creationReceipt = receipt.takeIf { ack -> ack.kind.isNotEmpty() })
+                    creationReceipt = receipt.takeIf { ack -> ack.kind.isNotEmpty() || ack.messageId.isNotBlank() })
             }
     }
 
@@ -502,6 +503,14 @@ internal class FiloClient(
         request("v1/sessions/${sessionId(id)}/answer", body = json.encodeToString(reply))
     }
 
+    suspend fun removeQueued(id: String, queueId: String) {
+        require(accessPath?.adapterId == RemoteSource.AGORA.id && !accessPath.binding.isNullOrBlank())
+        require(validRemoteQueueId(queueId))
+        val response = request("v1/sessions/${sessionId(id)}/queue-remove",
+            body = json.encodeToString(mapOf("queueId" to queueId)))
+        require(json.decodeFromString<Map<String, Boolean>>(response)["accepted"] == true)
+    }
+
     suspend fun stop(id: String, turnId: String) {
         request("v1/sessions/${sessionId(id)}/stop", body = json.encodeToString(mapOf("turnId" to turnId)))
     }
@@ -528,8 +537,7 @@ internal class FiloClient(
 
     private fun validateAccess(access: RemoteSessionAccess?) {
         access ?: return
-        require(accessPath != null && access.nativeScopeId == accessPath.nativeScopeId &&
-            access.nativeScopeId.isNotBlank() && access.canonicalSessionRef.isNotBlank() &&
+        require(accessPath != null && access.matchesScope(accessPath.nativeScopeId) &&
             access.canonicalSessionRef.length <= 4096 && access.canonicalSessionRef.none { it.isISOControl() })
         RemoteAccessPath(accessPath.adapterId, access.binding, access.nativeScopeId)
         validateCapabilities(access.capabilities)
@@ -583,11 +591,11 @@ internal class FiloClient(
                         (path == "v1/sessions" || path == "v1/uploads" || path == "v1/composer-preview")
                     val boundBody = if (sessionMutation && accessPath != null) {
                         val binding = accessPath.binding ?: throw FiloInputException()
-                        JsonObject(json.parseToJsonElement(body!!).jsonObject +
+                        JsonObject(json.parseToJsonElement(body).jsonObject +
                             ("accessBinding" to JsonPrimitive(binding))).toString()
                     } else if (scopeMutation) {
-                        require(accessPath!!.nativeScopeId.isNotBlank())
-                        JsonObject(json.parseToJsonElement(body!!).jsonObject +
+                        require(accessPath.nativeScopeId.isNotBlank())
+                        JsonObject(json.parseToJsonElement(body).jsonObject +
                             ("nativeScopeId" to JsonPrimitive(accessPath.nativeScopeId))).toString()
                     } else body
                     val payload = uploadBody ?: boundBody?.toRequestBody("application/json".toMediaType())

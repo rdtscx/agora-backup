@@ -7,6 +7,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+/** Identity changes on every opening, including a later visit to the same conversation. */
+internal class ConversationRenderOwner(val conversationId: String?)
+
 /**
  * One atomic render snapshot for the open conversation.
  *
@@ -19,9 +22,10 @@ internal data class ConversationRenderSnapshot(
     val allMessages: List<ChatMessage> = emptyList(),
     val streamingMessage: ChatMessage? = null,
     val selectedChildren: Map<String?, String> = emptyMap(),
+    val owner: ConversationRenderOwner = ConversationRenderOwner(null),
 )
 
-internal data class RoomMessageProjectionFence internal constructor(val id: Long)
+internal data class RoomMessageProjectionFence(val id: Long)
 
 internal class ConversationRenderStore {
     private val _snapshot = MutableStateFlow(ConversationRenderSnapshot())
@@ -40,6 +44,7 @@ internal class ConversationRenderStore {
         allMessages: List<ChatMessage>,
         selectedChildren: Map<String?, String>,
         streamingMessage: ChatMessage? = null,
+        owner: ConversationRenderOwner = ConversationRenderOwner(null),
     ) {
         synchronized(streamingHandoffLock) {
             invalidateRoomProjectionFenceLocked()
@@ -48,6 +53,7 @@ internal class ConversationRenderStore {
                 allMessages = allMessages,
                 streamingMessage = streamingMessage,
                 selectedChildren = selectedChildren.toMap(),
+                owner = owner,
             )
         }
     }
@@ -153,8 +159,14 @@ internal class ConversationRenderStore {
         }
     }
 
-    fun updateAllMessages(transform: (List<ChatMessage>) -> List<ChatMessage>) {
-        _snapshot.update { current -> current.copy(allMessages = transform(current.allMessages)) }
+    fun updateAllMessages(
+        expectedOwner: ConversationRenderOwner = snapshot.value.owner,
+        transform: (List<ChatMessage>) -> List<ChatMessage>,
+    ) {
+        synchronized(streamingHandoffLock) {
+            if (_snapshot.value.owner !== expectedOwner) return
+            _snapshot.update { current -> current.copy(allMessages = transform(current.allMessages)) }
+        }
     }
 
     fun setStreamingMessage(message: ChatMessage?) {
@@ -173,9 +185,13 @@ internal class ConversationRenderStore {
      * projection in one render snapshot. Compose therefore never observes the older Room
      * checkpoint between overlay removal and Room's terminal invalidation.
      */
-    fun commitTerminalStreamingMessage(message: ChatMessage) {
+    fun commitTerminalStreamingMessage(
+        message: ChatMessage,
+        expectedOwner: ConversationRenderOwner = snapshot.value.owner,
+    ) {
         synchronized(streamingHandoffLock) {
             val current = _snapshot.value
+            if (current.owner !== expectedOwner) return
             val ownsVisibleOverlay =
                 current.streamingMessage == null || current.streamingMessage.id == message.id
             if (ownsVisibleOverlay) retiredStreamingMessageId = message.id

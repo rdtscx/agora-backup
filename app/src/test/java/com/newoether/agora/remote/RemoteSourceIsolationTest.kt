@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -27,6 +28,49 @@ class RemoteSourceIsolationTest {
         session = RemoteSession("session", "Task", "", 1, access = RemoteSessionAccess("scope", "canonical", binding, caps)),
         runtime = RemoteRuntime("active", "turn", "model", effort = "low"), models = listOf(model), hydrationEnabled = true,
     )
+
+    @Test fun rejectedPageIdentityCannotGrantControlsOrShareTheCanonicalDraft() {
+        val original = snapshot()
+        val session = requireNotNull(original.session)
+        val grant = requireNotNull(session.access)
+        val canonical = original.owner
+        assertTrue(original.verifiedSessionAccess)
+        for (invalid in listOf(grant.copy(nativeScopeId = ""), grant.copy(nativeScopeId = "other"),
+            grant.copy(canonicalSessionRef = " "), grant.copy(binding = " "))) {
+            val stale = original.copy(session = session.copy(access = invalid))
+            assertFalse(stale.verifiedSessionAccess)
+            assertNotEquals(canonical, stale.owner)
+            assertEquals(stale.sessionKey(session.id), stale.owner)
+            assertEquals(RemoteCapabilities(history = true), stale.capabilities)
+            assertFalse(stale.canSend)
+            assertThrows(IllegalArgumentException::class.java) { original.withPageAccess(invalid) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            original.withPageAccess(grant.copy(canonicalSessionRef = "another"))
+        }
+        val renewed = original.withPageAccess(grant.copy(binding = "renewed"))
+        assertTrue(renewed.verifiedSessionAccess)
+        assertEquals(canonical, renewed.owner)
+        assertNotEquals(original.accessOwner, renewed.accessOwner)
+    }
+
+    @Test fun onlyOriginalRoutesReceiveImplicitControlsAndExplicitRevocationAlwaysWins() {
+        val implicit = caps.copy(codexControls = true)
+        val empty = RemoteControls()
+        val revoked = implicit.copy(controls = empty)
+        for (id in RemoteSource.entries.map { it.id } + listOf(RemoteAdapter.LEGACY_DESKTOP, "unknown")) {
+            val expected = when (id) {
+                "codex-desktop", "codex-cli" -> RemoteControls(compact = true, permission = true, answer = true)
+                "claude-desktop" -> RemoteControls(restore = true)
+                else -> empty
+            }
+            assertEquals(id, expected, implicit.controlsFor(id))
+            assertEquals(id, empty, revoked.intersect(implicit).controlsFor(id))
+            assertEquals(id, empty, implicit.intersect(revoked).controlsFor(id))
+        }
+        assertEquals(empty, implicit.copy(live = false).controlsFor("codex-cli"))
+        assertEquals(empty, implicit.copy(archive = false).controlsFor("claude-desktop"))
+    }
 
     @Test fun explicitControlsRequireBothGrantsAndDoNotRequireSteering() {
         val all = caps.copy(activeSend = "unsupported", controls = RemoteControls(true, true, true))
@@ -286,5 +330,91 @@ class RemoteSourceIsolationTest {
         assertFalse(readonly.canSend)
         assertFalse(readonly.canStop)
         assertFalse(readonly.canChooseModel)
+    }
+
+    @Test fun familyReadRejectsLateResultsAfterRevocationOrNonCooperativeCancellation() = runTest {
+        for (revoke in listOf(true, false)) {
+            val state = MutableStateFlow(snapshot())
+            val client = mockk<FiloClient>()
+            val gate = CompletableDeferred<Unit>()
+            coEvery { client.statuses(listOf("worker")) } coAnswers {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
+                listOf(RemoteSessionStatus("worker", "active", "turn"))
+            }
+            val job = backgroundScope.async {
+                watchRemoteAgentStatuses(state, state.value.accessOwner!!, listOf("worker"), { client })
+            }
+            try {
+                runCurrent()
+                coVerify(exactly = 1) { client.statuses(listOf("worker")) }
+                if (revoke) {
+                    val row = requireNotNull(state.value.session)
+                    state.value = state.value.copy(session = row.copy(access = row.access!!.copy(
+                        capabilities = caps.copy(live = false),
+                    )))
+                } else job.cancel()
+                gate.complete(Unit)
+                runCurrent()
+                assertTrue(state.value.sessionStatuses.isEmpty())
+                assertTrue(job.isCompleted)
+            } finally {
+                job.cancel()
+                gate.complete(Unit)
+                runCurrent()
+            }
+        }
+    }
+
+    @Test fun historyCatalogRequiresAViewportFromTheCurrentSourceEvenForTheSameSessionId() = runTest {
+        val row = requireNotNull(snapshot().session)
+        val catalog = snapshot().copy(session = null, sessions = listOf(row))
+        val state = MutableStateFlow(catalog)
+        val base = mockk<FiloClient>()
+        val first = mockk<FiloClient>()
+        val second = mockk<FiloClient>()
+        var selection = 1L
+        val gate = CompletableDeferred<Unit>()
+        coEvery { first.sessions(null) } coAnswers {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
+            RemoteSessionPage(listOf(row.copy(title = "stale")), null)
+        }
+        coEvery { second.sessions(null) } returns RemoteSessionPage(listOf(row.copy(title = "fresh")), null)
+        val observer = RemoteCatalogObserver(
+            backgroundScope, state, { true }, { selection }, { base },
+            { if (it.selectedAdapter.id == desktop.id) first else second }, {},
+        ) { error, _ -> throw error }
+        try {
+            observer.observe("device", catalog.confirmationPath, listOf(row.id))
+            advanceTimeBy(3000)
+            runCurrent()
+            coVerify(exactly = 1) { first.sessions(null) }
+            selection++
+            observer.cancel()
+            val other = desktop.copy(id = "claude-desktop", family = "claude")
+            state.value = catalog.copy(
+                devices = catalog.devices.map { it.copy(adapters = listOf(desktop, other)) },
+                adapterSelections = mapOf("device" to other.id),
+            )
+            observer.start()
+            observer.observe("device", catalog.confirmationPath, listOf(row.id))
+            gate.complete(Unit)
+            advanceTimeBy(3000)
+            runCurrent()
+            assertEquals(row.title, state.value.sessions.single().title)
+            coVerify(exactly = 0) { second.sessions(any()) }
+            observer.observe("device", state.value.confirmationPath, listOf(row.id))
+            observer.start() // Same selection refresh keeps its laid-out rows and one delayed reader.
+            advanceTimeBy(3000)
+            runCurrent()
+            assertEquals("fresh", state.value.sessions.single().title)
+            observer.cancel()
+            advanceTimeBy(9000)
+            runCurrent()
+            coVerify(exactly = 1) { second.sessions(null) }
+        } finally {
+            observer.cancel()
+            gate.complete(Unit)
+            runCurrent()
+        }
     }
 }

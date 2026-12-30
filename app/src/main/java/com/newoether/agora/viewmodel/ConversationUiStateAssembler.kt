@@ -1,11 +1,12 @@
 package com.newoether.agora.viewmodel
 
+import com.newoether.agora.ui.chat.resolveVisibleMessagePath
+import com.newoether.agora.ui.chat.applyStreamingMessageToResolvedPath
 import com.newoether.agora.automation.ConversationExecutionCoordinator
 import com.newoether.agora.data.repository.ConversationRepository
 import com.newoether.agora.data.repository.recoverOpenedConversationFamily
 import com.newoether.agora.model.ChatMessage
 import com.newoether.agora.model.ConversationTodoItem
-import com.newoether.agora.ui.chat.interaction.UserInteraction
 import com.newoether.agora.util.DebugLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -56,20 +57,39 @@ internal fun observeConversationContentReadiness(
     loadedMessagesConversationId: Flow<String?>,
     todo: Flow<Pair<String?, List<ConversationTodoItem>>>,
     family: Flow<SubagentFamilySnapshot>,
-    interactions: Flow<Pair<String?, List<UserInteraction>>>,
+    interactionOwner: Flow<String?>,
 ): Flow<String?> = combine(
-    selectedConversationId, loadedMessagesConversationId, todo, family, interactions,
+    selectedConversationId, loadedMessagesConversationId, todo, family, interactionOwner,
 ) { selected, loaded, todos, agents, requests ->
     selected?.takeIf {
-        loaded == it && todos.first == it && agents.forSelection(it) != null && requests.first == it
+        loaded == it && todos.first == it && agents.forSelection(it) != null && requests == it
     }
 }.distinctUntilChanged()
 
+internal fun applyRenderSnapshotToResolvedPath(
+    resolvedPath: List<ChatMessage>,
+    snapshot: ConversationRenderSnapshot,
+    latestMessagesById: Map<String, ChatMessage> = snapshot.allMessages.associateBy(ChatMessage::id),
+): List<ChatMessage> {
+    val reboundPath = resolvedPath.map { message ->
+        latestMessagesById[message.id] ?: message
+    }
+    return applyStreamingMessageToResolvedPath(reboundPath, snapshot.streamingMessage)
+}
+
 private data class ConversationPathStructure(
-    val conversationId: String?,
+    val owner: ConversationRenderOwner,
     val allMessages: List<ChatMessage>,
     val selectedChildren: Map<String?, String>,
 )
+
+/** Read-only route input. Commands stay on the original coordinator. */
+internal interface ConversationMessageState {
+    val messages: StateFlow<List<ChatMessage>>
+    val allMessages: StateFlow<List<ChatMessage>>
+    val isLoading: StateFlow<Boolean>
+    val generationSnapshot: StateFlow<ConversationGenerationSnapshot>
+}
 
 /**
  * Combines the open conversation's Room graph and runtime overlay into stable UI projections.
@@ -87,10 +107,10 @@ internal class ConversationUiStateAssembler(
     private val scope: CoroutineScope,
     private val projectionDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val onConversationLoadFailed: (String) -> Unit = {},
-) {
+) : ConversationMessageState {
     val renderStore = ConversationRenderStore()
 
-    val allMessages: StateFlow<List<ChatMessage>> = renderStore.snapshot
+    override val allMessages: StateFlow<List<ChatMessage>> = renderStore.snapshot
         .map { it.allMessages }
         .distinctUntilChanged()
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
@@ -98,15 +118,16 @@ internal class ConversationUiStateAssembler(
     private val _loadedMessagesConversationId = MutableStateFlow<String?>(null)
     val loadedMessagesConversationId: StateFlow<String?> =
         _loadedMessagesConversationId.asStateFlow()
-    private val messagesConversationId = MutableStateFlow<String?>(null)
+    private val projectionLock = Any()
+    private var opening: ConversationRenderOwner? = null
 
-    private val structuralMessages = combine(renderStore.snapshot, messagesConversationId) { snapshot, id ->
-        ConversationPathStructure(id, snapshot.allMessages, snapshot.selectedChildren)
+    private val structuralMessages = renderStore.snapshot.map { snapshot ->
+        ConversationPathStructure(snapshot.owner, snapshot.allMessages, snapshot.selectedChildren)
     }
         .distinctUntilChanged()
         .mapLatest { snapshot ->
             withContext(projectionDispatcher) {
-                snapshot to ConversationUiState.resolvePath(
+                snapshot to resolveVisibleMessagePath(
                     allMessages = snapshot.allMessages,
                     streamingMsg = null,
                     selectedChildren = snapshot.selectedChildren,
@@ -126,51 +147,47 @@ internal class ConversationUiStateAssembler(
         }
         .drop(1)
 
-    val messages: StateFlow<List<ChatMessage>> = combine(
-        structuralMessages,
-        indexedRenderSnapshots,
-    ) { structuralProjection, indexedSnapshot ->
-        val (structure, structuralPath) = structuralProjection
-        val (snapshot, latestMessagesById) = indexedSnapshot
-        val path = applyRenderSnapshotToResolvedPath(
-            resolvedPath = structuralPath,
-            snapshot = snapshot,
-            latestMessagesById = latestMessagesById,
-        )
-        val owner = structure.conversationId
-        if (owner != null && currentConversationId.value == owner &&
-            messagesConversationId.value == owner &&
-            snapshot.allMessages === structure.allMessages &&
-            snapshot.selectedChildren == structure.selectedChildren
-        ) {
-            // The owner tag also drives empty or structurally equal conversation replacements.
-            // Publish only after its branch walk reaches the same current render snapshot.
-            _loadedMessagesConversationId.value = owner
+    private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    override val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
+
+    init {
+        scope.launch {
+            combine(structuralMessages, indexedRenderSnapshots) { structure, indexed -> structure to indexed }
+                .collect { (projection, indexed) ->
+                    val (structure, path) = projection
+                    val (snapshot, byId) = indexed
+                    // Same-owner deltas and terminal handoffs bypass a pending branch walk.
+                    // A replacement graph must never hydrate the old owner's path by matching IDs.
+                    val owner = structure.owner
+                    if (owner !== snapshot.owner) return@collect
+                    val visible = applyRenderSnapshotToResolvedPath(path, snapshot, byId)
+                    synchronized(projectionLock) {
+                        if (renderStore.snapshot.value !== snapshot) return@synchronized
+                        if (owner.conversationId != null &&
+                            (opening !== owner || currentConversationId.value != owner.conversationId)) return@synchronized
+                        _messages.value = visible
+                        if (owner.conversationId != null && snapshot.allMessages === structure.allMessages &&
+                            snapshot.selectedChildren == structure.selectedChildren) {
+                            _loadedMessagesConversationId.value = owner.conversationId
+                        }
+                    }
+                }
         }
-        path
     }
-        .distinctUntilChanged()
-        .stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     private val _isLoading = MutableStateFlow(false)
-    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
-
-    private val _generatingInConversationId = MutableStateFlow<String?>(null)
-    val generatingInConversationId: StateFlow<String?> =
-        _generatingInConversationId.asStateFlow()
+    override val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
     private val _generationSnapshot = MutableStateFlow(ConversationGenerationSnapshot())
-    val generationSnapshot: StateFlow<ConversationGenerationSnapshot> =
+    override val generationSnapshot: StateFlow<ConversationGenerationSnapshot> =
         _generationSnapshot.asStateFlow()
 
     private val generationMirror = ConversationGenerationMirror(
         currentConversationId = currentConversationId,
-        onSnapshot = { conversationId, snapshot ->
+        onSnapshot = { _, snapshot ->
             _generationSnapshot.value = snapshot
             renderStore.setStreamingMessage(snapshot.streamingMessage)
             _isLoading.value = snapshot.isLoading
-            _generatingInConversationId.value =
-                if (snapshot.isGenerating) conversationId else null
         },
     )
 
@@ -180,11 +197,14 @@ internal class ConversationUiStateAssembler(
         if (collectionJob != null) return
         collectionJob = scope.launch {
             currentConversationId.collectLatest { id ->
-                messagesConversationId.value = null
-                _loadedMessagesConversationId.value = null
-                if (id != null) {
+                val owner = id?.let(::ConversationRenderOwner)
+                synchronized(projectionLock) {
+                    opening = owner
+                    _loadedMessagesConversationId.value = null
+                }
+                if (id != null && owner != null) {
                     try {
-                        collectConversation(id)
+                        collectConversation(owner)
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
@@ -209,14 +229,12 @@ internal class ConversationUiStateAssembler(
     fun markActive(conversationId: String) {
         if (currentConversationId.value == conversationId) {
             _isLoading.value = true
-            _generatingInConversationId.value = conversationId
         }
     }
 
     fun markIdle(conversationId: String) {
         if (currentConversationId.value == conversationId) {
             _isLoading.value = false
-            _generatingInConversationId.value = null
         }
     }
 
@@ -227,19 +245,22 @@ internal class ConversationUiStateAssembler(
     }
 
     fun clearConversationGraph() {
-        messagesConversationId.value = null
         renderStore.clear()
-        _loadedMessagesConversationId.value = null
+        synchronized(projectionLock) {
+            opening = null
+            _messages.value = emptyList()
+            _loadedMessagesConversationId.value = null
+        }
     }
 
     private fun clearAllProjection() {
         clearConversationGraph()
         _generationSnapshot.value = ConversationGenerationSnapshot()
         _isLoading.value = false
-        _generatingInConversationId.value = null
     }
 
-    private suspend fun collectConversation(id: String) = coroutineScope {
+    private suspend fun collectConversation(owner: ConversationRenderOwner) = coroutineScope {
+        val id = requireNotNull(owner.conversationId)
         conversations.recoverOpenedConversationFamily(id, executionCoordinator)
         val state = registry.getOrCreate(id)
 
@@ -265,8 +286,8 @@ internal class ConversationUiStateAssembler(
                     renderStore.replaceConversation(
                         allMessages = mapped,
                         selectedChildren = restoredChildren,
+                        owner = owner,
                     )
-                    messagesConversationId.value = id
                 } else {
                     renderStore.setAllMessages(mapped)
                 }

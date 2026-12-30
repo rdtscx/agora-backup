@@ -3,6 +3,7 @@ package com.newoether.agora.service
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.BackoffPolicy
+import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
@@ -12,6 +13,7 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.newoether.agora.AgoraApplication
 import com.newoether.agora.R
+import com.newoether.agora.automation.AutomationAlarmReceiver.Companion.EXTRA_TASK_CREATED_AT
 import com.newoether.agora.automation.TaskManager
 import com.newoether.agora.data.replaceCustomProviderIdsForDisplay
 import com.newoether.agora.util.DebugLog
@@ -43,18 +45,32 @@ class TaskWorker(
         val taskId = inputData.getString(KEY_TASK_ID) ?: return Result.failure()
         val executionId = inputData.getString(KEY_EXECUTION_ID) ?: return Result.failure()
         val scheduledAt = inputData.getLong(KEY_SCHEDULED_AT, 0L)
+        val fields = inputData.keyValueMap
+        val expectedCreatedAt = if (EXTRA_TASK_CREATED_AT in fields) {
+            if (scheduledAt <= 0L) return Result.failure()
+            fields[EXTRA_TASK_CREATED_AT] as? Long ?: return Result.failure()
+        } else null
         val container = (applicationContext as AgoraApplication)
             .awaitContainer()
             ?: return Result.failure(workDataOf(KEY_ERROR to "Database unavailable"))
         fun displayError(text: String): String = replaceCustomProviderIdsForDisplay(
             text,
-            container.settingsRepository.customProviders.value,
+            container.settingsRepository.providers.customProviders.value,
         )
+        var resolvedCreation: Long? = null
+        suspend fun finishOccurrence() {
+            // A failure before admission has no task identity and cannot finalize a replacement.
+            val creation = resolvedCreation ?: return
+            container.taskManager.finishScheduledRun(taskId, scheduledAt, creation)
+        }
         return try {
             setForeground(getForegroundInfo())
-            when (val outcome = container.taskManager.executeById(taskId, executionId, scheduledAt)) {
+            val outcome = container.taskManager.executeById(taskId, executionId, scheduledAt, expectedCreatedAt) {
+                resolvedCreation = it
+            }
+            when (outcome) {
                 is TaskManager.ExecutionResult.Success -> {
-                    container.taskManager.finishScheduledRun(taskId, scheduledAt)
+                    finishOccurrence()
                     Result.success()
                 }
                 is TaskManager.ExecutionResult.Skipped -> {
@@ -63,7 +79,7 @@ class TaskWorker(
                     // and the scheduler re-arms the next occurrence; otherwise (already running /
                     // task gone) there is nothing to advance and advancing would corrupt a live run.
                     if (outcome.advancesSchedule) {
-                        container.taskManager.finishScheduledRun(taskId, scheduledAt)
+                        finishOccurrence()
                     }
                     Result.success()
                 }
@@ -73,7 +89,7 @@ class TaskWorker(
                     if (runAttemptCount < MAX_RETRY_ATTEMPTS) {
                         Result.retry()
                     } else {
-                        container.taskManager.finishScheduledRun(taskId, scheduledAt)
+                        finishOccurrence()
                         Result.failure(workDataOf(KEY_ERROR to displayError(outcome.reason)))
                     }
                 }
@@ -81,7 +97,7 @@ class TaskWorker(
                     if (outcome.retryable && runAttemptCount < MAX_RETRY_ATTEMPTS) {
                         Result.retry()
                     } else {
-                        container.taskManager.finishScheduledRun(taskId, scheduledAt)
+                        finishOccurrence()
                         Result.failure(workDataOf(KEY_ERROR to displayError(outcome.reason)))
                     }
                 }
@@ -93,10 +109,13 @@ class TaskWorker(
             if (runAttemptCount < MAX_RETRY_ATTEMPTS) {
                 Result.retry()
             } else {
-                runCatching { container.taskManager.finishScheduledRun(taskId, scheduledAt) }
-                    .onFailure { finishError ->
-                        DebugLog.e("TaskWorker", "Failed to finalize schedule for $taskId", finishError)
-                    }
+                try {
+                    finishOccurrence()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (finishError: Exception) {
+                    DebugLog.e("TaskWorker", "Failed to finalize schedule for $taskId", finishError)
+                }
                 Result.failure(
                     workDataOf(KEY_ERROR to displayError(e.localizedMessage ?: "Unexpected error"))
                 )
@@ -111,29 +130,32 @@ class TaskWorker(
         private const val KEY_ERROR = "error"
         private const val MAX_RETRY_ATTEMPTS = 2
 
-        fun enqueue(context: Context, taskId: String, scheduledAt: Long = 0L) {
+        fun enqueue(context: Context, taskId: String, scheduledAt: Long = 0L, createdAt: Long? = null) {
+            // KEEP must not let a stale worker block a recreated task. Keep the execution UUID
+            // stable so delivery across an upgrade still recovers the same persisted conversation.
+            val name = if (createdAt == null) "task_${taskId}_$scheduledAt" else "task:$createdAt:$scheduledAt:$taskId"
             val executionId = UUID.nameUUIDFromBytes("$taskId:$scheduledAt".toByteArray(UTF_8)).toString()
             val request = OneTimeWorkRequestBuilder<TaskWorker>()
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .setConstraints(AutomationForegroundInfo.executionConstraints)
-                .setInputData(workDataOf(
-                    KEY_TASK_ID to taskId,
-                    KEY_EXECUTION_ID to executionId,
-                    KEY_SCHEDULED_AT to scheduledAt,
-                ))
+                .setInputData(
+                    Data.Builder()
+                        .putString(KEY_TASK_ID, taskId)
+                        .putString(KEY_EXECUTION_ID, executionId)
+                        .putLong(KEY_SCHEDULED_AT, scheduledAt)
+                        .apply { if (createdAt != null) putLong(EXTRA_TASK_CREATED_AT, createdAt) }
+                        .build()
+                )
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .addTag(tag(taskId))
                 .build()
             WorkManager.getInstance(context)
-                .enqueueUniqueWork(uniqueName(taskId, scheduledAt), ExistingWorkPolicy.KEEP, request)
+                .enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, request)
         }
 
         fun cancel(context: Context, taskId: String) {
             WorkManager.getInstance(context.applicationContext).cancelAllWorkByTag(tag(taskId))
         }
-
-        private fun uniqueName(taskId: String, scheduledAt: Long): String =
-            "task_${taskId}_$scheduledAt"
 
         private fun tag(taskId: String): String = "task_$taskId"
     }

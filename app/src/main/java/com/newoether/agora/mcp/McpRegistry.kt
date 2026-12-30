@@ -2,7 +2,7 @@ package com.newoether.agora.mcp
 
 import android.content.Context
 import com.newoether.agora.data.McpServerConfig
-import com.newoether.agora.data.repository.SettingsRepository
+import com.newoether.agora.model.ToolImageAttachment
 import com.newoether.agora.tool.ToolExecutionResult
 import com.newoether.agora.tool.ToolImageStore
 import com.newoether.agora.util.DebugLog
@@ -12,7 +12,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import java.io.File
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -100,7 +104,8 @@ internal fun isCurrentMcpRuntimeBuild(
  */
 class McpRegistry(
     private val context: Context,
-    private val settings: SettingsRepository,
+    private val toolsEnabled: StateFlow<Boolean>,
+    private val configuredServers: StateFlow<List<McpServerConfig>>,
     private val scope: CoroutineScope,
     private val workDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
@@ -141,14 +146,20 @@ class McpRegistry(
 
     init {
         scope.launch(workDispatcher) {
-            combine(settings.mcpToolsEnabled, settings.mcpServers) { enabled, servers ->
+            combine(toolsEnabled, configuredServers) { enabled, servers ->
                 if (enabled) servers else emptyList()
             }.collect(::reconcile)
         }
     }
 
+    // Reconcile closes old connections asynchronously. Its snapshots alone are never grants.
+    internal val isEnabled: Boolean get() = toolsEnabled.value
+
+    private fun currentServers(): List<McpServerConfig> =
+        if (isEnabled) configuredServers.value else emptyList()
+
     fun enabledTools(): List<McpToolDescriptor> = synchronized(lock) {
-        enabledToolsLocked(settings.mcpServers.value.associateBy(McpServerConfig::id))
+        enabledToolsLocked(currentServers().associateBy(McpServerConfig::id))
     }
 
     private fun enabledToolsLocked(configs: Map<String, McpServerConfig>): List<McpToolDescriptor> =
@@ -168,12 +179,12 @@ class McpRegistry(
      * status, counts or catalog data, so it changes only when the user edits MCP settings.
      */
     fun enabledServerNames(): List<Pair<String, String>> =
-        settings.mcpServers.value.filter(McpServerConfig::enabled).sortedBy(McpServerConfig::id)
+        currentServers().filter(McpServerConfig::enabled).sortedBy(McpServerConfig::id)
             .map { it.id to it.name.ifBlank { "MCP server" } }
 
     fun listServers(limit: Int = 20, offset: Int = 0): String {
         val servers = synchronized(lock) {
-            val configs = settings.mcpServers.value.associateBy(McpServerConfig::id)
+            val configs = currentServers().associateBy(McpServerConfig::id)
             val counts = enabledToolsLocked(configs).groupingBy(McpToolDescriptor::serverId).eachCount()
             configs.values.filter(McpServerConfig::enabled).sortedBy(McpServerConfig::id).map { config ->
                 buildJsonObject {
@@ -194,7 +205,8 @@ class McpRegistry(
         offset: Int = 0,
     ): ToolExecutionResult {
         val tools = synchronized(lock) {
-            val configs = settings.mcpServers.value.associateBy(McpServerConfig::id)
+            if (!isEnabled) return ToolExecutionResult("MCP tools are disabled in Settings", isError = true)
+            val configs = currentServers().associateBy(McpServerConfig::id)
             if (serverId != null) {
                 val config = configs[serverId]?.takeIf(McpServerConfig::enabled)
                     ?: return scopeError("invalid_server")
@@ -233,7 +245,7 @@ class McpRegistry(
 
     fun refresh(serverId: String) {
         scope.launch(workDispatcher) {
-            if (!settings.mcpToolsEnabled.value) return@launch
+            if (!toolsEnabled.value) return@launch
             val current = currentConfig(serverId) ?: return@launch
             rebuildRuntime(current, McpRuntimeRefreshReason.EXPLICIT)
         }
@@ -241,8 +253,8 @@ class McpRegistry(
 
     fun refreshOnPageEntry() {
         scope.launch(workDispatcher) {
-            if (!settings.mcpToolsEnabled.value) return@launch
-            val configs = settings.mcpServers.value
+            if (!toolsEnabled.value) return@launch
+            val configs = currentServers()
             val serverIds = mcpServerIdsForPageEntryRefresh(
                 configs = configs,
                 snapshots = snapshots.value,
@@ -266,7 +278,8 @@ class McpRegistry(
         // Resolve permission and runtime together immediately before dispatch. Settings may have
         // changed before their asynchronous reconcile job has retired the old runtime.
         val target = synchronized(lock) {
-            val configs = settings.mcpServers.value.associateBy(McpServerConfig::id)
+            if (!isEnabled) return ToolExecutionResult("MCP tools are disabled in Settings", isError = true)
+            val configs = currentServers().associateBy(McpServerConfig::id)
             snapshots.value.values.asSequence().flatMap { snapshot ->
                 snapshot.tools.asSequence().map { snapshot to it }
             }.firstNotNullOfOrNull { (snapshot, tool) ->
@@ -280,12 +293,15 @@ class McpRegistry(
             isError = true,
         )
         val (descriptor, runtime) = target
-
+        val attachments = mutableListOf<ToolImageAttachment>()
+        var delivered = false
         return try {
+            currentCoroutineContext().ensureActive()
             val payload = runtime.client.callTool(descriptor.remote.name, args)
-            val attachments = withContext(Dispatchers.IO) {
-                payload.images.map { image ->
-                    imageStore.persistBase64(
+            withContext(Dispatchers.IO) {
+                for (image in payload.images) {
+                    currentCoroutineContext().ensureActive()
+                    attachments += imageStore.persistBase64(
                         data = image.data,
                         mimeType = image.mimeType,
                         filePrefix = "mcp",
@@ -324,6 +340,7 @@ class McpRegistry(
                 }
                 if (isEmpty()) append(if (payload.isError) "MCP tool failed" else "MCP tool completed")
             }
+            currentCoroutineContext().ensureActive()
             updateConnected(runtime, keepTools = true)
             ToolExecutionResult(
                 text = resultText,
@@ -331,7 +348,7 @@ class McpRegistry(
                 structuredContent = structured,
                 displayText = displayText,
                 isError = payload.isError,
-            )
+            ).also { delivered = true }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -342,6 +359,14 @@ class McpRegistry(
                 text = "MCP tool '${descriptor.remote.name}' failed: ${userMessage(e)}",
                 isError = true,
             )
+        } finally {
+            // ToolImageStore gives each invocation fresh files. Retain only a complete
+            // result, including on cancellation during the dispatch back from IO.
+            if (!delivered && attachments.isNotEmpty()) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    attachments.forEach { runCatching { File(it.path).delete() } }
+                }
+            }
         }
     }
 
@@ -426,6 +451,7 @@ class McpRegistry(
                     endpoint = normalizeEndpoint(config.url),
                     customHeaders = config.headers,
                     transportType = config.transport,
+                    requestAllowed = { currentConfig(config.id) == config },
                 ),
             )
         } catch (e: IllegalArgumentException) {
@@ -476,6 +502,8 @@ class McpRegistry(
             }
             try {
                 val remoteTools = connectionPermits.withPermit {
+                    // A server may sit behind two other requests while the switch is turned off.
+                    if (!isCurrent(runtime)) return@launch
                     runtime.client.listTools()
                 }
                     .distinctBy(McpRemoteTool::name)
@@ -515,7 +543,7 @@ class McpRegistry(
 
     private fun updateConnected(runtime: Runtime, keepTools: Boolean) {
         synchronized(lock) {
-            if (runtimes[runtime.config.id] !== runtime) return
+            if (!isCurrentLocked(runtime)) return
             val previous = snapshots.value[runtime.config.id]
             putSnapshotLocked(
                 McpServerSnapshot(
@@ -531,7 +559,7 @@ class McpRegistry(
 
     private fun markError(runtime: Runtime, error: Exception) {
         val marked = synchronized(lock) {
-            if (runtimes[runtime.config.id] !== runtime) return
+            if (!isCurrentLocked(runtime)) return
             val previous = snapshots.value[runtime.config.id]
             putSnapshotLocked(
                 McpServerSnapshot(
@@ -577,7 +605,7 @@ class McpRegistry(
         runtime: Runtime,
         snapshot: McpServerSnapshot,
     ): Boolean = synchronized(lock) {
-        if (runtimes[runtime.config.id] !== runtime) {
+        if (!isCurrentLocked(runtime)) {
             false
         } else {
             putSnapshotLocked(snapshot, runtime.config)
@@ -585,11 +613,13 @@ class McpRegistry(
         }
     }
 
-    private fun isCurrent(runtime: Runtime): Boolean =
-        synchronized(lock) { runtimes[runtime.config.id] === runtime }
+    private fun isCurrentLocked(runtime: Runtime): Boolean =
+        runtimes[runtime.config.id] === runtime && currentConfig(runtime.config.id) == runtime.config
+
+    private fun isCurrent(runtime: Runtime): Boolean = synchronized(lock) { isCurrentLocked(runtime) }
 
     private fun currentConfig(serverId: String): McpServerConfig? =
-        settings.mcpServers.value.firstOrNull { it.id == serverId }
+        currentServers().firstOrNull { it.id == serverId }
 
     private fun putSnapshotLocked(snapshot: McpServerSnapshot, config: McpServerConfig) {
         snapshotConfigs[snapshot.serverId] = config

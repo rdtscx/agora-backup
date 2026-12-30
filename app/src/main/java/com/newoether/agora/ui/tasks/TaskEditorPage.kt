@@ -49,6 +49,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.newoether.agora.data.deletionTarget
 import com.newoether.agora.R
 import com.newoether.agora.automation.CronExpression
 import com.newoether.agora.automation.ScheduleType
@@ -163,12 +164,11 @@ internal fun TaskDetailPage(
     onOpenConversation: (conversationId: String) -> Unit,
 ) {
     val running by viewModel.runningTaskIds.collectAsState()
-    val enabledModels by viewModel.settings.enabledModels.collectAsState()
-    val modelAliases by viewModel.settings.modelAliases.collectAsState()
-    val modelProviderNames by viewModel.settings.modelProviderNames.collectAsState()
-    val customProviders by viewModel.settings.customProviders.collectAsState()
-    val systemPrompts by viewModel.settings.systemPrompts.collectAsState()
-    val activeSystemPromptId by viewModel.settings.activeSystemPromptId.collectAsState()
+    val enabledModels by viewModel.settings.models.enabled.collectAsState()
+    val modelAliases by viewModel.settings.models.aliases.collectAsState()
+    val modelProviderNames by viewModel.settings.models.providerNames.collectAsState()
+    val customProviders by viewModel.settings.providers.customProviders.collectAsState()
+    val (systemPrompts, activeSystemPromptId) = viewModel.settings.prompts.catalog.collectAsState().value
 
     val name = editorSession.name
     val prompt = editorSession.prompt
@@ -182,17 +182,17 @@ internal fun TaskDetailPage(
     var showSystemPromptPicker by remember { mutableStateOf(false) }
     var showPromptDialog by remember { mutableStateOf(false) }
     var executionToDelete by remember(task.id) { mutableStateOf<com.newoether.agora.automation.TaskManager.ExecutionSummary?>(null) }
-    val executionDeleteId = executionToDelete?.conversation?.id
-    var executionDeletePhase by remember(executionDeleteId) {
+    val confirmedExecution = executionToDelete?.conversation?.deletionTarget()
+    var executionDeletePhase by remember(confirmedExecution) {
         mutableStateOf(ChatDeleteDialogPhase.CONFIRM)
     }
-    LaunchedEffect(executionDeleteId, executionDeletePhase) {
-        if (executionDeleteId == null || executionDeletePhase != ChatDeleteDialogPhase.PENDING) {
+    LaunchedEffect(confirmedExecution, executionDeletePhase) {
+        if (confirmedExecution == null || executionDeletePhase != ChatDeleteDialogPhase.PENDING) {
             return@LaunchedEffect
         }
         withFrameNanos { }
-        val accepted = viewModel.deleteConversation(executionDeleteId) { deleted ->
-            if (executionToDelete?.conversation?.id == executionDeleteId) {
+        val accepted = viewModel.deleteConversation(confirmedExecution) { deleted ->
+            if (executionToDelete?.conversation?.deletionTarget() == confirmedExecution) {
                 if (deleted) executionToDelete = null
                 else executionDeletePhase = ChatDeleteDialogPhase.FAILED
             }
@@ -229,8 +229,6 @@ internal fun TaskDetailPage(
 
     val cronValid = isScheduleDraftValid(scheduleEditorMode, cronExpr)
     val isComplete = name.isNotBlank() && prompt.isNotBlank() && cronValid
-
-    fun current() = checkNotNull(editorSession.current(task))
 
     // Save calls onBack directly; only back navigation goes through the unsaved-changes guard.
     val guardedBack = rememberUnsavedChangesBack(
@@ -272,7 +270,8 @@ internal fun TaskDetailPage(
             IconButton(
                 enabled = isComplete,
                 onClick = {
-                    viewModel.saveTask(current())
+                    val draft = editorSession.current(task) ?: return@IconButton
+                    viewModel.saveTask(draft, isNew = editorSession.isNew)
                     onBack()
                 },
             ) {
@@ -284,9 +283,11 @@ internal fun TaskDetailPage(
                 label = stringResource(if (isRunning) R.string.task_running else R.string.task_run_now),
                 icon = Icons.Rounded.PlayArrow,
                 onClick = {
+                    val draft = editorSession.current(task) ?: return@AnimatedActionFab
                     viewModel.runTaskNow(
-                        current(),
+                        draft,
                         preservePersistedEnabled = false,
+                        isNew = editorSession.isNew,
                     )
                 },
                 enabled = isComplete && !isRunning,
@@ -446,7 +447,9 @@ internal fun TaskDetailPage(
 
     if (showSystemPromptPicker) {
         SystemPromptPickerDialog(
-            settings = viewModel.settings,
+            prompts = viewModel.settings.prompts,
+            showDocFab = viewModel.settings.application.showDocumentationFab.state.collectAsState().value,
+            onFailure = { viewModel.emitSnackbar(it) },
             initialSelectedId = editorSession.systemPromptId,
             selectionKey = editorSession.systemPromptId,
             onSave = {

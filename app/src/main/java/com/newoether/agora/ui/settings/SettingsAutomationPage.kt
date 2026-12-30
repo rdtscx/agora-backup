@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
-import androidx.core.net.toUri
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,20 +32,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.newoether.agora.R
-import com.newoether.agora.viewmodel.ChatViewModel
+import com.newoether.agora.data.repository.AutomationSettings
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
-fun SettingsAutomationPage(viewModel: ChatViewModel, onBack: () -> Unit) {
+internal fun SettingsAutomationPage(
+    automation: AutomationSettings,
+    documentation: StateFlow<Boolean>,
+    onBack: () -> Unit,
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val toolsEnabled by viewModel.settings.automationToolsEnabled.collectAsState()
-    val exactEnabled by viewModel.settings.exactExecutionEnabled.collectAsState()
-    val wakeLockEnabled by viewModel.settings.automationWakeLockEnabled.collectAsState()
-    val showDocFab by viewModel.settings.showDocumentationFab.collectAsState()
+    val toolsEnabled by automation.automationToolsEnabled.state.collectAsState()
+    val exactEnabled by automation.exactExecutionEnabled.state.collectAsState()
+    val wakeLockEnabled by automation.automationWakeLockEnabled.state.collectAsState()
+    val showDocFab by documentation.collectAsState()
     val alarmManager = remember {
         context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
     }
@@ -70,12 +75,12 @@ fun SettingsAutomationPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                 val granted = canScheduleExactAlarms(alarmManager)
                 exactPermissionGranted = granted
                 if (awaitingExactPermission) {
-                    viewModel.settings.setExactExecutionEnabled(granted)
+                    automation.exactExecutionEnabled.set(granted)
                     awaitingExactPermission = false
                 } else if (exactEnabled && !granted) {
                     // Special access can be revoked outside the app. Keep persisted intent
                     // honest; the scheduler independently fails safe to inexact alarms.
-                    viewModel.settings.setExactExecutionEnabled(false)
+                    automation.exactExecutionEnabled.set(false)
                 }
             }
         }
@@ -110,12 +115,12 @@ fun SettingsAutomationPage(viewModel: ChatViewModel, onBack: () -> Unit) {
     fun setExactEnabled(enabled: Boolean) {
         if (!enabled) {
             awaitingExactPermission = false
-            viewModel.settings.setExactExecutionEnabled(false)
+            automation.exactExecutionEnabled.set(false)
             return
         }
         if (canScheduleExactAlarms(alarmManager)) {
             exactPermissionGranted = true
-            viewModel.settings.setExactExecutionEnabled(true)
+            automation.exactExecutionEnabled.set(true)
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -128,7 +133,7 @@ fun SettingsAutomationPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                 )
             }.onFailure {
                 awaitingExactPermission = false
-                viewModel.settings.setExactExecutionEnabled(false)
+                automation.exactExecutionEnabled.set(false)
             }
         }
     }
@@ -139,27 +144,7 @@ fun SettingsAutomationPage(viewModel: ChatViewModel, onBack: () -> Unit) {
         floatingActionButton = { if (showDocFab) DocumentationFab("automation.md") }
     ) {
         SettingsGroupColumn(modifier = Modifier.fillMaxWidth()) {
-            SettingsGroup(
-                title = stringResource(R.string.settings_group_tools),
-                items = listOf({
-                    SettingsItem(
-                        headlineContent = { Text(stringResource(R.string.automation_ai_tools)) },
-                        supportingContent = { Text(stringResource(R.string.automation_ai_tools_desc)) },
-                        leadingContent = {
-                            Icon(Icons.Rounded.Repeat, null, tint = MaterialTheme.colorScheme.primary)
-                        },
-                        trailingContent = {
-                            Switch(
-                                checked = toolsEnabled,
-                                onCheckedChange = viewModel.settings::setAutomationToolsEnabled,
-                            )
-                        },
-                        modifier = Modifier.clickable {
-                            viewModel.settings.setAutomationToolsEnabled(!toolsEnabled)
-                        },
-                    )
-                }),
-            )
+            AutomationToolsGroup(toolsEnabled, automation.automationToolsEnabled::set)
 
             SettingsGroup(
                 title = stringResource(R.string.automation_background_execution),
@@ -212,11 +197,11 @@ fun SettingsAutomationPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                                 Switch(
                                     checked = wakeLockEnabled,
                                     onCheckedChange =
-                                        viewModel.settings::setAutomationWakeLockEnabled,
+                                        automation.automationWakeLockEnabled::set,
                                 )
                             },
                             modifier = Modifier.clickable {
-                                viewModel.settings.setAutomationWakeLockEnabled(!wakeLockEnabled)
+                                automation.automationWakeLockEnabled.set(!wakeLockEnabled)
                             },
                         )
                     },
@@ -257,3 +242,31 @@ fun SettingsAutomationPage(viewModel: ChatViewModel, onBack: () -> Unit) {
 
 private fun canScheduleExactAlarms(alarmManager: AlarmManager): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+
+@Composable
+private fun AutomationToolsGroup(
+    toolsEnabled: Boolean,
+    onEnabledChange: (Boolean) -> Unit,
+) {
+    SettingsGroup(
+        title = stringResource(R.string.settings_group_tools),
+        items = listOf({
+            SettingsItem(
+                headlineContent = { Text(stringResource(R.string.automation_ai_tools)) },
+                supportingContent = { Text(stringResource(R.string.automation_ai_tools_desc)) },
+                leadingContent = {
+                    Icon(Icons.Rounded.Repeat, null, tint = MaterialTheme.colorScheme.primary)
+                },
+                trailingContent = {
+                    Switch(
+                        checked = toolsEnabled,
+                        onCheckedChange = onEnabledChange,
+                    )
+                },
+                modifier = Modifier.clickable {
+                    onEnabledChange(!toolsEnabled)
+                },
+            )
+        }),
+    )
+}

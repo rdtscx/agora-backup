@@ -23,7 +23,7 @@ import com.newoether.agora.tool.ToolExecutionEvent
 import com.newoether.agora.tool.ToolExecutionResult
 import com.newoether.agora.tool.ToolImageStore
 import com.newoether.agora.tool.ToolPresentationMetadata
-import com.newoether.agora.tool.ToolProvider
+import com.newoether.agora.tool.ScopedToolProvider
 import com.newoether.agora.tool.WebSearchToolProvider
 import com.newoether.agora.util.Constants
 import kotlinx.coroutines.CancellationException
@@ -32,6 +32,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -45,8 +46,9 @@ internal data class AuthorizedToolCall(
     val callId: String,
     val name: String,
     val arguments: String,
-    val context: GenerationContext,
+    val context: ToolAdmission,
     val authorizedToolNames: Set<String>,
+    val childAdmission: ChildAdmission? = null,
     /** When set, the call is never executed and this text is returned as its error result. */
     val rejectionText: String? = null,
     /** Per-generation single-image transcription flow; null disables it. */
@@ -72,7 +74,7 @@ internal interface GenerationToolPresentationSource {
  * accepted batch identity and call id supplied by the caller.
  */
 internal class GenerationToolExecutor private constructor(
-    private val providers: List<ToolProvider>,
+    private val providers: List<ScopedToolProvider<*>>,
     private val imageGenProvider: ImageGenToolProvider?,
 ) : GenerationToolDefinitionSource, GenerationToolPresentationSource {
     companion object {
@@ -92,7 +94,7 @@ internal class GenerationToolExecutor private constructor(
             memoryManager: MemoryManager,
             skillManager: SkillManager,
             sandboxFactory: SandboxManagerFactory?,
-            additionalProviders: List<ToolProvider>,
+            additionalProviders: List<ScopedToolProvider<*>>,
             confirmShellCommand: suspend (
                 server: String,
                 summary: String,
@@ -124,27 +126,32 @@ internal class GenerationToolExecutor private constructor(
             )
         }
 
-        internal fun forTest(providers: List<ToolProvider>): GenerationToolExecutor =
+        internal fun forTest(providers: List<ScopedToolProvider<*>>): GenerationToolExecutor =
             GenerationToolExecutor(providers, imageGenProvider = null)
     }
 
-    override fun definitions(context: GenerationContext): List<ToolDefinition> =
-        enabledProviders(context).flatMap { it.definitions(context) }
+    override fun definitions(context: ToolAdmission): List<ToolDefinition> =
+        enabledProviders(context).flatMap { it.requestDefinitions(context, lowContextMode = false) }
 
-    override fun minimalDefinitions(context: GenerationContext): List<ToolDefinition> =
-        enabledProviders(context).flatMap { provider ->
-            when (provider) {
-                is ShellToolProvider -> provider.minimalDefinitions(context)
-                is WebSearchToolProvider -> provider.definitions(context)
-                else -> emptyList()
-            }
-        }
+    override fun minimalDefinitions(context: ToolAdmission): List<ToolDefinition> =
+        enabledProviders(context).flatMap { it.requestDefinitions(context, lowContextMode = true) }
+
+    // The selector and the request must price and send exactly the same schema for a mode.
+    private fun ScopedToolProvider<*>.requestDefinitions(
+        context: ToolAdmission,
+        lowContextMode: Boolean,
+    ): List<ToolDefinition> = when {
+        !lowContextMode -> definitionsFor(context)
+        this is ShellToolProvider -> minimalDefinitions(context.shellAccess)
+        this is WebSearchToolProvider -> definitionsFor(context)
+        else -> emptyList()
+    }
 
     /**
      * Providers this session still exposes. A provider that maps to no group is never hidden, so a
      * provider added by an extension keeps behaving exactly as it did before grouping existed.
      */
-    private fun enabledProviders(context: GenerationContext): List<ToolProvider> {
+    private fun enabledProviders(context: ToolAdmission): List<ScopedToolProvider<*>> {
         val disabled = SessionToolGroup.fromIds(context.disabledToolGroups)
         if (disabled.isEmpty()) return providers
         return providers.filter { provider ->
@@ -152,7 +159,7 @@ internal class GenerationToolExecutor private constructor(
         }
     }
 
-    private fun isGroupEnabled(group: SessionToolGroup, context: GenerationContext): Boolean =
+    private fun isGroupEnabled(group: SessionToolGroup, context: ToolAdmission): Boolean =
         group !in SessionToolGroup.fromIds(context.disabledToolGroups)
 
     /**
@@ -161,7 +168,7 @@ internal class GenerationToolExecutor private constructor(
      * exactly those instead of the full catalog the request never carries.
      */
     fun sessionToolGroups(
-        context: GenerationContext,
+        context: ToolAdmission,
         lowContextMode: Boolean = false,
     ): Map<SessionToolGroup, List<ToolDefinition>> {
         // Only the preview lists switchable tools even while their session group is off.
@@ -169,51 +176,43 @@ internal class GenerationToolExecutor private constructor(
         val groups = linkedMapOf<SessionToolGroup, MutableList<ToolDefinition>>()
         for (provider in providers) {
             val group = SessionToolGroup.of(provider) ?: continue
-            val definitions = if (!lowContextMode) {
-                provider.definitions(preview)
-            } else {
-                when (provider) {
-                    is ShellToolProvider -> provider.minimalDefinitions(preview)
-                    is WebSearchToolProvider -> provider.definitions(preview)
-                    else -> emptyList()
-                }
-            }
+            val definitions = provider.requestDefinitions(preview, lowContextMode)
             groups.getOrPut(group) { mutableListOf() }.addAll(definitions)
         }
         return groups
     }
 
-    fun imageDefinitions(context: GenerationContext): List<ToolDefinition> =
+    fun imageDefinitions(context: ToolAdmission): List<ToolDefinition> =
         imageGenProvider
             ?.takeIf { isGroupEnabled(SessionToolGroup.IMAGE, context) }
-            ?.definitions(context)
+            ?.definitionsFor(context)
             .orEmpty()
 
-    fun memoryDefinitions(context: GenerationContext): List<ToolDefinition> =
+    fun memoryDefinitions(context: ToolAdmission): List<ToolDefinition> =
         providers.filterIsInstance<MemoryToolProvider>()
             .filter { isGroupEnabled(SessionToolGroup.MEMORY, context) }
-            .flatMap { it.definitions(context) }
+            .flatMap { it.definitionsFor(context) }
 
-    fun webSearchDefinitions(context: GenerationContext): List<ToolDefinition> =
+    fun webSearchDefinitions(context: ToolAdmission): List<ToolDefinition> =
         providers.filterIsInstance<WebSearchToolProvider>()
             .filter { isGroupEnabled(SessionToolGroup.WEB, context) }
-            .flatMap { it.definitions(context) }
+            .flatMap { it.definitionsFor(context) }
 
-    fun ragDefinitions(context: GenerationContext): List<ToolDefinition> =
+    fun ragDefinitions(context: ToolAdmission): List<ToolDefinition> =
         providers.filterIsInstance<RagToolProvider>()
             .filter { isGroupEnabled(SessionToolGroup.PAST_CONVERSATIONS, context) }
-            .flatMap { it.definitions(context) }
+            .flatMap { it.definitionsFor(context) }
 
-    fun shellDefinitions(context: GenerationContext): List<ToolDefinition> =
+    fun shellDefinitions(context: ToolAdmission): List<ToolDefinition> =
         providers.filterIsInstance<ShellToolProvider>()
             .filter { isGroupEnabled(SessionToolGroup.TERMINAL, context) }
-            .flatMap { it.definitions(context) }
+            .flatMap { it.definitionsFor(context) }
             .filter { it.function.name !in FILE_TOOL_NAMES }
 
-    fun fileDefinitions(context: GenerationContext): List<ToolDefinition> =
+    fun fileDefinitions(context: ToolAdmission): List<ToolDefinition> =
         providers.filterIsInstance<ShellToolProvider>()
             .filter { isGroupEnabled(SessionToolGroup.TERMINAL, context) }
-            .flatMap { it.definitions(context) }
+            .flatMap { it.definitionsFor(context) }
             .filter { it.function.name in FILE_TOOL_NAMES }
 
     override fun presentationMetadata(name: String, arguments: String?): ToolPresentationMetadata? {
@@ -228,7 +227,7 @@ internal class GenerationToolExecutor private constructor(
     suspend fun semanticSearch(
         query: String,
         limit: Int,
-        context: GenerationContext,
+        context: SemanticSearchInput,
     ): List<Pair<MessageEntity, Float>> = providers.filterIsInstance<RagToolProvider>()
         .first()
         .semanticSearch(query, limit, context)
@@ -236,11 +235,11 @@ internal class GenerationToolExecutor private constructor(
     /** Cleanup side effect only; it cannot authorize continuation or change runtime state. */
     suspend fun acknowledgeCommittedShellJobs(
         calls: List<ToolCallData>,
-        context: GenerationContext,
+        context: ToolAdmission,
     ) {
         providers.filterIsInstance<ShellToolProvider>()
             .firstOrNull()
-            ?.acknowledgeCommittedJobs(calls, context)
+            ?.acknowledgeCommittedJobs(calls, context.shellAccess)
     }
 
     suspend fun execute(
@@ -305,8 +304,12 @@ internal class GenerationToolExecutor private constructor(
             val attemptJob = Job()
             val attempt = CoroutineScope(currentCoroutineContext() + attemptJob).async {
                 var completedResult: ToolExecutionResult? = null
-                val context = call.context.copy(toolEffectIdentity = call.batchIdentity)
-                provider.executeEvents(toolName, completeArguments, context).collect { event ->
+                provider.dispatch(
+                    toolName, completeArguments, call.context, call.batchIdentity, call.childAdmission,
+                ).collect { event ->
+                    currentCoroutineContext().ensureActive()
+                    // An extension may emit stale progress or a second completion after settlement.
+                    if (completedResult != null) return@collect
                     if (event is ToolExecutionEvent.Completed) {
                         completedResult = event.result
                     }

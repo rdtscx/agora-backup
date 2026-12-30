@@ -3,6 +3,7 @@ package com.newoether.agora.webui
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.newoether.agora.R
+import com.newoether.agora.data.repository.ConversationSubagentLifecycle
 import com.newoether.agora.model.ChatMessage
 import com.newoether.agora.model.MessageSegment
 import com.newoether.agora.model.MessageStatus
@@ -31,8 +32,7 @@ class WebUiMessagePresentationTest {
 
     private fun repositoryForConversationOpen() =
         io.mockk.mockk<com.newoether.agora.data.repository.ConversationRepository>(relaxed = true) {
-            io.mockk.every { subagentJobs } returns kotlinx.coroutines.flow.MutableStateFlow(emptyMap())
-            io.mockk.every { subagentGenerationIds } returns kotlinx.coroutines.flow.MutableStateFlow(emptySet())
+            io.mockk.every { subagents } returns ConversationSubagentLifecycle(kotlinx.coroutines.flow.MutableStateFlow(emptySet()))
             io.mockk.every { chatDao } returns io.mockk.mockk {
                 io.mockk.every { observeConversationPlan(any()) } returns kotlinx.coroutines.flow.flowOf(null)
                 io.mockk.every { observeParentConversationId(any()) } returns kotlinx.coroutines.flow.flowOf(null)
@@ -146,7 +146,7 @@ class WebUiMessagePresentationTest {
                 assertEquals(2, wire.sources.size)
                 assertEquals("2 Sources", wire.sourcesTitle)
                 assertTrue(wire.copyText!!.contains("## Sources"))
-                assertTrue(wire.copyText!!.contains("https://second.example/b"))
+                assertTrue(wire.copyText.contains("https://second.example/b"))
                 for (word in listOf("beta", "after", "tail")) {
                     val index = text.markdown.indexOf(word)
                     val mapping = text.sourceMap.lastOrNull { it[0] <= index }
@@ -411,8 +411,9 @@ class WebUiMessagePresentationTest {
         val providers = kotlinx.coroutines.flow.MutableStateFlow(emptyList<com.newoether.agora.data.CustomProviderConfig>())
         val accounting = WebUiContextAccounting(repository, io.mockk.mockk(), { io.mockk.mockk() }, { it },
             kotlinx.coroutines.flow.MutableStateFlow(90), kotlinx.coroutines.flow.MutableStateFlow(true))
-        val owner = WebUiSync(repository, registry, com.newoether.agora.automation.ConversationExecutionCoordinator(),
-            hydration, providers, kotlinx.coroutines.flow.flowOf(display()), { session },
+        val coordinator = com.newoether.agora.automation.ConversationExecutionCoordinator()
+        val owner = WebUiSync(repository, registry, coordinator,
+            hydration, providers, kotlinx.coroutines.flow.flowOf(display()), { session.withProjection(it, repository, registry, coordinator) },
             io.mockk.mockk(), io.mockk.mockk(), io.mockk.mockk(), com.newoether.agora.viewmodel.AskUserController(),
             com.newoether.agora.viewmodel.ShellConfirmationController(kotlinx.coroutines.flow.MutableStateFlow(true), {}),
             accounting, { emptyList() }, kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
@@ -480,8 +481,9 @@ class WebUiMessagePresentationTest {
         val providers = kotlinx.coroutines.flow.MutableStateFlow(emptyList<com.newoether.agora.data.CustomProviderConfig>())
         val accounting = WebUiContextAccounting(repository, io.mockk.mockk(), { io.mockk.mockk() }, { it },
             kotlinx.coroutines.flow.MutableStateFlow(90), kotlinx.coroutines.flow.MutableStateFlow(true))
-        val owner = WebUiSync(repository, registry, com.newoether.agora.automation.ConversationExecutionCoordinator(),
-            hydration, providers, kotlinx.coroutines.flow.flowOf(display()), { session },
+        val coordinator = com.newoether.agora.automation.ConversationExecutionCoordinator()
+        val owner = WebUiSync(repository, registry, coordinator,
+            hydration, providers, kotlinx.coroutines.flow.flowOf(display()), { session.withProjection(it, repository, registry, coordinator) },
             io.mockk.mockk(), io.mockk.mockk(), io.mockk.mockk(), com.newoether.agora.viewmodel.AskUserController(),
             com.newoether.agora.viewmodel.ShellConfirmationController(kotlinx.coroutines.flow.MutableStateFlow(true), {}),
             accounting, { emptyList() }, kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))

@@ -1,5 +1,10 @@
 package com.newoether.agora.webui
 
+import com.newoether.agora.data.PromptCatalog
+import com.newoether.agora.data.ProviderRequestDefaults
+import com.newoether.agora.data.repository.ConversationSettingsEditor
+import com.newoether.agora.data.repository.ConversationBranchSelections
+import com.newoether.agora.data.repository.ConversationDraftPersistence
 import com.newoether.agora.automation.ConversationExecutionCoordinator
 import com.newoether.agora.data.local.ChatEntity
 import com.newoether.agora.data.ConversationSettings
@@ -27,62 +32,66 @@ class WebUiChatSessionEditorsTest {
     private val shared = MutableStateFlow(mapOf("a" to ConversationSettings(thinkingEnabled = false, temperature = 0.7f)))
     private val preserve = MutableStateFlow(true)
     private val compactModel = MutableStateFlow<String?>("OpenAI:compact")
-    private val prompts = MutableStateFlow(listOf(com.newoether.agora.data.SystemPromptEntry(id = "prompt", title = "Prompt")))
+    private val prompt = com.newoether.agora.data.SystemPromptEntry(id = "prompt", title = "Prompt")
     private val conversation = MutableStateFlow(ChatConversation("a", "Test", modelId = "OpenAI:test"))
-    private val streaming = MutableStateFlow<com.newoether.agora.model.ChatMessage?>(null)
+    private val snapshot = MutableStateFlow(ConversationGenerationSnapshot())
     private val stopping = MutableStateFlow(false)
     private val generating = MutableStateFlow(false)
     private val state = mockk<ConversationGenerationState> {
-        every { generationSnapshot } returns MutableStateFlow(ConversationGenerationSnapshot())
+        every { generationSnapshot } returns snapshot
         every { this@mockk.generating } returns this@WebUiChatSessionEditorsTest.generating
         every { queueMutationMutex } returns kotlinx.coroutines.sync.Mutex()
         every { this@mockk.stopping } returns this@WebUiChatSessionEditorsTest.stopping
-        every { streamingMessage } returns streaming
         every { queuedSends } returns MutableStateFlow(emptyList())
     }
+    private val edits = mockk<ConversationSettingsEditor>()
     private val settings = mockk<SettingsRepository> {
-        every { selectedModel } returns MutableStateFlow("OpenAI:test")
-        every { enabledModels } returns MutableStateFlow(setOf("OpenAI:test", "OpenAI:compact"))
-        every { developerOptionsEnabled } returns MutableStateFlow(false)
-        every { debugModelEnabled } returns MutableStateFlow(false)
-        every { modelAliases } returns MutableStateFlow(emptyMap())
-        every { modelProviderNames } returns MutableStateFlow(emptyMap())
-        every { systemPrompts } returns prompts
-        every { activeSystemPromptId } returns MutableStateFlow("prompt")
-        every { customProviders } returns MutableStateFlow(emptyList())
+        every { conversationEdits } returns edits
+        every { models.selected } returns MutableStateFlow("OpenAI:test")
+        every { models.enabled } returns MutableStateFlow(setOf("OpenAI:test", "OpenAI:compact"))
+        every { application.developerOptionsEnabled.state } returns MutableStateFlow(false)
+        every { application.debugModelEnabled.state } returns MutableStateFlow(false)
+        every { models.aliases } returns MutableStateFlow(emptyMap())
+        every { models.providerNames } returns MutableStateFlow(emptyMap())
+        every { prompts.catalog } returns MutableStateFlow(PromptCatalog(listOf(prompt), "prompt"))
+        every { providers.customProviders } returns MutableStateFlow(emptyList())
         every { conversationSettings } returns shared
-        every { codeExecutionEnabled } returns MutableStateFlow(false)
-        every { googleSearchEnabled } returns MutableStateFlow(false)
-        every { thinkingEnabled } returns MutableStateFlow(true)
-        every { thinkingLevel } returns MutableStateFlow("medium")
-        every { thinkingBudgetEnabled } returns MutableStateFlow(false)
-        every { thinkingBudgetTokens } returns MutableStateFlow(4096)
-        every { openAiServiceTierEnabled } returns MutableStateFlow(false)
-        every { openAiServiceTier } returns MutableStateFlow("auto")
-        every { openAiResponsesApiEnabled } returns MutableStateFlow(false)
-        every { webSearchEnabled } returns MutableStateFlow(true)
-        every { shellEnabled } returns MutableStateFlow(true)
-        every { sandboxEnabled } returns MutableStateFlow(false)
-        every { localLowContextModeEnabled } returns MutableStateFlow(false)
-        every { maxContextWindow } returns MutableStateFlow(32768)
-        every { modelContextWindows } returns MutableStateFlow(emptyMap())
-        every { localChatModels } returns MutableStateFlow(emptyList())
-        every { defaultTemperature } returns MutableStateFlow(0.6f)
-        every { defaultMaxTokens } returns MutableStateFlow(null)
-        every { defaultTopP } returns MutableStateFlow(null)
-        every { defaultFrequencyPenalty } returns MutableStateFlow(null)
-        every { defaultPresencePenalty } returns MutableStateFlow(null)
-        every { contextCompactModel } returns compactModel
-        every { contextCompactPrompt } returns MutableStateFlow("configured summary")
-        every { contextCompactRetainCount } returns MutableStateFlow(4)
-        every { contextCompactPreserveSystemPrompt } returns preserve
+        every { generation.codeExecutionEnabled } returns MutableStateFlow(false)
+        every { generation.googleSearchEnabled } returns MutableStateFlow(false)
+        every { generation.thinkingEnabled.state } returns MutableStateFlow(true)
+        every { generation.thinkingLevel.state } returns MutableStateFlow("medium")
+        every { generation.thinkingBudgetEnabled.state } returns MutableStateFlow(false)
+        every { generation.thinkingBudgetTokens.state } returns MutableStateFlow(4096)
+        every { generation.openAiServiceTierEnabled.state } returns MutableStateFlow(false)
+        every { generation.openAiServiceTier.state } returns MutableStateFlow("auto")
+        every { providers.defaults } returns MutableStateFlow(ProviderRequestDefaults())
+        every { webSearch.webSearchEnabled.state } returns MutableStateFlow(true)
+        every { tools.shellEnabled.state } returns MutableStateFlow(true)
+        every { tools.sandboxEnabled.state } returns MutableStateFlow(false)
+        every { localModels.lowContextMode.state } returns MutableStateFlow(false)
+        every { generation.maxContextWindow.state } returns MutableStateFlow(32768)
+        every { models.contexts } returns MutableStateFlow(emptyMap())
+        every { localModels.models } returns MutableStateFlow(emptyList())
+        every { generation.defaultTemperature.state } returns MutableStateFlow(0.6f)
+        every { generation.defaultMaxTokens.state } returns MutableStateFlow(null)
+        every { generation.defaultTopP.state } returns MutableStateFlow(null)
+        every { generation.defaultFrequencyPenalty.state } returns MutableStateFlow(null)
+        every { generation.defaultPresencePenalty.state } returns MutableStateFlow(null)
+        every { compaction.contextCompactModel.state } returns compactModel
+        every { compaction.contextCompactPrompt.state } returns MutableStateFlow("configured summary")
+        every { compaction.contextCompactRetainCount.state } returns MutableStateFlow(4)
+        every { compaction.contextCompactPreserveSystemPrompt.state } returns preserve
         coEvery { awaitInitialLoad() } just Runs
-        every { updateConversationSettings(any(), any()) } answers {
+        every { edits.update(any(), any()) } answers {
             val id = firstArg<String>()
             shared.value = shared.value + (id to secondArg<(ConversationSettings) -> ConversationSettings>()(shared.value[id] ?: ConversationSettings()))
         }
     }
+    private val phoneDrafts = mockk<ConversationDraftPersistence>(relaxUnitFun = true)
+    private val branches = mockk<ConversationBranchSelections>()
     private val conversations = mockk<ConversationRepository>(relaxed = true) {
+        every { branchSelections } returns branches
+        every { drafts } returns phoneDrafts
         every { observeConversation(any()) } answers {
             if (firstArg<String>() == "a") conversation else flowOf(ChatConversation(firstArg(), "Test", modelId = "OpenAI:test"))
         }
@@ -97,8 +106,9 @@ class WebUiChatSessionEditorsTest {
     private val generation = mockk<MessageGenerationController> {
         coEvery { compactManual(any(), any()) } returns CompactResult.NotNeeded
     }
+    private val stopAdapter = mockk<GenerationStopAdapter>(relaxed = true)
     private val session by lazy { WebUiChatSession(
-        generation, mockk<GenerationStopAdapter>(relaxed = true), ChatClients(), conversations,
+        generation, stopAdapter, ChatClients(), conversations,
         mockk<ConversationStateRegistry> { every { getOrCreate(any()) } returns state },
         ConversationExecutionCoordinator(), settings, mockk<ConversationSettingsTransferCoordinator>(relaxed = true),
         mockk<AttachmentImportProcessor>(), scope, temporary.newFolder(), { it.reason.name },
@@ -108,6 +118,46 @@ class WebUiChatSessionEditorsTest {
         session.open(id, seq)
         return withTimeout(5_000) { session.composerState.first { it.conversationId == id && it.seq == seq && it.modelValid } }
     }
+    @Test fun serverMoveKeepsSequenceButRejectsStopForTheFormerConversation() = runBlocking {
+        val target = GenerationStopTarget(1)
+        every { state.generationSnapshot } returns MutableStateFlow(
+            ConversationGenerationSnapshot("a", isGenerating = true, stopTarget = target),
+        )
+        session.start()
+        val first = ready("a", 7)
+        assertTrue(first.generating)
+        assertEquals(target.requestId, first.stopRequestId)
+        session.stop(7)
+        verify(exactly = 1) { stopAdapter.stop("a", session) }
+        assertTrue(session.openForkIfCurrent("b", session.openTarget.value))
+        session.stop(7)
+        session.stop(7, "a", target.requestId)
+        session.stop(6, "b", target.requestId)
+        verify(exactly = 0) { stopAdapter.stop("b", session) }
+        verify(exactly = 0) { stopAdapter.stopExpected(any(), any(), any()) }
+        session.stop(7, "b", "new")
+        verify(exactly = 1) { stopAdapter.stopExpected("b", session, "new") }
+    }
+
+    @Test fun disconnectRejectsLateBrowserCommandsAndRuntimeNavigationAndReleasesPathWaiters() = runBlocking {
+        session.start()
+        ready("a", 7)
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { session.awaitProjectedPath("a", "missing") }
+        session.endUploads()
+        session.stop(7, "a", "stale")
+        session.open("b", 8)
+        session.send("stale", 7)
+        session.edit("stale", 1, 7)
+        assertEquals("a", session.openConversationId)
+        assertEquals("", session.composerState.first().text)
+        verify(exactly = 0) { stopAdapter.stopExpected(any(), any(), any()) }
+        session.close()
+        withTimeout(5_000) { waiting.await() }
+        session.open("a", 9)
+        assertFalse(session.openForkIfCurrent("a", session.openTarget.value))
+        assertNull(session.openConversationId)
+    }
+
     @Test fun deleteReceiptWaitsForCompletionAndRejectsStaleDuplicateAndCancelledWork() = runBlocking {
         ready("a", 4)
         val row = com.newoether.agora.model.ChatMessage(id = "u", text = "input",
@@ -219,7 +269,7 @@ class WebUiChatSessionEditorsTest {
             })
         coEvery { conversations.getProviderContextTopologySnapshot("a") } returns snapshot
         val failure = IllegalStateException("fixture mutation failure")
-        coEvery { conversations.selectRunBranch("a", "input", "second", any()) } throws failure
+        coEvery { branches.selectRunBranch("a", "input", "second", any()) } throws failure
         ready("a", 6)
         val command = WebSyncCommand("branch", conversationId = "a", seq = 6, actionId = 12,
             messageId = "m1", direction = 1, branchAnchorMessageId = "m1", branchAnchorParentId = "u",
@@ -247,7 +297,7 @@ class WebUiChatSessionEditorsTest {
                     runId = message.runId!!, runSequence = 0, consumedAtPass = null)
             })
         coEvery { conversations.getProviderContextTopologySnapshot("a") } answers { snapshot() }
-        coEvery { conversations.selectRunBranch("a", "run-input", "run-second", any()) } coAnswers {
+        coEvery { branches.selectRunBranch("a", "run-input", "run-second", any()) } coAnswers {
             selected = arg<Map<String?, String>>(3).getValue("u")
         }
         session.start()
@@ -269,7 +319,7 @@ class WebUiChatSessionEditorsTest {
         stopping.value = true
         session.rowCommand(command.copy(actionId = 7), path)
         stopping.value = false
-        coVerify(exactly = 0) { conversations.selectRunBranch(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { branches.selectRunBranch(any(), any(), any(), any()) }
         val before = snapshot().messages
         var receipt: WebSyncEvent.RowAction? = null
         session.rowCommand(command, path) { receipt = it }
@@ -280,21 +330,21 @@ class WebUiChatSessionEditorsTest {
         assertTrue(selectedReceipt.success)
         session.rowCommand(command, path)
         session.rowCommand(command.copy(actionId = 11), path)
-        coVerify(exactly = 1) { conversations.selectRunBranch("a", "run-input", "run-second", mapOf(null to "u", "u" to "m2")) }
+        coVerify(exactly = 1) { branches.selectRunBranch("a", "run-input", "run-second", mapOf(null to "u", "u" to "m2")) }
         assertEquals("m2", selected)
         assertEquals(before, snapshot().messages)
         assertEquals(11L, session.composerState.first().actionId)
         session.endUploads()
         session.rowCommand(command.copy(actionId = 12), path)
-        coVerify(exactly = 1) { conversations.selectRunBranch(any(), any(), any(), any()) }
+        coVerify(exactly = 1) { branches.selectRunBranch(any(), any(), any(), any()) }
         coVerify(exactly = 0) { conversations.upsertConversation(any()) }
-        coVerify(exactly = 0) { conversations.upsertNewChatPersist(any()) }
-        verify(exactly = 0) { settings.updateConversationSettings(any(), any()) }
+        coVerify(exactly = 0) { phoneDrafts.upsertNewChatPersist(any(), any()) }
+        verify(exactly = 0) { edits.update(any(), any()) }
     }
 
     @Test fun composerUpdatesModelDefaultsWithoutReplacingExplicitChatChoices() = runBlocking {
         val windows = MutableStateFlow(emptyMap<String, Int>())
-        every { settings.modelContextWindows } returns windows
+        every { settings.models.contexts } returns windows
         session.start()
         val initial = ready()
         assertEquals(32_768, initial.generationDefaults.contextWindow)
@@ -322,8 +372,8 @@ class WebUiChatSessionEditorsTest {
         val local = session.composerState.first()
         assertEquals(1.2f, local.generationParameters.temperature)
         assertEquals(false, local.generationParameters.thinkingEnabled)
-        verify(exactly = 0) { settings.updateConversationSettings(any(), any()) }
-        coVerify(exactly = 0) { conversations.upsertNewChatPersist(any()) }
+        verify(exactly = 0) { edits.update(any(), any()) }
+        coVerify(exactly = 0) { phoneDrafts.upsertNewChatPersist(any(), any()) }
         ready("a", 1)
         shared.value = shared.value + ("a" to shared.value.getValue("a").copy(shellEnabled = false))
         val draft = ConversationSettings(contextWindow = 65536, temperature = 1f, maxTokens = 8192,
@@ -338,7 +388,7 @@ class WebUiChatSessionEditorsTest {
         ready()
         session.editorCommand(WebSyncCommand("system_prompt", value = "prompt", actionId = 1))
         assertEquals("prompt", session.composerState.first().systemPromptId)
-        coVerify(exactly = 0) { conversations.upsertNewChatPersist(any()) }
+        coVerify(exactly = 0) { phoneDrafts.upsertNewChatPersist(any(), any()) }
         ready("a", 2)
         val command = WebSyncCommand("system_prompt", conversationId = "a", seq = 2, value = "prompt", actionId = 2)
         listOf(command.copy(seq = 1), command.copy(conversationId = "b"), command.copy(value = "missing")).forEach { session.editorCommand(it) }
@@ -370,7 +420,7 @@ class WebUiChatSessionEditorsTest {
         session.endUploads()
         session.editorCommand(WebSyncCommand("advanced", conversationId = "a", seq = 3, parameters = ConversationSettings(temperature = 1f)))
         assertEquals(original, shared.value)
-        verify(exactly = 0) { settings.updateConversationSettings(any(), any()) }
+        verify(exactly = 0) { edits.update(any(), any()) }
     }
     @Test fun compactKeepsCapturedOwnerRequestAndPreservePreferenceAcrossSelectionChange() = runBlocking {
         val started = CompletableDeferred<CompactRequest>()
@@ -391,7 +441,7 @@ class WebUiChatSessionEditorsTest {
         assertTrue(captured.preserveSystemPrompt)
         assertEquals(0L, session.composerState.first().actionId)
         assertEquals(original, shared.value)
-        verify(exactly = 0) { settings.updateConversationSettings(any(), any()) }
+        verify(exactly = 0) { edits.update(any(), any()) }
     }
     @Test fun recompactUsesTheSelectedCompactAndCapturedConfiguredRequest() = runBlocking {
         val started = CompletableDeferred<CompactRequest>()
@@ -445,8 +495,8 @@ class WebUiChatSessionEditorsTest {
         stopping.value = true
         session.editorCommand(selected)
         stopping.value = false
-        streaming.value = com.newoether.agora.model.ChatMessage(id = com.newoether.agora.util.Constants.COMPACT_MSG_PREFIX + "active",
-            participant = com.newoether.agora.model.Participant.MODEL, text = "", status = com.newoether.agora.model.MessageStatus.SENDING)
+        snapshot.value = ConversationGenerationSnapshot("a", streamingMessage = com.newoether.agora.model.ChatMessage(id = com.newoether.agora.util.Constants.COMPACT_MSG_PREFIX + "active",
+            participant = com.newoether.agora.model.Participant.MODEL, text = "", status = com.newoether.agora.model.MessageStatus.SENDING))
         withTimeout(5_000) { session.composerState.first { it.compacting } }
         session.editorCommand(selected)
         coVerify(exactly = 0) { generation.compactManual(any(), any()) }
@@ -463,7 +513,7 @@ class WebUiChatSessionEditorsTest {
         val generic = async(start = CoroutineStart.UNDISPATCHED) { session.snackbars.first() }
         session.editorCommand(WebSyncCommand("compact", conversationId = "a", seq = 1, actionId = 10, modelId = "OpenAI:compact", text = "summary", retainCount = 4))
         assertEquals("GENERIC", withTimeout(5_000) { generic.await() })
-        verify(exactly = 0) { settings.updateConversationSettings(any(), any()) }
+        verify(exactly = 0) { edits.update(any(), any()) }
     }
     @Test fun disconnectCancelsOnlySessionWaitAndDoesNotReplayCompact() = runBlocking {
         val started = CompletableDeferred<Unit>()
@@ -479,5 +529,149 @@ class WebUiChatSessionEditorsTest {
         scope.cancel()
         withTimeout(5_000) { cancelled.await() }
         coVerify(exactly = 1) { generation.compactManual(any(), any()) }
+    }
+
+    @Test fun composerOwnsOneConversationRowAndNoUnusedQueueOrStopSubscriptions() = runBlocking<Unit> {
+        val queue = MutableStateFlow(emptyList<QueuedSend>())
+        every { state.queuedSends } returns queue
+        session.start()
+        ready("a", 1)
+        withTimeout(5_000) {
+            queue.subscriptionCount.first { it == 0 }
+            stopping.subscriptionCount.first { it == 0 }
+        }
+        assertEquals(1, conversation.subscriptionCount.value)
+        verify(exactly = 1) { conversations.observeConversation("a") }
+        val collector = launch { session.composerState.collect {} }
+        try {
+            withTimeout(5_000) {
+                queue.subscriptionCount.first { it == 1 }
+                stopping.subscriptionCount.first { it == 1 }
+            }
+            session.close()
+            withTimeout(5_000) {
+                conversation.subscriptionCount.first { it == 0 }
+                queue.subscriptionCount.first { it == 0 }
+                stopping.subscriptionCount.first { it == 0 }
+            }
+        } finally {
+            collector.cancelAndJoin()
+        }
+    }
+
+    @Test fun reopenedConversationWaitsForItsOwnModelAndPromptTogether() = runBlocking {
+        session.start()
+        val first = ready("a", 1)
+        assertEquals("OpenAI:test", first.modelId)
+        val second = CompletableDeferred<ChatConversation>()
+        every { conversations.observeConversation("a") } returns kotlinx.coroutines.flow.flow {
+            emit(second.await())
+        }
+        session.open("a", 2)
+        try {
+            val waiting = withTimeout(5_000) { session.composerState.first { it.seq == 2L } }
+            assertFalse(waiting.modelValid)
+            assertNull(waiting.systemPromptId)
+            second.complete(conversation.value.copy(modelId = "OpenAI:compact", systemPromptId = "prompt"))
+            val ready = withTimeout(5_000) { session.composerState.first { it.seq == 2L && it.modelValid } }
+            assertEquals("OpenAI:compact", ready.modelId)
+            assertEquals("prompt", ready.systemPromptId)
+        } finally {
+            second.cancel()
+        }
+    }
+
+    @Test fun runtimeProjectionStaysReadyWithoutAnyWebSocketCollector() = runBlocking {
+        val row = com.newoether.agora.data.local.MessageContextTopology(
+            id = "live", conversationId = "a", parentId = null, status = com.newoether.agora.model.MessageStatus.SENDING,
+            participant = com.newoether.agora.model.Participant.MODEL, timestamp = 1, tokenCount = 42,
+            modelName = null, runId = "run", runSequence = 0, consumedAtPass = null,
+        )
+        val topology = MutableStateFlow(listOf(row))
+        every { conversations.observeMessageTopology("a") } returns topology
+        val live = com.newoether.agora.model.ChatMessage(
+            id = row.id, text = "stream", participant = row.participant, status = row.status, runId = row.runId,
+        )
+        snapshot.value = ConversationGenerationSnapshot("a", live, isGenerating = true)
+        session.start()
+        session.open("a", 1)
+        try {
+            withTimeout(5_000) { session.awaitProjectedPath("a", row.id) }
+            assertEquals(42, session.renderStore.allMessages.single().tokenCount)
+            assertEquals(live, session.renderStore.streamingMessage)
+            assertEquals(0, session.projection.visiblePath.single().tokenCount)
+            assertTrue(session.projection.visiblePath.single().text.isEmpty())
+            assertEquals(1, topology.subscriptionCount.value)
+            assertEquals(1, conversation.subscriptionCount.value)
+            coVerify(exactly = 1) { conversations.recoverConversationRuntime("a", any()) }
+            val terminal = live.copy(status = com.newoether.agora.model.MessageStatus.STOPPED)
+            session.renderStore.commitTerminalStreamingMessage(terminal)
+            snapshot.value = snapshot.value.copy(streamingMessage = terminal, isGenerating = false)
+            withTimeout(5_000) {
+                session.projection.frames.first { it is WebUiConversationProjection.Frame.Ready && !it.generating }
+            }
+            assertNull(session.renderStore.streamingMessage)
+            assertEquals(terminal, session.renderStore.allMessages.single())
+        } finally {
+            session.close()
+        }
+        withTimeout(5_000) { topology.subscriptionCount.first { it == 0 } }
+        Unit
+    }
+
+    @Test fun sameIdReopenReleasesOldWaitersAndRejectsLateTopology() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val old = com.newoether.agora.data.local.MessageContextTopology(
+            id = "old", conversationId = "a", parentId = null, status = com.newoether.agora.model.MessageStatus.SUCCESS,
+            participant = com.newoether.agora.model.Participant.USER, timestamp = 1, modelName = null,
+            runId = "old", runSequence = 0, consumedAtPass = 0,
+        )
+        every { conversations.observeMessageTopology("a") } returns kotlinx.coroutines.flow.flow {
+            entered.complete(Unit)
+            withContext(NonCancellable) { release.await() }
+            emit(listOf(old))
+        }
+        session.start()
+        session.open("a", 1)
+        try {
+            withTimeout(5_000) { entered.await() }
+            val waiting = async(start = CoroutineStart.UNDISPATCHED) { session.awaitProjectedPath("a", "missing") }
+            every { conversations.observeMessageTopology("a") } returns flowOf(listOf(old.copy(id = "current")))
+            session.open("a", 2)
+            withTimeout(5_000) { waiting.await() }
+            assertTrue(session.projection.visiblePath.isEmpty())
+            release.complete(Unit)
+            withTimeout(5_000) { session.awaitProjectedPath("a", "current") }
+            assertEquals(listOf("current"), session.projection.visiblePath.map { it.id })
+            assertEquals(listOf("current"), session.renderStore.allMessages.map { it.id })
+        } finally {
+            release.complete(Unit)
+            session.close()
+        }
+    }
+
+    @Test fun committedEditReleasesTheOriginWithoutWaitingForAnotherRoomEmission() = runBlocking {
+        val topology = MutableStateFlow(emptyList<com.newoether.agora.data.local.MessageContextTopology>())
+        every { conversations.observeMessageTopology("a") } returns topology
+        session.start()
+        ready("a", 1)
+        try {
+            withTimeout(5_000) { session.projection.frames.first { it is WebUiConversationProjection.Frame.Ready } }
+            val committed = com.newoether.agora.model.ChatMessage(
+                id = "edited", participant = com.newoether.agora.model.Participant.USER, text = "private body",
+            )
+            val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+                session.awaitProjectedPath("a", committed.id)
+            }
+            session.renderStore.commitGraph(listOf(committed), mapOf(null to committed.id), null)
+            withTimeout(5_000) { waiting.await() }
+            assertTrue(topology.value.isEmpty())
+            assertEquals("edited", session.projection.visiblePath.single().id)
+            assertTrue(session.projection.visiblePath.single().text.isEmpty())
+            assertEquals("private body", session.renderStore.allMessages.single().text)
+        } finally {
+            session.close()
+        }
     }
 }

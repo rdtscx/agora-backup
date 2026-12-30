@@ -1,6 +1,6 @@
 package com.newoether.agora.viewmodel
 
-import com.newoether.agora.data.repository.ConversationRepository
+import com.newoether.agora.data.repository.ConversationDraftPersistence
 import com.newoether.agora.model.AttachmentImportState
 import com.newoether.agora.model.SelectedAttachment
 import io.mockk.mockk
@@ -38,11 +38,11 @@ internal abstract class ComposerControllerTestFixture {
     protected fun TestScope.controller(
         processor: AttachmentImportProcessor,
         persistence: MemoryDraftPersistence,
-        repository: ConversationRepository,
+        repository: ConversationDraftPersistence,
     ): ConversationComposerController {
         val drafts = ComposerDraftController(
             persistence = persistence,
-            conversations = repository,
+            releaseAttachments = repository::deleteUnreferencedDraftAttachmentFiles,
         )
         return ConversationComposerController(
             scope = backgroundScope,
@@ -51,7 +51,7 @@ internal abstract class ComposerControllerTestFixture {
         )
     }
 
-    protected fun repository(): ConversationRepository =
+    protected fun repository(): ConversationDraftPersistence =
         mockk(relaxed = true)
 
     protected suspend fun Fixture.state(ownerId: String, attachmentId: String): SelectedAttachment =
@@ -91,7 +91,7 @@ internal abstract class ComposerControllerTestFixture {
     protected data class Fixture(
         val controller: ConversationComposerController,
         val persistence: MemoryDraftPersistence,
-        val repository: ConversationRepository,
+        val repository: ConversationDraftPersistence,
     )
 
     protected class MemoryDraftPersistence(
@@ -109,10 +109,14 @@ internal abstract class ComposerControllerTestFixture {
             return drafts[ownerId] ?: ConversationWorkspaceDraft("", null)
         }
 
+        override suspend fun isCurrent(ownerId: String, expected: ConversationWorkspaceDraft) =
+            (drafts[ownerId] ?: ConversationWorkspaceDraft("", null)) == expected
+
         override suspend fun updateDraft(
             ownerId: String,
             text: String,
             attachmentsJson: String?,
+            expected: ConversationWorkspaceDraft?,
         ) {
             if (failWrites) throw IllegalStateException("draft write failed")
             val value = ConversationWorkspaceDraft(text, attachmentsJson)
@@ -120,7 +124,12 @@ internal abstract class ComposerControllerTestFixture {
             synchronized(updates) { updates += ownerId to value }
         }
 
-        override suspend fun clearAcceptedDraft(ownerId: String) {
+        override suspend fun clearAcceptedDraft(
+            ownerId: String,
+            reclaimAttachments: Boolean,
+            expectedWorkspace: com.newoether.agora.data.local.NewChatPersistEntity?,
+            expected: ConversationWorkspaceDraft?,
+        ) {
             drafts[ownerId] = ConversationWorkspaceDraft("", null)
         }
 

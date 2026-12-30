@@ -1,6 +1,7 @@
 package com.newoether.agora.data.repository
 
 import com.newoether.agora.data.ConversationSettings
+import com.newoether.agora.data.local.ConversationSettingsTransferDao
 import com.newoether.agora.data.local.ConversationSettingsImportTransferEntity
 import com.newoether.agora.data.local.ConversationSettingsTransferEntity
 import io.mockk.coEvery
@@ -64,7 +65,7 @@ class ConversationSettingsTransferCoordinatorTest {
             replace = true,
         )
         coEvery {
-            fixture.settings.applyConversationSettingsImportAndAwait(any(), true)
+            fixture.settings.applyImportAndAwait(any(), true)
         } throws IllegalStateException("DataStore unavailable")
 
         val failure = runCatching { fixture.coordinator.completeImport("transfer") }.exceptionOrNull()
@@ -105,8 +106,24 @@ class ConversationSettingsTransferCoordinatorTest {
 
         assertEquals("new-transfer", fixture.pendingImport?.transferId)
         coVerify(exactly = 0) {
-            fixture.settings.applyConversationSettingsImportAndAwait(any(), any())
+            fixture.settings.applyImportAndAwait(any(), any())
         }
+    }
+
+    @Test
+    fun supersededImportDoesNotAcknowledgeOrOvertakeItsReplacement() = runTest {
+        val fixture = Fixture()
+        val next = importTransfer("next", emptyMap(), replace = false)
+        fixture.pendingImport = importTransfer("first", emptyMap(), replace = true)
+        fixture.pending["after"] = transfer("after", ConversationSettings())
+        coEvery { fixture.settings.applyImportAndAwait(any(), true) } coAnswers {
+            fixture.pendingImport = next
+        }
+        assertEquals(0, fixture.coordinator.replayPending())
+        assertEquals(next, fixture.pendingImport)
+        assertTrue(fixture.writes.isEmpty())
+        assertEquals(2, fixture.coordinator.replayPending())
+        assertEquals(listOf("after"), fixture.writes.map { it.first })
     }
 
     @Test
@@ -129,7 +146,7 @@ class ConversationSettingsTransferCoordinatorTest {
         val fixture = Fixture()
         fixture.pending["conversation"] = transfer("conversation", ConversationSettings())
         coEvery {
-            fixture.settings.setConversationSettingsAndAwait("conversation", any())
+            fixture.settings.setAndAwait("conversation", any())
         } throws IllegalStateException("DataStore unavailable")
 
         val failure = runCatching { fixture.coordinator.complete("conversation") }.exceptionOrNull()
@@ -137,7 +154,7 @@ class ConversationSettingsTransferCoordinatorTest {
         assertTrue(failure is IllegalStateException)
         assertTrue(fixture.pending.containsKey("conversation"))
         coVerify(exactly = 0) {
-            fixture.conversations.deleteConversationSettingsTransfer(any())
+            fixture.conversations.acknowledgeConversationSettingsTransfer(any(), any())
         }
     }
 
@@ -163,7 +180,7 @@ class ConversationSettingsTransferCoordinatorTest {
         fixture.pending["a"] = transfer("a", failed)
         fixture.pending["b"] = transfer("b", completed)
         coEvery {
-            fixture.settings.setConversationSettingsAndAwait("a", any())
+            fixture.settings.setAndAwait("a", any())
         } throws IllegalStateException("DataStore unavailable")
 
         assertEquals(1, fixture.coordinator.replayPending())
@@ -172,7 +189,7 @@ class ConversationSettingsTransferCoordinatorTest {
         assertFalse(fixture.pending.containsKey("b"))
         assertEquals(listOf("b" to completed), fixture.writes)
         coVerify(exactly = 0) {
-            fixture.conversations.deleteConversationSettingsTransfer("a")
+            fixture.conversations.acknowledgeConversationSettingsTransfer("a", any())
         }
     }
 
@@ -212,13 +229,13 @@ class ConversationSettingsTransferCoordinatorTest {
 
         assertEquals(1, fixture.writes.size)
         coVerify(exactly = 1) {
-            fixture.conversations.deleteConversationSettingsTransfer("conversation")
+            fixture.conversations.acknowledgeConversationSettingsTransfer("conversation", any())
         }
     }
 
     private class Fixture {
-        val conversations = mockk<ConversationRepository>()
-        val settings = mockk<SettingsRepository>()
+        val conversations = mockk<ConversationSettingsTransferDao>()
+        val settings = mockk<ConversationSettingsEditor>()
         val pending = linkedMapOf<String, ConversationSettingsTransferEntity>()
         var pendingImport: ConversationSettingsImportTransferEntity? = null
         val writes = mutableListOf<Pair<String, ConversationSettings?>>()
@@ -244,7 +261,7 @@ class ConversationSettingsTransferCoordinatorTest {
                 pendingImport
             }
             coEvery {
-                settings.applyConversationSettingsImportAndAwait(any(), any())
+                settings.applyImportAndAwait(any(), any())
             } coAnswers {
                 val imported = firstArg<Map<String, ConversationSettings>>()
                 val replace = secondArg<Boolean>()
@@ -258,20 +275,26 @@ class ConversationSettingsTransferCoordinatorTest {
                 events += "delete-import:$transferId"
                 if (pendingImport?.transferId == transferId) {
                     pendingImport = null
-                    true
+                    1
                 } else {
-                    false
+                    0
                 }
             }
-            coEvery { settings.setConversationSettingsAndAwait(any(), any()) } coAnswers {
+            coEvery { settings.setAndAwait(any(), any()) } coAnswers {
                 val conversationId = firstArg<String>()
                 events += "write:$conversationId"
                 writes += conversationId to secondArg<ConversationSettings?>()
             }
-            coEvery { conversations.deleteConversationSettingsTransfer(any()) } coAnswers {
+            coEvery { conversations.acknowledgeConversationSettingsTransfer(any(), any()) } coAnswers {
                 val conversationId = firstArg<String>()
                 events += "delete:$conversationId"
-                pending.remove(conversationId) != null
+                val original = pending[conversationId]
+                if (original != null && original.settingsJson == secondArg<String?>()) {
+                    pending.remove(conversationId)
+                    1
+                } else {
+                    0
+                }
             }
         }
     }

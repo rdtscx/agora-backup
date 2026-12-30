@@ -36,6 +36,15 @@ class LoopManagerTest {
         coEvery { taskRepository.upsertLoop(any()) } coAnswers {
             stored.value = firstArg()
         }
+        coEvery { taskRepository.updateLoopTimerIfCurrent(any(), any(), any(), any(), any()) } coAnswers {
+            val expected = firstArg<LoopEntity>()
+            stored.compareAndSet(expected, expected.copy(
+                active = secondArg(),
+                revision = thirdArg(),
+                maxCycles = arg<Int?>(3),
+                nextFireAt = arg<Long?>(4) ?: expected.nextFireAt,
+            ))
+        }
         coEvery { taskRepository.deleteLoop(any()) } coAnswers {
             stored.value = null
         }
@@ -236,12 +245,30 @@ class LoopManagerTest {
         }
     }
 
+    @Test fun boundCycleCanRunAndItsLegacyDuplicateCannotClaimAgain() = runTest {
+        val current = loop(nextFireAt = now, maxCycles = 3)
+        stored.value = current
+        coEvery {
+            engine.runOnceWithAutomationGuardsHeld("conversation", "Continue.", "OpenAI:model", null, true, any(), "loop")
+        } returns TaskExecutionEngine.Result.Success("model-message", "done")
+        val manager = manager()
+        val occurrence = LoopOccurrence(current)
+        assertTrue(
+            manager.executeByConversationId("conversation", now, occurrence) is LoopManager.ExecutionResult.Finished,
+        )
+        assertTrue(manager.executeByConversationId("conversation", now) is LoopManager.ExecutionResult.Superseded)
+        assertEquals(1, stored.value!!.cycleCount)
+        coVerify(exactly = 1) {
+            engine.runOnceWithAutomationGuardsHeld("conversation", "Continue.", "OpenAI:model", null, true, any(), "loop")
+        }
+    }
+
     @Test
     fun exhaustedInfrastructureFailureCanDeferAndRearmLoop() = runTest {
         stored.value = loop(nextFireAt = now - 1L, maxCycles = 3)
         val manager = manager()
 
-        assertTrue(manager.deferAfterInfrastructureFailure("conversation"))
+        assertTrue(manager.deferAfterInfrastructureFailure("conversation", now - 1L, stored.value))
 
         assertEquals(now + LoopPolicy.MIN_INTERVAL_MS, stored.value!!.nextFireAt)
         assertTrue(stored.value!!.active)

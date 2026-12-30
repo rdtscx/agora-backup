@@ -16,8 +16,10 @@ the exact development boundary. Current explicit user requirements override olde
 - `DataImporter` owns archive validation, category decisions, ordered restoration, and partial-error
   reporting.
 - `PortableSettingsArchive` is the only allowlist for portable `settings.json` fields.
-- `SettingsManager.resetPortableSettingsForImport` is the exact Settings `REPLACE` reset boundary.
-- `NativeBackupSecretsPolicy` is the only owner of opt-in secret capture and restoration.
+- `SettingsManager.resetPortableSettingsForImport` resets ordinary portable fields on Settings
+  `REPLACE`. The importer rebuilds composite records at their ownership boundaries.
+- `NativeBackupSecretsPolicy` owns opt-in secret capture and restoration. It shares the provider
+  revision with `PortableSettingsArchive` through `ProviderArchiveStore`.
 - Conversation, attachment, Memory, Skill, System Prompt, and custom-font owners retain their normal
   persistence and conflict rules during transport; import/export does not create shadow stores.
 - Unreadable conversation or draft image, video, PDF, and file references remain in their original
@@ -86,7 +88,7 @@ Neither conversation content nor source metadata belongs in portable Settings.
 
 The native format is a ZIP containing `manifest.json`. The manifest records
 `agora_export_version`, app version, export time, selected category keys, and whether a secret payload
-is present. Current code writes version 6 and accepts versions 1 through 6. Version 6 retains the
+is present. Writers use version 7 with Sandbox Home and version 6 without it. Readers accept versions 1 through 7. Version 6 retains the
 version 5 per-conversation layout and adds optional message `sourceJson`. An unsupported version is
 rejected before category restoration.
 
@@ -96,6 +98,7 @@ rejected before category restoration.
 | `memories` | Active Memory, Memory database Markdown/metadata, and Skill database Markdown/metadata below `memories/`. |
 | `system_prompts` | `system_prompts.json`. The active prompt reference remains a portable Settings field and is resolved against imported/current prompt identity. |
 | `settings` | `settings.json` containing only the allowlist below, plus `custom_font/font` when the selected custom font is readable. |
+| `sandbox_home` | v7 only, `sandbox/home.tar` inside the ZIP. Selected by default for new automatic selections and manual export. Opt in during restore. |
 | `api_keys` | Plain JSON `api_keys.json`, emitted only when the API Keys category and explicit include-secrets choice are both active. |
 
 The archive never treats a manifest category as proof that its payload is valid. Missing, malformed,
@@ -135,7 +138,10 @@ export open the destination, read media, rewrite archive paths, and emit the `co
 payload (`conversations.json` for versions 1-4; `conv/index.json`, per-conversation
 `conv/items/<hex-id>.json`, and `conv/tasks.json` for version 5). The
 snapshot database and its executors are released on success, failure, and coroutine cancellation.
-The spool is deleted on success, failure, and coroutine cancellation. Import terminalizes an
+The spool is deleted on success, failure, and coroutine cancellation. Manual and scheduled
+exports reserve each spool name before file creation and release it after deletion. The next
+export may remove an abandoned spool older than one hour. An active reservation takes precedence
+over timestamps, including after a clock jump or a long output stall. Import terminalizes an
 archived active Run as recovered STOPPED while retaining its last committed message checkpoint.
 Import retains a terminal Run's `CONTINUATION_PENDING` reason without restarting work or turning the
 intermediate handoff into a Subagent completion. Existing Runs keep their stored reason unchanged.
@@ -143,6 +149,14 @@ Tool timeline references (`toolRoundId` plus `toolCallId` inside segment JSON) t
 unchanged protocol-row identities and bodies. Export/import must not expand them into a root row
 or discard their referenced tool/result rows; selected-message hydration restores display order
 through the ordinary generation projection. Legacy inline timelines remain supported.
+
+## Sandbox Home and recovery safety
+
+Android manual exports and the default automatic selection include `sandbox_home`. Explicit stored category sets remain authoritative. This is independent of Settings and API Keys. Warn that workspace files can include plaintext credentials. Version 7 adds a streamed `sandbox/home.tar` inside the ZIP, never rootfs or shared mounts. Preserve regular files and directories including hidden files; never follow links or open special files. A failed read or changing file aborts publication. Each backup contains its own Home snapshot. A live workspace is not a transactional filesystem snapshot.
+
+Preview uses the manifest and entry size. Import requires a separate opt-in and never replaces a working tree. Stage into private storage, reject unsafe or duplicate paths, links and special entries, and check lengths, available space and ZIP CRC before publication. Publish the validated tree under a new recovery folder in Home so imported startup scripts cannot execute implicitly. No cross-client sync or portable preference change. Test old archives, unselected Home, corrupt inputs, conflicts, cancellation, traversal and streaming.
+
+Database compatibility checks and Room must never delete files on a corruption callback. Only publish onboarding completion after durable persistence. When local history appears reset and a previous automatic archive is visible, suspend scheduled writes until explicit review. Empty conversation exports do not prune previous backups. Verify the startup and worker paths independently.
 
 ## 2a. Version 5 conversation-granular archives and incremental backups
 
@@ -168,6 +182,13 @@ Automatic backups reuse the most recent valid `Agora_backup_*.agora` file as an 
 current writer must serialize `incremental_baseline` explicitly. An absent marker is untrusted,
 even in a current-format archive. The next export rebuilds it once before reuse can resume. A
 scheduled run reads one settings snapshot under the backup mutex and aborts on read errors.
+Keep the most recent N automatic archives by generated filename (default 3 for new preferences), including the
+just-published archive even after a clock change. Convert the prior retention hours once by
+rounding up the ratio to the old schedule interval. A disabled or invalid old policy stays
+inactive. Changes to the schedule no longer change N. Cleanup never targets manual exports.
+The count menu offers 1, 2, 3, 7, 14, 30 and Custom. Keep arbitrary existing positive
+counts. The custom dialog selects the current value, accepts a positive 32-bit decimal integer
+and writes only on confirmation. Changing the limit does not immediately run cleanup.
 Retention requires an enabled, valid policy, a complete export and identified timestamped files
 with known modification times. Directories, links on disk, and unknown SAF types are excluded.
 Baseline revision 2 requires complete media and a matching SHA-256 digest of the captured
@@ -183,7 +204,15 @@ the optional `conv/raw_crc.json` entry. A reused baseline entry that has a recor
 decompressed: its stored bytes are checksummed while they are raw-copied, and a mismatch aborts the
 export, after which the automatic backup rebuilds the whole archive without a baseline. Entries
 without a recorded checksum (archives written before this entry existed) are still fully inflated
-and checked against their ZIP size and CRC before reuse. Item entries are deflated at level 3 into a
+and checked against their ZIP size and CRC before reuse. This legacy check runs when the
+baseline opens, before Room establishes the export snapshot. It covers indexed entries of
+potentially reusable items, including unchanged media shared by multiple conversations. A
+failed legacy check excludes only the affected items. For a deflated entry the reader also
+records a checksum of its stored bytes so a subsequent change is caught during the raw copy.
+A stored entry already has the equivalent ZIP CRC. Cancellation closes the baseline even if
+it occurs during this initial pass. The Room snapshot compares only in-memory metadata.
+
+Item entries are deflated at level 3 into a
 scratch file in the application cache and added as raw entries with known sizes. Media is already
 compressed, so it is added as stored entries: a first read of the source yields the declared size
 and CRC, and the copy is checked against them, failing the export if the source changed in between.
@@ -364,13 +393,70 @@ derived portable model caches so stale discovery results cannot masquerade as im
 The secret payload contains Provider API-key records and active IDs, Web Search API keys, proxy
 password, Shell API keys, SSH passwords, private-key content and key passphrases keyed by stable
 device ID, remote Embedding API keys keyed
-by model ID, and MCP headers keyed by server ID. Version 1-3 name-keyed Shell API keys are accepted
+by model ID, speech recognition and synthesis credentials keyed by profile ID in separate maps,
+and MCP headers keyed by server ID. Version 1-3 name-keyed Shell API keys are accepted
 only for legacy compatibility.
 
 `api_keys.json` is plain JSON inside the ZIP; Android Keystore envelopes are not portable. It is
 therefore emitted only after explicit include-secrets selection. Structural Settings payloads always
 strip those values. Secret restore ignores orphan records that have no matching structural owner and
 reports warnings rather than inventing devices, models, or servers.
+
+### Speech recognition and synthesis
+
+Take one preferences snapshot for both catalogs and the selected profiles. Export the
+secret maps only when requested. Recognition and synthesis never share an identity
+namespace. A portable profile cannot replace a local model of the same ID.
+
+Merge each catalog, its selection and its optional credentials in a single preferences
+edit against the current records. For a matching ID, a key may follow its normalized
+protocol, engine type and full base URL. A settings-only replacement or an incomplete
+merge that would retarget a saved credential preserves the old binding and reports
+the conflict. An explicit keys replacement can clear missing keys. For key-only
+imports, use the supplied structure as a constraint whenever present. Older archives
+without a structural list can address an unambiguous existing cloud profile by ID.
+Keep unrecognized local fields for the same target. Reject ambiguous IDs or an
+unreadable local catalog without silently substituting an empty list.
+
+### Generic Web Search
+
+Capture the four portable Web Search choices from a single preferences revision. Restore
+the fields supplied by the archive together. The SearXNG address belongs solely to its
+keyless provider. The model-key reuse switch is outside the portable settings allowlist.
+
+Only the explicit secret category carries the dedicated `webSearchApiKeys` map. A resolved
+DeepSeek model key must never be copied into this field. Merge against the latest dedicated
+credentials in one edit, preserving unrelated entries and inert legacy keys. An empty merge
+does nothing. If that local record is unreadable, skip a non-empty merge with a sanitized
+warning and fail a requested secret export. An explicit credential replacement may recover
+or clear the map. Do not log the decrypted record or the parser exception.
+
+### Provider addresses, identities and credentials
+
+When both categories are selected, one DataStore revision supplies `customProviders`,
+`providerBaseUrls`, `providerList`, `hiddenProviderModels`, the built-in protocol and cache
+defaults, and the separate `apiKeys` and `activeApiKeyIds` fields. The archive names and JSON
+shapes are unchanged. Login sessions remain device-local.
+
+The importer handles custom identity remapping, base URLs and selected provider credentials in
+one DataStore edit. The generic reset leaves that group untouched to avoid publishing an old key
+at a default address. A failed edit leaves the previous group intact. Other categories and ordinary
+settings retain their individual import and warning behavior.
+
+| Decision | Provider behavior |
+| --- | --- |
+| Settings only or secret `MERGE` | Preserve every unmatched local key. If a proposed identity or address would repoint a retained key, keep the local binding and report the conflict. This also covers a Settings `REPLACE` which omits an existing override. |
+| Settings and secret `REPLACE` | An explicitly replaced credential set can accompany an address change. Omitted bindings and credentials follow the selected category's replacement rules. |
+| Secrets only | Validate the local owner and, when present, the archived destination including the base path, even when Settings is skipped. An archive with no address table supplies no historical address evidence. Explicit key-only restore then requires a known API-key provider or an existing custom identity. |
+
+Only a key belonging to the same provider can update an existing record by ID. A colliding ID for
+a different provider receives a fresh local ID on merge. Semantic deduplication runs after stable
+ID updates. An active reference resolves only through a key imported for its own provider.
+Unknown names, local inference and built-in account names cannot create credential bindings.
+Warnings use counts. An unreadable local credential set or an ambiguous source identity fails
+the provider edit before any provider change is published.
+
+### Shell credentials
 
 SSH authentication mode (`password` by default, or `private_key`) and the imported key's display
 filename are structural Shell fields. Key content and its passphrase live only in the existing
@@ -380,6 +466,20 @@ Older archives without the mode remain password-authenticated. Settings-only imp
 private-key material; existing secrets follow the same matching-device preservation rules as passwords.
 Secret MERGE retains unmatched key/passphrase values, while secret REPLACE clears omitted values.
 No private filesystem path or SAF URI is transported, and secret restore creates no key files.
+
+`ToolArchiveStore` reads the Shell and MCP lists from one DataStore revision for a combined
+Settings and Secrets export. The structural writer receives scrubbed records. Restore checks
+the latest local lists and commits both lists together. A device ID alone cannot move retained
+credentials to a different Conch URL or public key, SSH host, port, user or host key. An MCP
+server ID is likewise bound to its transport and URL. When an address changes, keep an existing
+credential-bearing record and warn unless Secrets replacement is also explicit. Matching imported
+credentials may then populate the replacement. Legacy settings never supply private keys.
+
+A Secrets-only selection still checks structural records present in the archive. A legacy file
+or a standalone Secrets export without a structural table has no historical address to check.
+Only an existing ID or a unique legacy device name can consume those records. A mismatched
+record is skipped with a count. Duplicate IDs and unreadable lists fail closed without rewriting
+either list. No new archive fields are required. Other import categories commit independently.
 
 ## 6. Import strategies
 
@@ -391,8 +491,8 @@ Every archive category has an independent decision:
 - `REPLACE` replaces only the selected category. It never broadens into an unselected category or
   device-local state.
 
-Settings `REPLACE` first clears exactly the portable preference allowlist, then restores fields
-present in the archive. Fields absent from an older archive resolve to current defaults. Device-local
+Settings `REPLACE` resolves provider bindings together, clears the remaining portable preference
+allowlist, then restores fields present in the archive. Fields absent from an older archive resolve to current defaults. Device-local
 exclusions are intentionally not cleared. Composite records such as custom Providers, remote
 Embedding models, Shell devices, MCP servers, and custom fonts use their dedicated merge/identity and
 secret-remapping rules rather than raw map replacement.
@@ -436,6 +536,18 @@ remain inside the atomic transaction, whose total cost scales with the imported 
 The final transaction still checks MERGE identities and commits graphs, settings-transfer records
 and maintenance debt together. A late batch failure rolls back earlier batches and REPLACE deletions.
 This removes archive/media preparation from writer occupancy without introducing partial imports.
+Each staged import owns its newly allocated media paths until Room returns from the transaction.
+A cancelled caller can abort at each batch and immediately before commit. The transaction return
+and transfer of file ownership are protected together. Once committed, a failure in spool cleanup,
+maintenance scheduling, progress reporting or settings replay must leave those files in place.
+Closing a failed staging scope deletes only its own uncommitted paths.
+
+Native graph import supersedes older per-conversation transfers for each imported settings ID
+inside the graph transaction, regardless of the earlier settings payload. The import record is
+acknowledged by transfer ID only after its DataStore write completes. Replay processes an import
+before any pending New Chat or subagent settings. If a newer import replaced it during the write,
+leave the replacement pending and defer later transfers. Per-conversation acknowledgment checks
+both the owner ID and the exact nullable payload as described in [Message generation](message-generation.md).
 
 Legacy custom-Provider normalization preserves physical stable-ID remapping and the existing
 `legacyNames` resume marker. Conversation and historical message references are found through

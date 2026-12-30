@@ -18,6 +18,8 @@ import kotlinx.serialization.json.Json
 internal class RemoteConnection(
     val name: String, val address: String, val token: String,
     val viewedTurns: Map<String, String> = emptyMap(),
+    // Legacy records have no discriminator. Each explicit save starts a new disk cache namespace.
+    val cacheId: String = "",
 )
 
 internal class RemoteStorageException : IOException("Remote connection storage unavailable")
@@ -45,19 +47,20 @@ internal class RemoteConnectionStore(
             val replaced = previousAddress ?: connection.address
             write(if (saved.any { it.address == replaced }) {
                 saved.map { if (it.address == replaced) RemoteConnection(
-                    connection.name, connection.address, connection.token, it.viewedTurns + connection.viewedTurns,
+                    connection.name, connection.address, connection.token, it.viewedTurns + connection.viewedTurns, connection.cacheId,
                 ) else it }
             } else saved + connection)
             edits.value++
         }
     }
 
-    suspend fun markViewed(address: String, sessionId: String, turnId: String): Unit = withContext(Dispatchers.IO) {
+    suspend fun markViewed(address: String, cacheId: String, sessionId: String, turnId: String): Unit = withContext(Dispatchers.IO) {
         mutex.withLock {
             val saved = read()
-            if (saved.none { it.address == address }) return@withLock
-            write(saved.map { if (it.address == address) RemoteConnection(
-                it.name, it.address, it.token, it.viewedTurns + (sessionId to turnId),
+            // Save/remove may have committed while a visible turn was waiting for local IO.
+            val connection = saved.singleOrNull { it.address == address && it.cacheId == cacheId } ?: return@withLock
+            write(saved.map { if (it === connection) RemoteConnection(
+                it.name, it.address, it.token, it.viewedTurns + (sessionId to turnId), it.cacheId,
             ) else it })
         }
     }
@@ -75,7 +78,7 @@ internal class RemoteConnectionStore(
             if (!SecretCrypto.isEncrypted(it.token)) throw RemoteStorageException()
             val token = decrypt(it.token)
             if (!token.matches(Regex("[a-fA-F0-9]{64}"))) throw RemoteStorageException()
-            RemoteConnection(it.name, it.address, token, it.viewedTurns)
+            RemoteConnection(it.name, it.address, token, it.viewedTurns, it.cacheId)
         }.also { entries ->
             if (entries.map { it.address }.distinct().size != entries.size) throw RemoteStorageException()
         }
@@ -85,7 +88,7 @@ internal class RemoteConnectionStore(
         val encoded = json.encodeToString(connections.map {
             val ciphertext = encrypt(it.token)
             if (!SecretCrypto.isEncrypted(ciphertext)) throw RemoteStorageException()
-            RemoteConnection(it.name, it.address, ciphertext, it.viewedTurns)
+            RemoteConnection(it.name, it.address, ciphertext, it.viewedTurns, it.cacheId)
         }).toByteArray(Charsets.UTF_8)
         val parent = file.parentFile ?: throw RemoteStorageException()
         Files.createDirectories(parent.toPath())

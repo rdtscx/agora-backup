@@ -12,17 +12,25 @@ internal fun testGenerationAdmissionSnapshot(
 ): GenerationAdmissionSnapshot {
     val providerName = selectedModelId.substringBefore(':')
     val provider = mockk<LlmProvider>()
-    val context = GenerationContext(conversationId = conversationId)
+    val context = ToolAdmission(conversationId = conversationId)
     val config = GenerationConfig(
         providerName = providerName,
         modelId = selectedModelId.substringAfter(':'),
-        apiKey = apiKey,
-        effectiveSystemPrompt = "system",
+        endpoint = GenerationEndpoint(
+            apiKey = apiKey,
+            baseUrl = "https://provider.invalid",
+        ),
+        prompt = GenerationPrompt(
+            effectiveSystemPrompt = "system",
+        ),
         maxContextWindow = contextWindow,
-        codeExecutionEnabled = false,
-        googleSearchEnabled = false,
-        thinkingEnabled = false,
-        baseUrl = "https://provider.invalid",
+        providerOptions = GenerationProviderOptions(
+            codeExecutionEnabled = false,
+            googleSearchEnabled = false,
+        ),
+        reasoning = GenerationReasoning(
+            thinkingEnabled = false,
+        ),
     )
     return GenerationAdmissionSnapshot(
         conversationId = conversationId,
@@ -39,11 +47,6 @@ internal fun testGenerationAdmissionSnapshot(
                 prompt = "compact prompt",
                 retainLogicalMessages = 3,
             ),
-            providerName = providerName,
-            apiKey = apiKey,
-            baseUrl = "https://provider.invalid",
-            provider = provider,
-            configured = true,
             generationConfig = config,
             providerInstances = mapOf(providerName to provider),
             generationContext = context,

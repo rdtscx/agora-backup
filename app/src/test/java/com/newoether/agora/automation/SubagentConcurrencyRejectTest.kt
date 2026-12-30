@@ -11,7 +11,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
@@ -39,7 +38,7 @@ class SubagentConcurrencyRejectTest {
         assertEquals(before, f.children)
         coVerify(exactly = 4) { f.dao.upsertConversation(any()) }
         coVerify(exactly = 4) { f.dao.upsertConversationSettingsTransfer(any()) }
-        assertEquals(4, f.repository.subagentJobs.value.size)
+        assertEquals(4, f.repository.subagents.jobs.value.size)
     }
 
     @Test fun concurrentSpawnsContendForLastSlotBeforeFirstCreationCompletes() = runTest {
@@ -109,7 +108,7 @@ class SubagentConcurrencyRejectTest {
         owner.cancel()
         owner.join()
         assertEquals(0, f.coordinator.admittedChildCount("parent"))
-        assertTrue(f.repository.subagentJobs.value.isEmpty())
+        assertTrue(f.repository.subagents.jobs.value.isEmpty())
     }
 
     @Test fun rejectionRetainsCapacityUntilCancellationCleanupFinishes() = runTest {
@@ -128,7 +127,7 @@ class SubagentConcurrencyRejectTest {
             }
         }
         val first = f.spawn()
-        runCurrent()
+        testScheduler.runCurrent()
         assertTrue(runCatching { f.spawn("Rejected") }.isFailure)
         val stop = async { f.manager.stop(first, f.context) }
         cleanupStarted.await()
@@ -145,17 +144,17 @@ class SubagentConcurrencyRejectTest {
         val f = SubagentManagerTest.Fixture(backgroundScope)
         f.concurrentLimit.value = 1
         val completed = f.spawn()
-        runCurrent()
+        testScheduler.runCurrent()
         assertEquals(0, f.coordinator.admittedChildCount("parent"))
         assertEquals("completed", f.children[completed]?.subagentResultStatus)
         holdWorkers(f)
         f.concurrentLimit.value = 2
         val first = f.spawn("First")
         val second = f.spawn("Second")
-        runCurrent()
+        testScheduler.runCurrent()
         f.concurrentLimit.value = 1
         assertTrue(runCatching { f.spawn("Rejected") }.isFailure)
-        assertTrue(f.repository.subagentJobs.value.values.all { it.isActive })
+        assertTrue(f.repository.subagents.jobs.value.values.all { it.isActive })
         f.manager.stop(first, f.context)
         assertTrue(runCatching { f.spawn("Still full") }.isFailure)
         f.manager.stop(second, f.context)

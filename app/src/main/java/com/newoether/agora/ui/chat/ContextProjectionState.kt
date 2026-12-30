@@ -3,43 +3,36 @@ package com.newoether.agora.ui.chat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import com.newoether.agora.viewmodel.ChatViewModel
+import com.newoether.agora.data.repository.SettingsRepository
 
 /** Values capable of changing the request's image projection, prompt or tool-definition token cost. */
 @Composable
 internal fun rememberContextProjectionInvalidationKey(
-    viewModel: ChatViewModel,
+    settings: SettingsRepository,
+    pendingPromptId: String?,
     requestConfiguration: List<Any?>,
 ): List<Any?> {
-    val settings = viewModel.settings
-    val activePromptId by settings.activeSystemPromptId.collectAsState()
-    val pendingPromptId by viewModel.pendingSystemPromptId.collectAsState()
-    val systemPrompts by settings.systemPrompts.collectAsState()
-    val accessSavedMemories by settings.accessSavedMemories.collectAsState()
-    val accessActiveMemory by settings.accessActiveMemory.collectAsState()
-    val accessSkills by settings.accessSkills.collectAsState()
-    val accessSkillsModify by settings.accessSkillsModify.collectAsState()
-    val accessPastConversations by settings.accessPastConversations.collectAsState()
-    val imageGenEnabled by settings.imageGenEnabled.collectAsState()
-    val imageGenModel by settings.imageGenModel.collectAsState()
-    val automationToolsEnabled by settings.automationToolsEnabled.collectAsState()
-    val todoEnabled by settings.todoEnabled.collectAsState()
-    val goalEnabled by settings.plan.goalEnabled.collectAsState()
-    val planAfterCompact by settings.plan.planAfterCompact.collectAsState()
-    val subagentToolsEnabled by settings.subagentToolsEnabled.collectAsState()
-    val subagentDeleteEnabled by settings.subagentDeleteEnabled.collectAsState()
-    val enabledModels by settings.enabledModels.collectAsState()
-    val subagentEnabledModels by settings.subagentEnabledModels.collectAsState()
-    val subagentRecommendedModel by settings.subagentRecommendedModel.collectAsState()
+    val (systemPrompts, activePromptId) = settings.prompts.catalog.collectAsState().value
+    val accessSavedMemories by settings.tools.accessSavedMemories.state.collectAsState()
+    val accessActiveMemory by settings.tools.accessActiveMemory.state.collectAsState()
+    val accessSkills by settings.tools.accessSkills.state.collectAsState()
+    val accessSkillsModify by settings.tools.accessSkillsModify.collectAsState()
+    val accessPastConversations by settings.tools.accessPastConversations.state.collectAsState()
+    val imageGenEnabled by settings.images.imageGenEnabled.state.collectAsState()
+    val imageGenModel by settings.images.imageGenModel.state.collectAsState()
+    val automationToolsEnabled by settings.automation.automationToolsEnabled.state.collectAsState()
+    val todoEnabled by settings.tools.todoEnabled.state.collectAsState()
+    val goalEnabled by settings.plan.goalEnabled.state.collectAsState()
+    val planAfterCompact by settings.plan.planAfterCompact.state.collectAsState()
+    val subagentToolsEnabled by settings.automation.subagentToolsEnabled.state.collectAsState()
+    val subagentDeleteEnabled by settings.automation.subagentDeleteEnabled.state.collectAsState()
+    val enabledModels by settings.models.enabled.collectAsState()
+    val subagentEnabledModels by settings.models.subagentEnabled.collectAsState()
+    val subagentRecommendedModel by settings.models.subagentRecommended.collectAsState()
     val phoneUse by settings.phoneUse.collectAsState()
-    val sandboxEnabled by settings.sandboxEnabled.collectAsState()
-    val sandboxSharedStorageEnabled by settings.sandboxSharedStorageEnabled.collectAsState()
-    val mcpToolsEnabled by settings.mcpToolsEnabled.collectAsState()
-    val mcpServers by viewModel.mcpServerSnapshots.collectAsState()
-    val activeMemoryRevision by viewModel.memoryManager.activeMemoryRevision.collectAsState()
-    val memoryCatalogRevision by viewModel.memoryManager.catalogRevision.collectAsState()
-    val selectedPlan by viewModel.currentPlan.collectAsState()
-    val skillCatalogRevision by viewModel.skillManager.catalogRevision.collectAsState()
+    val sandboxEnabled by settings.tools.sandboxEnabled.state.collectAsState()
+    val sandboxSharedStorageEnabled by settings.tools.sharedStorage.state.collectAsState()
+    val mcpToolsEnabled by settings.mcp.enabled.state.collectAsState()
     return requestConfiguration + listOf(
         activePromptId,
         pendingPromptId,
@@ -64,10 +57,5 @@ internal fun rememberContextProjectionInvalidationKey(
         sandboxEnabled,
         sandboxSharedStorageEnabled,
         mcpToolsEnabled,
-        mcpServers,
-        activeMemoryRevision,
-        memoryCatalogRevision,
-        selectedPlan,
-        skillCatalogRevision,
     )
 }

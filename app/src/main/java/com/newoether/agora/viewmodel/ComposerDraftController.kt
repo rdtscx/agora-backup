@@ -1,14 +1,17 @@
 package com.newoether.agora.viewmodel
 
-import com.newoether.agora.data.repository.ConversationRepository
+import com.newoether.agora.data.local.NewChatPersistEntity
+import com.newoether.agora.data.repository.DraftChangedException
 import com.newoether.agora.model.AttachmentImportState
 import com.newoether.agora.model.SelectedAttachment
 import com.newoether.agora.util.DebugLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -19,12 +22,14 @@ data class LoadedComposerDraft(
     val text: String,
     val attachments: List<SelectedAttachment>,
     val revision: Long,
+    val attachmentsUnreadable: Boolean = false,
 )
 
 data class DraftPersistResult(
     val revision: Long,
     val succeeded: Boolean,
     val matchesRequested: Boolean,
+    val conflict: Boolean = false,
 )
 
 data class DraftClearResult(
@@ -33,47 +38,22 @@ data class DraftClearResult(
     val succeeded: Boolean,
     val remainingText: String = "",
     val remainingAttachments: List<SelectedAttachment> = emptyList(),
+    val conflict: Boolean = false,
 )
 
 private data class PersistedComposerDraft(
-    val text: String,
+    val raw: ConversationWorkspaceDraft,
     val attachments: List<SelectedAttachment>,
     val revision: Long,
-)
+    val attachmentsUnreadable: Boolean = false,
+) {
+    val text get() = raw.text
 
-private class RepositoryComposerDraftPersistence(
-    private val conversations: ConversationRepository,
-) : ComposerDraftPersistence {
-    override suspend fun loadDraft(ownerId: String): ConversationWorkspaceDraft {
-        val entity = conversations.getConversation(ownerId)
-        return ConversationWorkspaceDraft(
-            text = entity?.draftText.orEmpty(),
-            attachmentsJson = entity?.draftAttachments,
-        )
-    }
-
-    override suspend fun updateDraft(
-        ownerId: String,
-        text: String,
-        attachmentsJson: String?,
-    ) {
-        conversations.updateDraft(ownerId, text, attachmentsJson)
-    }
-
-    override suspend fun clearAcceptedDraft(ownerId: String) {
-        clearAcceptedDraft(ownerId, reclaimAttachments = true)
-    }
-
-    override suspend fun clearAcceptedDraft(
-        ownerId: String,
-        reclaimAttachments: Boolean,
-    ) {
-        conversations.updateDraft(
-            conversationId = ownerId,
-            draftText = "",
-            draftAttachments = null,
-            reclaimRemovedAttachments = reclaimAttachments,
-        )
+    /** Text-only writes retain even noncanonical JSON, legacy fields and unreadable payloads. */
+    fun project(text: String, next: List<SelectedAttachment>): ConversationWorkspaceDraft {
+        if (next == attachments) return raw.copy(text = text)
+        check(!attachmentsUnreadable) { "Cannot replace unreadable draft attachments" }
+        return ConversationWorkspaceDraft(text, next.takeIf { it.isNotEmpty() }?.let { Json.encodeToString(it) })
     }
 }
 
@@ -86,19 +66,13 @@ private class RepositoryComposerDraftPersistence(
  */
 internal class ComposerDraftController(
     private val persistence: ComposerDraftPersistence,
-    private val conversations: ConversationRepository,
+    private val releaseAttachments: suspend (List<SelectedAttachment>) -> Unit,
     private val hydrateAttachment: suspend (SelectedAttachment) -> SelectedAttachment = { it },
 ) {
-    constructor(
-        conversations: ConversationRepository,
-        hydrateAttachment: suspend (SelectedAttachment) -> SelectedAttachment = { it },
-    ) : this(
-        persistence = RepositoryComposerDraftPersistence(conversations),
-        conversations = conversations,
-        hydrateAttachment = hydrateAttachment,
-    )
-    private val persistenceMutex = Mutex()
-    private val persistedDrafts = mutableMapOf<String, PersistedComposerDraft>()
+    private val owners = ComposerOwnerLocks()
+    private val persistedDrafts = ConcurrentHashMap<String, PersistedComposerDraft>()
+    // Never reuse a revision when an owner is released and reopened, even if its text is unchanged.
+    private val revisions = AtomicLong()
 
     /**
      * Persists one revision-checked composer snapshot. Once a write starts it is atomic with
@@ -111,12 +85,16 @@ internal class ComposerDraftController(
         attachments: List<SelectedAttachment>,
         explicitlyRemovedAttachments: List<SelectedAttachment> = emptyList(),
     ): DraftPersistResult = withContext(Dispatchers.IO + NonCancellable) {
-        persistenceMutex.withLock {
+        owners.withLock(conversationId) {
             val current = try {
                 persistedDrafts[conversationId]
                     ?: read(conversationId).also {
                         persistedDrafts[conversationId] = it
                     }
+            } catch (e: DraftChangedException) {
+                return@withLock conflict(conversationId, expectedRevision)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 DebugLog.e("ChatViewModel", "Failed to read draft for $conversationId", e)
                 return@withLock DraftPersistResult(
@@ -125,31 +103,28 @@ internal class ComposerDraftController(
                     matchesRequested = false,
                 )
             }
+            if (current.attachmentsUnreadable && (attachments.isNotEmpty() || explicitlyRemovedAttachments.isNotEmpty())) {
+                return@withLock DraftPersistResult(current.revision, succeeded = false, matchesRequested = false)
+            }
             if (current.revision != expectedRevision) {
                 reclaimAttachments(explicitlyRemovedAttachments)
-                return@withLock DraftPersistResult(
-                    revision = current.revision,
-                    succeeded = true,
-                    matchesRequested = current.text == text && current.attachments == attachments,
-                )
-            }
-
-            if (current.text == text && current.attachments == attachments) {
-                reclaimAttachments(explicitlyRemovedAttachments)
-                return@withLock DraftPersistResult(
-                    revision = current.revision,
-                    succeeded = true,
-                    matchesRequested = true,
-                )
+                return@withLock DraftPersistResult(current.revision, succeeded = true, matchesRequested = false)
             }
 
             try {
-                val json = if (attachments.isEmpty()) null else Json.encodeToString(attachments)
-                persistence.updateDraft(conversationId, text, json)
-                val next = PersistedComposerDraft(
-                    text = text,
+                if (current.text == text && current.attachments == attachments) {
+                    // Even a no-op acknowledges a durable write to the UI. Check the exact raw
+                    // projection, including attachments that could not be decoded.
+                    if (!persistence.isCurrent(conversationId, current.raw)) throw DraftChangedException()
+                    reclaimAttachments(explicitlyRemovedAttachments)
+                    return@withLock DraftPersistResult(current.revision, succeeded = true, matchesRequested = true)
+                }
+                val raw = current.project(text, attachments)
+                persistence.updateDraft(conversationId, raw.text, raw.attachmentsJson, current.raw)
+                val next = current.copy(
+                    raw = raw,
                     attachments = attachments,
-                    revision = current.revision + 1L,
+                    revision = revisions.incrementAndGet(),
                 )
                 persistedDrafts[conversationId] = next
                 // updateDraft already enqueues paths removed from durable ownership.
@@ -159,6 +134,10 @@ internal class ComposerDraftController(
                     succeeded = true,
                     matchesRequested = true,
                 )
+            } catch (e: DraftChangedException) {
+                conflict(conversationId, current.revision)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 DebugLog.e("ChatViewModel", "Failed to persist draft for $conversationId", e)
                 DraftPersistResult(
@@ -168,6 +147,11 @@ internal class ComposerDraftController(
                 )
             }
         }
+    }
+
+    private fun conflict(ownerId: String, revision: Long): DraftPersistResult {
+        evictCached(ownerId)
+        return DraftPersistResult(revision, succeeded = false, matchesRequested = false, conflict = true)
     }
 
     /**
@@ -180,12 +164,15 @@ internal class ComposerDraftController(
         acceptedRevision: Long? = null,
         acceptedText: String? = null,
         acceptedAttachmentIds: Set<String>? = null,
-        expectedWorkspace: com.newoether.agora.data.local.NewChatPersistEntity? = null,
+        expectedWorkspace: NewChatPersistEntity? = null,
     ): DraftClearResult =
         withContext(Dispatchers.IO + NonCancellable) {
-            persistenceMutex.withLock {
+            owners.withLock(conversationId) {
                 try {
                     val current = persistedDrafts[conversationId] ?: read(conversationId)
+                    if (current.attachmentsUnreadable) {
+                        return@withLock DraftClearResult(emptyList(), current.revision, false, current.text)
+                    }
                     val preserveNewerText =
                         acceptedRevision != null &&
                             current.revision != acceptedRevision &&
@@ -201,26 +188,27 @@ internal class ComposerDraftController(
                     } else {
                         current.attachments.filterNot { it.localId in acceptedAttachmentIds }
                     }
-                    val attachmentsJson = remainingAttachments
-                        .takeIf(List<*>::isNotEmpty)
-                        ?.let { Json.encodeToString(it) }
-                    if (
-                        remainingText != current.text ||
-                        remainingAttachments != current.attachments
-                    ) {
+                    val raw = current.project(remainingText, remainingAttachments)
+                    if (raw == current.raw) {
+                        // A no-op still advances the revision and publishes a durable projection.
+                        if (!persistence.isCurrent(conversationId, current.raw)) throw DraftChangedException()
+                    } else {
                         if (remainingText.isEmpty() && remainingAttachments.isEmpty()) {
                             persistence.clearAcceptedDraft(
                                 ownerId = conversationId,
                                 reclaimAttachments = reclaimAttachments,
                                 expectedWorkspace = expectedWorkspace,
+                                expected = current.raw,
                             )
                         } else {
-                            persistence.updateDraft(conversationId, remainingText, attachmentsJson)
+                            persistence.updateDraft(conversationId, raw.text, raw.attachmentsJson, current.raw)
                         }
                     }
-                    val revision = current.revision + 1L
+                    val revision = revisions.incrementAndGet()
                     persistedDrafts[conversationId] = PersistedComposerDraft(
-                        text = remainingText,
+                        raw = if (raw != current.raw && remainingText.isEmpty() && remainingAttachments.isEmpty()) {
+                            ConversationWorkspaceDraft("", null)
+                        } else raw,
                         attachments = remainingAttachments,
                         revision = revision,
                     )
@@ -231,6 +219,12 @@ internal class ComposerDraftController(
                         remainingText = remainingText,
                         remainingAttachments = remainingAttachments,
                     )
+                } catch (e: DraftChangedException) {
+                    val revision = persistedDrafts[conversationId]?.revision ?: 0L
+                    evictCached(conversationId)
+                    DraftClearResult(emptyList(), revision, succeeded = false, conflict = true)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     DebugLog.e(
                         "ChatViewModel",
@@ -249,30 +243,41 @@ internal class ComposerDraftController(
             }
         }
 
+    /** A no-op persist can otherwise freeze an old snapshot after an external replacement. */
+    suspend fun isCurrent(owner: String, revision: Long): Boolean = owners.withLock(owner) {
+        val current = persistedDrafts[owner] ?: return@withLock false
+        current.revision == revision && !current.attachmentsUnreadable &&
+            persistence.isCurrent(owner, current.raw)
+    }
+
     /** Loads and revision-tags the stored draft under the same serialization boundary as writes. */
     suspend fun load(conversationId: String): LoadedComposerDraft = withContext(Dispatchers.IO) {
-        persistenceMutex.withLock {
+        owners.withLock(conversationId) {
             val loaded = read(conversationId)
+            currentCoroutineContext().ensureActive()
             persistedDrafts[conversationId] = loaded
             LoadedComposerDraft(
                 text = loaded.text,
                 attachments = loaded.attachments,
                 revision = loaded.revision,
+                attachmentsUnreadable = loaded.attachmentsUnreadable,
             )
         }
     }
 
-    /** Releases this owner's process-local cache without changing durable draft state. */
-    suspend fun evictCached(conversationId: String): Unit = withContext(Dispatchers.IO) {
-        persistenceMutex.withLock {
-            persistedDrafts.remove(conversationId)
-            Unit
-        }
+    /** Called only after the last session retain, command and job have left this owner. */
+    fun evictCached(conversationId: String) {
+        if (persistedDrafts.remove(conversationId) != null) revisions.incrementAndGet()
     }
 
     private suspend fun read(conversationId: String): PersistedComposerDraft {
-        val priorRevision = persistedDrafts[conversationId]?.revision ?: 0L
+        val prior = persistedDrafts[conversationId]
         val draft = persistence.loadDraft(conversationId)
+        val priorRevision = when {
+            prior == null -> revisions.get()
+            prior.raw == draft -> prior.revision
+            else -> revisions.incrementAndGet()
+        }
         val decoded = try {
             decodeAttachments(draft.attachmentsJson)
         } catch (e: CancellationException) {
@@ -283,17 +288,20 @@ internal class ComposerDraftController(
                 "Failed to deserialize draft attachments for $conversationId",
                 e,
             )
-            DecodedAttachments(emptyList(), migrated = false)
+            if (!persistence.isCurrent(conversationId, draft)) throw DraftChangedException()
+            return PersistedComposerDraft(draft, emptyList(), priorRevision, attachmentsUnreadable = true)
         }
         var revision = priorRevision
+        var persisted = draft
         if (decoded.migrated) {
             try {
-                persistence.updateDraft(
-                    ownerId = conversationId,
-                    text = draft.text,
-                    attachmentsJson = Json.encodeToString(decoded.attachments),
-                )
-                revision += 1L
+                val raw = Json.encodeToString(decoded.attachments)
+                currentCoroutineContext().ensureActive()
+                persistence.updateDraft(conversationId, draft.text, raw, draft)
+                persisted = draft.copy(attachmentsJson = raw)
+                revision = revisions.incrementAndGet()
+            } catch (e: DraftChangedException) {
+                throw e
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -306,8 +314,11 @@ internal class ComposerDraftController(
                 )
             }
         }
+        if (draft.attachmentsJson != null && persisted === draft && !persistence.isCurrent(conversationId, draft)) {
+            throw DraftChangedException()
+        }
         return PersistedComposerDraft(
-            text = draft.text,
+            raw = persisted,
             attachments = decoded.attachments,
             revision = revision,
         )
@@ -327,12 +338,16 @@ internal class ComposerDraftController(
         val elements = Json.parseToJsonElement(raw) as? JsonArray
             ?: error("Draft attachments must be a JSON array")
         var migrated = false
+        val ids = mutableSetOf<String>()
         val attachments = elements.map { element ->
+            currentCoroutineContext().ensureActive()
             val attachment = Json.decodeFromJsonElement(
                 SelectedAttachment.serializer(),
                 element,
             )
+            require(attachment.localId.isNotBlank() && ids.add(attachment.localId)) { "Ambiguous draft attachment" }
             val hydrated = hydrateAttachment(attachment)
+            require(hydrated.localId == attachment.localId) { "Hydration changed draft identity" }
             val objectValue = element as? JsonObject
             val normalized = if (
                 objectValue?.containsKey("importState") != false ||
@@ -351,7 +366,9 @@ internal class ComposerDraftController(
     suspend fun reclaimAttachments(attachments: List<SelectedAttachment>) {
         if (attachments.isEmpty()) return
         try {
-            conversations.deleteUnreferencedDraftAttachmentFiles(attachments)
+            releaseAttachments(attachments)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             // The durable reference update already succeeded. A cleanup failure may leak a private
             // file, but must never roll the draft back to a now-invalid attachment.

@@ -14,11 +14,44 @@ class RemoteGenerationProjectionTest {
 
     private val answer = RemoteMessage("answer", "turn", null, "assistant", "Answer", 1)
 
+    @Test fun pagedAndCompleteProjectionsKeepTheSameLiveTailAndNativeTerminalState() {
+        val active = RemoteRuntime("active", "turn", model = "running model", activeTurnHasUserMessage = true)
+        val user = answer.copy(id = "input", role = "user")
+        val cases = listOf(
+            user to MessageStatus.SENDING,
+            answer to MessageStatus.SENDING,
+            answer.copy(activity = RemoteActivity("thought")) to MessageStatus.THINKING,
+            answer.copy(activity = RemoteActivity("tool", "run")) to MessageStatus.TOOL_CALLING,
+            answer.copy(generationStatus = "failed") to MessageStatus.ERROR,
+            answer.copy(generationStatus = "stopped") to MessageStatus.STOPPED,
+            answer.copy(turnId = "older") to MessageStatus.SUCCESS,
+        )
+        for ((message, status) in cases) {
+            val messages = listOf(message)
+            val nodes = bodyPage(messages, null, emptyList()).nodes.map { it.copy(displayPageId = "page") }
+            val page = projectRemoteTopology(nodes, active).map { it.stub }
+            val full = projectRemoteMessages(messages, active)
+            assertEquals(full.map { it.id }, page.map { it.id })
+            assertEquals(status, page.last().status)
+            assertEquals(status, full.last().status)
+            assertEquals(full.last().modelName, page.last().modelName)
+            assertEquals(full.last().parentId, page.last().parentId)
+            assertEquals("page", page.last().displayPageId)
+            assertEquals(if (message.role == "user") 2 else 1, page.size)
+        }
+    }
+
     @Test fun nativeUserAuthoritySurvivesPagingButAnUnacknowledgedUserDoesNotStartTheIndicator() {
         val pending = RemoteRuntime("active", "turn")
         assertFalse(pending.hasVisibleGeneration(listOf(answer)))
         val native = pending.copy(activeTurnHasUserMessage = true)
         assertTrue(native.hasVisibleGeneration(listOf(answer)))
+        assertTrue(projectRemoteMessages(emptyList(), native).isEmpty())
+        assertTrue(projectRemoteTopology(emptyList(), native).isEmpty())
+        val previous = answer.copy(turnId = "old")
+        assertEquals("answer", projectRemoteMessages(listOf(previous), native).single().id)
+        val user = answer.copy(id = "input", role = "user")
+        assertEquals("input", projectRemoteMessages(listOf(previous, user), native).last().parentId)
         assertEquals(MessageStatus.SENDING, projectRemoteMessages(listOf(answer), native).single().status)
         assertFalse(native.copy(status = "idle").hasVisibleGeneration(listOf(answer)))
         assertTrue(pending.hasVisibleGeneration(listOf(answer.copy(role = "user"))))

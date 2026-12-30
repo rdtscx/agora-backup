@@ -1,11 +1,7 @@
 package com.newoether.agora.viewmodel
 
 import com.newoether.agora.api.HttpClient
-import com.newoether.agora.data.LocalChatModelConfig
 import com.newoether.agora.data.repository.SettingsRepository
-import com.newoether.agora.util.Constants
-import io.mockk.coEvery
-import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -69,48 +65,6 @@ class StartupSettingsSynchronizerTest {
         assertEquals(listOf("first", "second"), applied.map { it?.host })
     }
 
-    @Test
-    fun localCatalogPublishesIdsAndPreservesExistingAliases() = runTest {
-        val settings = mockk<SettingsRepository>()
-        val models = MutableStateFlow(listOf(localModel("one", "First")))
-        every { settings.localChatModels } returns models
-        coEvery { settings.saveAvailableModels(any(), any()) } returns Unit
-        coEvery { settings.synchronizeLocalModelAliases(any()) } returns Unit
-        LocalModelCatalogSynchronizer(settings, backgroundScope).start()
-        runCurrent()
-
-        coVerify(exactly = 1) {
-            settings.saveAvailableModels(Constants.PROVIDER_LOCAL, listOf("Local:one"))
-        }
-        coVerify(exactly = 1) {
-            settings.synchronizeLocalModelAliases(mapOf("Local:one" to "First"))
-        }
-    }
-
-    @Test
-    fun aliasOnlyChangeDoesNotRewriteUnchangedModelIds() = runTest {
-        val settings = mockk<SettingsRepository>()
-        val models = MutableStateFlow(listOf(localModel("one", "First")))
-        every { settings.localChatModels } returns models
-        coEvery { settings.saveAvailableModels(any(), any()) } returns Unit
-        coEvery { settings.synchronizeLocalModelAliases(any()) } returns Unit
-        LocalModelCatalogSynchronizer(settings, backgroundScope).start()
-        runCurrent()
-
-        models.value = listOf(localModel("one", "Renamed"))
-        runCurrent()
-
-        coVerify(exactly = 1) {
-            settings.saveAvailableModels(Constants.PROVIDER_LOCAL, listOf("Local:one"))
-        }
-        coVerify(exactly = 1) {
-            settings.synchronizeLocalModelAliases(mapOf("Local:one" to "First"))
-        }
-        coVerify(exactly = 1) {
-            settings.synchronizeLocalModelAliases(mapOf("Local:one" to "Renamed"))
-        }
-    }
-
     private class ProxyFixture(
         enabled: Boolean,
         type: String = "http",
@@ -130,20 +84,13 @@ class StartupSettingsSynchronizerTest {
         val bypass = MutableStateFlow(bypass)
 
         init {
-            every { settings.proxyEnabled } returns this.enabled
-            every { settings.proxyType } returns this.type
-            every { settings.proxyHost } returns this.host
-            every { settings.proxyPort } returns this.port
-            every { settings.proxyUsername } returns this.username
-            every { settings.proxyPassword } returns this.password
-            every { settings.proxyBypass } returns this.bypass
+            every { settings.proxy.proxyEnabled.state } returns this.enabled
+            every { settings.proxy.proxyType.state } returns this.type
+            every { settings.proxy.proxyHost.state } returns this.host
+            every { settings.proxy.proxyPort.state } returns this.port
+            every { settings.proxy.proxyUsername.state } returns this.username
+            every { settings.proxy.proxyPassword.state } returns this.password
+            every { settings.proxy.proxyBypass.state } returns this.bypass
         }
-    }
-
-    private companion object {
-        fun localModel(modelId: String, alias: String) = LocalChatModelConfig(
-            modelId = modelId,
-            alias = alias,
-        )
     }
 }

@@ -12,9 +12,9 @@ import com.newoether.agora.data.local.invalidateSemanticModel
 import com.newoether.agora.data.local.semanticModelSnapshot
 import com.newoether.agora.data.local.TaskEntity
 import com.newoether.agora.data.repository.ConversationSettingsTransferCoordinator
+import com.newoether.agora.service.MaintenanceDebtWorker
 import com.newoether.agora.util.DebugLog
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -123,23 +123,27 @@ class DataImporter(
         chatDao = chatDao,
         importJson = importJson,
         mediaRestorer = conversationMediaRestorer,
+        scheduleMaintenance = { MaintenanceDebtWorker.schedule(context) },
     )
 
-    private suspend fun reconcileImportedEmbeddingModels(
-        previousModels: List<EmbeddingModelConfig>,
-    ) {
-        val previousById = previousModels.associateBy(EmbeddingModelConfig::id)
-        val importedModelIds = settingsManager.embeddingModels.first().map(EmbeddingModelConfig::id)
-        val affectedModelIds = buildSet {
-            addAll(previousById.keys)
-            addAll(importedModelIds)
+    private suspend fun reconcileImportedEmbeddingModels(change: EmbeddingChange) {
+        val previousById = change.before.models.associateBy(EmbeddingModelConfig::id)
+        val importedById = change.after.models.associateBy(EmbeddingModelConfig::id)
+        val affectedModelIds = (previousById.keys + importedById.keys).filter { id ->
+            val previous = previousById[id]
+            val imported = importedById[id]
+            previous == null || imported == null || embeddingModelSemanticsChanged(previous, imported)
         }
         val updatedAt = System.currentTimeMillis()
         var invalidated = false
         affectedModelIds.forEach { modelId ->
             EmbeddingCacheLocks.forModel(modelId).withLock {
-                val current = settingsManager.embeddingModels.first()
+                val current = settingsManager.search.embeddingModels.first()
                     .firstOrNull { it.id == modelId }
+                // A later edit owns reconciliation of its own model generation.
+                val expected = importedById[modelId]
+                if (current == null && expected != null || current != null &&
+                    (expected == null || embeddingModelSemanticsChanged(expected, current))) return@withLock
                 val previous = previousById[modelId]
                 when {
                     current == null -> {
@@ -153,7 +157,7 @@ class DataImporter(
                 }
             }
         }
-        if (invalidated) com.newoether.agora.service.MaintenanceDebtWorker.schedule()
+        if (invalidated) MaintenanceDebtWorker.schedule(context)
     }
 
     @Serializable
@@ -172,13 +176,14 @@ class DataImporter(
         val memoryCount: Int = 0,
         val systemPromptCount: Int = 0,
         val settingsPresent: Boolean = false,
-        val apiKeysPresent: Boolean = false
+        val apiKeysPresent: Boolean = false,
+        val homeBytes: Long? = null,
     ) {
         val hasConversationGraph: Boolean
             get() = conversationCount > 0 || taskCount > 0
         val hasImportableData: Boolean
             get() = hasConversationGraph || memoryCount > 0 || systemPromptCount > 0 ||
-                settingsPresent || apiKeysPresent
+                settingsPresent || apiKeysPresent || homeBytes != null
         val isSupportedVersion: Boolean
             get() = NativeBackupFormat.isSupported(manifest.version)
     }
@@ -191,17 +196,9 @@ class DataImporter(
         val systemPromptsImported: Int = 0,
         val settingsImported: Boolean = false,
         val apiKeysImported: Boolean = false,
+        val restoredHome: String? = null,
         val errors: List<String> = emptyList()
     )
-
-    private data class PromptImportResult(
-        val importedCount: Int = 0,
-        val idMap: Map<String, String> = emptyMap(),
-        val availableIds: Set<String> = emptySet(),
-    ) {
-        fun resolve(id: String?): String? =
-            id?.let { original -> idMap[original] ?: original.takeIf(availableIds::contains) }
-    }
 
     /**
      * Reads what the import dialog shows without decompressing conversation content. A v5 archive
@@ -215,15 +212,27 @@ class DataImporter(
                 ?: ImportPreview(ImportManifest(version = 0))
         }
     }
+    private fun readManifest(archive: NativeBackupArchive): ImportManifest? {
+        val raw = archive[NativeBackupFormat.MANIFEST_ENTRY]?.decodeToString() ?: return null
+        return try {
+            importJson.decodeFromString<ImportManifest>(raw)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    private fun manifestIssue(manifest: ImportManifest?): ImportResult? {
+        if (manifest == null) return ImportResult(errors = listOf("${NativeBackupFormat.MANIFEST_ENTRY} is missing or invalid"))
+        if (NativeBackupFormat.isSupported(manifest.version)) return null
+        return ImportResult(errors = listOf(
+            "Unsupported backup version ${manifest.version}; this app supports " +
+                "${NativeBackupFormat.MIN_SUPPORTED_VERSION}–${NativeBackupFormat.CURRENT_VERSION}",
+        ))
+    }
+
     internal fun preview(archive: NativeBackupArchive): ImportPreview {
         val empty = ImportPreview(ImportManifest(version = 0))
-        val manifestJson = archive[NativeBackupFormat.MANIFEST_ENTRY]
-            ?.decodeToString() ?: return empty
-        val manifest = try {
-            importJson.decodeFromString<ImportManifest>(manifestJson)
-        } catch (_: Exception) {
-            return empty
-        }
+        val manifest = readManifest(archive) ?: return empty
 
         var conversationCount = 0
         var taskCount = 0
@@ -264,79 +273,23 @@ class DataImporter(
             memoryCount = memoryCount,
             systemPromptCount = systemPromptCount,
             settingsPresent = settingsPresent,
-            apiKeysPresent = apiKeysPresent
+            apiKeysPresent = apiKeysPresent,
+            homeBytes = if (manifest.version >= 7 && "sandbox_home" in manifest.categories) {
+                archive.size(NativeBackupFormat.HOME_ENTRY).also { require(it >= 1024L) { "Missing sandbox home" } }
+            } else null,
         )
     }
 
-    /** The prompt list to save and the id resolution it implies; nothing is written here. */
-    private class PromptPlan(val prompts: List<SystemPromptEntry>, val result: PromptImportResult)
-    private suspend fun planSystemPrompts(
-        archive: NativeBackupArchive,
-        strategy: ImportStrategy,
-    ): PromptPlan {
-        val bytes = archive[NativeBackupFormat.SYSTEM_PROMPTS_ENTRY]
-            ?: error("${NativeBackupFormat.SYSTEM_PROMPTS_ENTRY} is missing")
-        val imported = importJson.decodeFromString<List<SystemPromptEntry>>(bytes.decodeToString())
-        if (strategy == ImportStrategy.REPLACE) {
-            return PromptPlan(
-                prompts = imported,
-                result = PromptImportResult(
-                    importedCount = imported.size,
-                    idMap = imported.associate { it.id to it.id },
-                    availableIds = imported.mapTo(mutableSetOf()) { it.id },
-                ),
-            )
-        }
-
-        val merged = settingsManager.systemPrompts.first().toMutableList()
-        val usedTitles = merged.mapTo(mutableSetOf()) { it.title }
-        val idMap = mutableMapOf<String, String>()
-        for (prompt in imported) {
-            val sameId = merged.firstOrNull { it.id == prompt.id }
-            if (sameId == prompt) {
-                idMap[prompt.id] = sameId.id
-                continue
-            }
-
-            val targetId = if (sameId == null) prompt.id else UUID.randomUUID().toString()
-            var targetTitle = prompt.title
-            if (targetTitle in usedTitles) {
-                val base = "${prompt.title} (imported)"
-                targetTitle = base
-                var suffix = 2
-                while (targetTitle in usedTitles) {
-                    targetTitle = "$base $suffix"
-                    suffix++
-                }
-            }
-            val restored = prompt.copy(id = targetId, title = targetTitle)
-            merged += restored
-            usedTitles += targetTitle
-            idMap[prompt.id] = targetId
-        }
-        return PromptPlan(
-            prompts = merged,
-            result = PromptImportResult(
-                importedCount = imported.size,
-                idMap = idMap,
-                availableIds = merged.mapTo(mutableSetOf()) { it.id },
-            ),
-        )
-    }
     /** Conversation inputs copied and verified ahead of the first write. */
     private class StagedConversationGraph(
         val graphSource: NativeConversationGraphSource,
         val media: NativeConversationMediaRestorer.RestoredMedia,
         val headers: NativeConversationGraphImporter.ConversationGraphHeaders,
     ) : java.io.Closeable {
-        fun discardMedia() {
-            media.createdFiles.forEach { runCatching { it.delete() } }
+        override fun close() {
+            media.discard()
+            graphSource.close()
         }
-        fun discard() {
-            discardMedia()
-            close()
-        }
-        override fun close() = graphSource.close()
     }
     /**
      * Copies conversation media with CRC checks, builds the graph source (v5 items are verified as
@@ -377,7 +330,7 @@ class DataImporter(
             return StagedConversationGraph(source, restored, headers)
         } catch (error: Throwable) {
             runCatching { graphSource?.close() }
-            media?.createdFiles?.forEach { runCatching { it.delete() } }
+            media?.discard()
             throw error
         }
     }
@@ -437,23 +390,9 @@ class DataImporter(
             val archive = NativeBackupArchive.open(context, uri)
                 ?: return@withContext ImportResult(errors = listOf("Could not open backup archive"))
             archive.use { opened ->
-                val manifest = opened[NativeBackupFormat.MANIFEST_ENTRY]
-                    ?.decodeToString()
-                    ?.let { raw ->
-                        runCatching { importJson.decodeFromString<ImportManifest>(raw) }.getOrNull()
-                    }
-                    ?: return@withContext ImportResult(
-                        errors = listOf("${NativeBackupFormat.MANIFEST_ENTRY} is missing or invalid"),
-                    )
-                if (!NativeBackupFormat.isSupported(manifest.version)) {
-                    return@withContext ImportResult(
-                        errors = listOf(
-                            "Unsupported backup version ${manifest.version}; this app supports " +
-                                "${NativeBackupFormat.MIN_SUPPORTED_VERSION}–" +
-                                "${NativeBackupFormat.CURRENT_VERSION}",
-                        ),
-                    )
-                }
+                val header = readManifest(opened)
+                manifestIssue(header)?.let { return@withContext it }
+                val manifest = checkNotNull(header)
 
                 val errors = mutableListOf<String>()
                 var conversationsImported = 0
@@ -490,7 +429,13 @@ class DataImporter(
                         keysDecision != null &&
                         keysDecision != ImportStrategy.SKIP
 
+                val homeSelected = DataExporter.ExportCategory.SANDBOX_HOME in activeCategories
+                if (homeSelected) {
+                    require(manifest.version >= 7 && "sandbox_home" in manifest.categories) { "Invalid sandbox backup" }
+                }
+                var restoredHome: String? = null
                 opened.preflightImportResources(
+                    homeSelected = homeSelected,
                     conversationsSelected = convDecision != null &&
                         convDecision != ImportStrategy.SKIP,
                     settingsSelected = settingsDecision != null &&
@@ -506,7 +451,13 @@ class DataImporter(
                 // conversation graph has been staged.
                 val promptPlan = if (promptsSelected) {
                     try {
-                        planSystemPrompts(opened, promptsDecision)
+                        val bytes = opened[NativeBackupFormat.SYSTEM_PROMPTS_ENTRY]
+                            ?: error("${NativeBackupFormat.SYSTEM_PROMPTS_ENTRY} is missing")
+                        planSystemPrompts(
+                            settingsManager.systemPromptStore.stageImport(),
+                            importJson.decodeFromString<List<SystemPromptEntry>>(bytes.decodeToString()),
+                            replace = promptsDecision == ImportStrategy.REPLACE,
+                        )
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
@@ -517,7 +468,7 @@ class DataImporter(
                     null
                 }
                 val promptImport = promptPlan?.result ?: PromptImportResult(
-                    availableIds = settingsManager.systemPrompts.first()
+                    availableIds = settingsManager.systemPromptStore.systemPrompts.first()
                         .mapTo(mutableSetOf()) { it.id },
                 )
                 // Every conversation input is staged before the first write, so a damaged archive
@@ -541,62 +492,62 @@ class DataImporter(
                 } else {
                     null
                 }
-                if (promptPlan != null) {
-                    try {
-                        retireLibraryGrants(context, 1..1)
-                        settingsManager.saveSystemPrompts(promptPlan.prompts)
-                        systemPromptsImported = promptPlan.result.importedCount
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                        staged?.discard()
-                        throw cancelled
-                    } catch (error: Exception) {
-                        // Staged conversations may reference the remapped prompt ids, so they cannot
-                        // be written without the prompts.
-                        staged?.discard()
-                        return@withContext ImportResult(
-                            errors = errors + "System prompts: ${error.localizedMessage ?: "Unknown error"}",
-                        )
+                staged.use {
+                    if (homeSelected) {
+                        restoredHome = SandboxHomeArchive.restore(opened, context.filesDir)
+                        step()
                     }
-                }
-                if (promptsSelected) step()
-                if (staged != null) {
-                    var graphCommitted = false
-                    try {
-                        val semanticSnapshot = semanticModelSnapshot(
-                            activeModelId = settingsManager.activeEmbeddingModelId.first(),
-                            configuredModelIds = settingsManager.embeddingModels.first().map { it.id },
-                        )
-                        val settingsTransferId = conversationGraphImporter.importConversationGraph(
-                            graphSource = staged.graphSource,
-                            strategy = checkNotNull(convDecision),
-                            headers = staged.headers,
-                            restoredMedia = staged.media,
-                            archiveVersion = manifest.version,
-                            semanticSnapshot = semanticSnapshot,
-                            onProgress = { fraction -> report(CONVERSATION_WRITE_UNITS * fraction) },
-                        )
-                        graphCommitted = true
-                        conversationsImported = staged.headers.conversations.size
-                        tasksImported = staged.headers.tasks.size
-                        loopsImported = staged.headers.loops.size
+                    if (promptPlan != null) {
                         try {
-                            conversationSettingsTransfers.completeImport(settingsTransferId)
+                            retireLibraryGrants(context, 1..1)
+                            settingsManager.systemPromptStore.commitImport(promptPlan.base, promptPlan.prompts)
+                            systemPromptsImported = promptPlan.result.importedCount
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
                         } catch (error: Exception) {
-                            errors += "Conversation settings: " +
-                                (error.localizedMessage ?: "Deferred until next startup")
+                            // Staged conversations may reference the remapped prompt ids, so they cannot
+                            // be written without the prompts.
+                            return@withContext ImportResult(
+                                restoredHome = restoredHome,
+                                errors = errors + "System prompts: ${error.localizedMessage ?: "Unknown error"}",
+                            )
                         }
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                        if (!graphCommitted) staged.discardMedia()
-                        throw cancelled
-                    } catch (error: Exception) {
-                        if (!graphCommitted) staged.discardMedia()
-                        errors += "Conversations: ${error.localizedMessage ?: "Unknown error"}"
-                    } finally {
-                        staged.close()
                     }
-                    step(CONVERSATION_WRITE_UNITS)
+                    if (promptsSelected) step()
+                    if (staged != null) {
+                        try {
+                            val embeddings = settingsManager.search.embeddingCatalog.first()
+                            val semanticSnapshot = semanticModelSnapshot(
+                                activeModelId = embeddings.activeId,
+                                configuredModelIds = embeddings.models.map { it.id },
+                            )
+                            val settingsTransferId = conversationGraphImporter.importConversationGraph(
+                                graphSource = staged.graphSource,
+                                strategy = checkNotNull(convDecision),
+                                headers = staged.headers,
+                                restoredMedia = staged.media,
+                                archiveVersion = manifest.version,
+                                semanticSnapshot = semanticSnapshot,
+                                onProgress = { fraction -> report(CONVERSATION_WRITE_UNITS * fraction) },
+                            )
+                            conversationsImported = staged.headers.conversations.size
+                            tasksImported = staged.headers.tasks.size
+                            loopsImported = staged.headers.loops.size
+                            try {
+                                conversationSettingsTransfers.completeImport(settingsTransferId)
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                errors += "Conversation settings: " +
+                                    (error.localizedMessage ?: "Deferred until next startup")
+                            }
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            errors += "Conversations: ${error.localizedMessage ?: "Unknown error"}"
+                        }
+                        step(CONVERSATION_WRITE_UNITS)
+                    }
                 }
                 if (memDecision != null && memDecision != ImportStrategy.SKIP) {
                     try {
@@ -678,14 +629,25 @@ class DataImporter(
                     step()
                 }
 
-                if (settingsDecision != null && settingsDecision != ImportStrategy.SKIP) {
+                val archiveSettings by lazy(LazyThreadSafetyMode.NONE) {
+                    opened[NativeBackupFormat.SETTINGS_ENTRY]?.decodeToString()?.let { Json.parseToJsonElement(it).jsonObject }
+                }
+                val applySettings = settingsDecision != null && settingsDecision != ImportStrategy.SKIP
+                val replaceKeys = keysDecision == ImportStrategy.REPLACE
+                val secrets = if (keysDecision == null || keysDecision == ImportStrategy.SKIP) null else try {
+                    val raw = opened[NativeBackupFormat.SECRETS_ENTRY] ?: error("Missing secrets")
+                    importJson.decodeFromString<NativeBackupSecrets>(raw.decodeToString())
+                } catch (error: Exception) {
+                    if (error is kotlinx.coroutines.CancellationException) throw error
+                    errors += "API keys: missing or invalid credential records"
+                    step()
+                    null
+                }
+                if (applySettings) {
                     var restoredFont: RestoredCustomFont? = null
                     var fontApplied = false
-                    val previousEmbeddingModels = settingsManager.embeddingModels.first()
                     try {
-                        val settingsObject = opened[NativeBackupFormat.SETTINGS_ENTRY]
-                            ?.decodeToString()
-                            ?.let { Json.parseToJsonElement(it).jsonObject }
+                        val settingsObject = archiveSettings
                             ?: error("${NativeBackupFormat.SETTINGS_ENTRY} is missing")
                         restoredFont = try {
                             restoreCustomFont(opened, manifest.version)
@@ -700,6 +662,16 @@ class DataImporter(
                             replace = settingsDecision == ImportStrategy.REPLACE,
                             allowLegacySecrets = allowLegacySecrets,
                             restoredCustomFont = restoredFont,
+                            providerKeys = secrets?.let { ProviderKeyImport(it, replaceKeys) },
+                            toolKeys = secrets?.let { ToolKeyImport(it, replaceKeys) },
+                            embeddingKeys = secrets?.let { EmbeddingKeys(it.embeddingApiKeys, replaceKeys) },
+                            speechKeys = secrets?.let { SpeechBackupKeys(it, replaceKeys) },
+                            onEmbeddingChange = { change ->
+                                runCatching { reconcileImportedEmbeddingModels(change) }.exceptionOrNull()?.let { error ->
+                                    errors += "Settings index: " +
+                                        (error.localizedMessage ?: "Could not refresh embeddings")
+                                }
+                            },
                             resolveSystemPromptId = promptImport::resolve,
                         )
                         warnings.forEach { errors += "Settings: $it" }
@@ -707,8 +679,8 @@ class DataImporter(
 
                         if (manifest.version < 4) {
                             if (restoredFont != null) {
-                                settingsManager.saveCustomFontPath(restoredFont.path)
-                                settingsManager.saveCustomFontName(restoredFont.displayName)
+                                settingsManager.appearance.saveCustomFontPath(restoredFont.path)
+                                settingsManager.appearance.saveCustomFontName(restoredFont.displayName)
                                 fontApplied = true
                             }
                             opened[NativeBackupFormat.LEGACY_EXTRA_SETTINGS_ENTRY]
@@ -725,48 +697,39 @@ class DataImporter(
                                     )
                                 }
                             if (
-                                settingsManager.fontPreference.first() == "custom" &&
-                                settingsManager.customFontPath.first()
+                                settingsManager.appearance.fontPreference.first() == "custom" &&
+                                settingsManager.appearance.customFontPath.first()
                                     .takeIf(String::isNotBlank)
                                     ?.let(::File)
                                     ?.isFile != true
                             ) {
-                                settingsManager.saveFontPreference("app_default")
-                                settingsManager.saveCustomFontPath("")
-                                settingsManager.saveCustomFontName("")
+                                settingsManager.appearance.saveFontPreference("app_default")
+                                settingsManager.appearance.saveCustomFontPath("")
+                                settingsManager.appearance.saveCustomFontName("")
                             }
                         }
                         settingsImported = true
                     } catch (error: Exception) {
                         if (!fontApplied) restoredFont?.path?.let(::File)?.delete()
+                        if (error is kotlinx.coroutines.CancellationException) throw error
                         errors += "Settings: ${error.localizedMessage ?: "Unknown error"}"
-                    } finally {
-                        withContext(NonCancellable) {
-                            runCatching {
-                                reconcileImportedEmbeddingModels(previousEmbeddingModels)
-                            }.exceptionOrNull()?.let { error ->
-                                errors += "Settings index: " +
-                                    (error.localizedMessage ?: "Could not refresh embeddings")
-                            }
-                        }
                     }
                     step()
                 }
 
-                if (keysDecision != null && keysDecision != ImportStrategy.SKIP) {
+                if (secrets != null) {
                     try {
-                        val data = opened[NativeBackupFormat.SECRETS_ENTRY]
-                            ?.decodeToString()
-                            ?.let { importJson.decodeFromString<NativeBackupSecrets>(it) }
-                            ?: error("${NativeBackupFormat.SECRETS_ENTRY} is missing")
                         NativeBackupSecretsPolicy.restore(
-                            data = data,
+                            data = secrets,
                             sm = settingsManager,
-                            replace = keysDecision == ImportStrategy.REPLACE,
+                            replace = replaceKeys,
+                            bindingsHandledBySettings = applySettings,
+                            archiveSettings = if (applySettings) null else archiveSettings,
                         ).forEach { errors += "API keys: $it" }
                         apiKeysImported = true
                     } catch (error: Exception) {
-                        errors += "API keys: ${error.localizedMessage ?: "Unknown error"}"
+                        if (error is kotlinx.coroutines.CancellationException) throw error
+                        errors += "API keys: could not restore credential records"
                     }
                     step()
                 }
@@ -780,6 +743,7 @@ class DataImporter(
                     systemPromptsImported = systemPromptsImported,
                     settingsImported = settingsImported,
                     apiKeysImported = apiKeysImported,
+                    restoredHome = restoredHome,
                     errors = errors,
                 )
             }

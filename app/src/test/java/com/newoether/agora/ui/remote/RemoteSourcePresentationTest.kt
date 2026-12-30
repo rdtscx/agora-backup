@@ -1,14 +1,21 @@
 package com.newoether.agora.ui.remote
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -35,6 +42,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = android.app.Application::class, qualifiers = "en-w400dp-h700dp-mdpi")
@@ -43,13 +51,56 @@ class RemoteSourcePresentationTest {
     private val desktop = RemoteAdapter("codex-desktop", "codex", "desktop", "connected")
     private val claude = RemoteAdapter("claude-code", "claude", "cli", "disconnected")
 
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun desktopCompactUsesTheMainChatThreeDotsAndOpensTheSameMenu() {
+        lateinit var host: View
+        var state by mutableStateOf(ContextCompactPillPresentation.IN_PROGRESS)
+        var main by mutableStateOf(true)
+        var opens = 0
+        compose.setContent {
+            host = LocalView.current
+            MaterialTheme {
+                key(main, state) {
+                    ContextCompactPill(state, showDetails = true, actionsEnabled = main, onClick = { opens++ })
+                }
+            }
+        }
+        val more = compose.onNodeWithContentDescription("More")
+        // Draw both variants at the exact same origin. Changing the screen
+        // position can change antialiasing by one color level at a glyph edge.
+        fun capture(isMain: Boolean, presentation: ContextCompactPillPresentation): IntArray {
+            compose.runOnIdle { main = isMain; state = presentation }
+            val center = more.fetchSemanticsNode().boundsInRoot.center
+            return compose.runOnIdle {
+                val frame = Bitmap.createBitmap(host.width, host.height, Bitmap.Config.ARGB_8888)
+                host.draw(Canvas(frame))
+                IntArray(18 * 18).also {
+                    frame.getPixels(it, 0, 18, center.x.toInt() - 9, center.y.toInt() - 9, 18, 18)
+                    frame.recycle()
+                }
+            }
+        }
+        for (presentation in ContextCompactPillPresentation.entries) {
+            val expected = capture(true, presentation)
+            assertTrue("Missing reference glyph", expected.toSet().size > 1)
+            assertArrayEquals(presentation.name, expected, capture(false, presentation))
+        }
+        more.performClick()
+        compose.onNodeWithText("Delete").assertIsNotEnabled()
+        assertEquals(0, opens)
+        compose.runOnIdle { main = true }
+        more.performClick()
+        compose.onNodeWithText("Delete").assertIsEnabled()
+    }
+
     @Test fun interruptedRemoteCompactCrossfadesInOnePillAndLeavesLocalStoppedAlone() {
         var presentation by mutableStateOf(ContextCompactPillPresentation.IN_PROGRESS)
         var main by mutableStateOf(false)
         compose.setContent {
             MaterialTheme {
                 Box(Modifier.testTag("compact-bounds")) {
-                    ContextCompactPill(presentation, showMenu = main, actionsEnabled = main)
+                    ContextCompactPill(presentation, showDetails = main, actionsEnabled = main)
                 }
             }
         }
@@ -85,7 +136,7 @@ class RemoteSourcePresentationTest {
         compose.setContent {
             MaterialTheme {
                 Box(Modifier.testTag("compact-bounds")) {
-                    ContextCompactPill(ContextCompactPillPresentation.IN_PROGRESS, showMenu = main, actionsEnabled = main)
+                    ContextCompactPill(ContextCompactPillPresentation.IN_PROGRESS, showDetails = main, actionsEnabled = main)
                 }
             }
         }

@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,15 +37,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import com.newoether.agora.AgoraApplication
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import com.newoether.agora.ui.common.LocalSnackbarMessage
+import com.newoether.agora.auth.OAuthAccount
 import com.newoether.agora.R
+import com.newoether.agora.api.LlmProvider
 import com.newoether.agora.data.ApiKeyEntry
 import com.newoether.agora.data.BUILT_IN_REMOTE_PROVIDERS
 import com.newoether.agora.data.CustomEndpointProtocol
@@ -55,7 +55,9 @@ import com.newoether.agora.data.anthropicCacheTtlForProvider
 import com.newoether.agora.data.isAnthropicProtocolProvider
 import com.newoether.agora.data.isPromptCacheSettingEnabledForProvider
 import com.newoether.agora.data.newProviderEditorDraft
+import com.newoether.agora.data.repository.ProviderSettings
 import com.newoether.agora.data.supportsPromptCacheSetting
+import com.newoether.agora.ui.common.LocalSnackbarMessage
 import com.newoether.agora.ui.components.AgoraDropdownMenu
 import com.newoether.agora.ui.components.AgoraDropdownMenuItem
 import com.newoether.agora.ui.components.CustomEndpointProtocolSelector
@@ -66,7 +68,8 @@ import com.newoether.agora.ui.components.rememberUnsavedChangesBack
 import com.newoether.agora.ui.components.secretVisualTransformation
 import com.newoether.agora.util.Constants
 import com.newoether.agora.util.noOpBringIntoView
-import com.newoether.agora.viewmodel.ChatViewModel
+import com.newoether.agora.viewmodel.CustomModelConfigurationController
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 private val CACHE_TTLS = listOf("5m", "1h")
@@ -88,19 +91,27 @@ private val CACHE_TTLS = listOf("5m", "1h")
 @Composable
 internal fun ProviderRemoteEditor(
     providerName: String,
-    viewModel: ChatViewModel,
+    providers: ProviderSettings,
+    customModelConfiguration: CustomModelConfigurationController,
+    getProviderInstanceOrNull: (String) -> LlmProvider?,
+    documentation: StateFlow<Boolean>,
+    oauthAccount: OAuthAccount?,
+    onSignInChange: (Boolean) -> Unit,
+    onCancelAccount: () -> Unit,
     onBack: () -> Unit,
     onSaved: () -> Unit = onBack,
     creating: Boolean = false,
 ) {
-    val apiKeys by viewModel.settings.apiKeys.collectAsState()
-    val activeApiKeyIds by viewModel.settings.activeApiKeyIds.collectAsState()
-    val providerBaseUrls by viewModel.settings.providerBaseUrls.collectAsState()
-    val customProviders by viewModel.settings.customProviders.collectAsState()
-    val openAiResponsesApiEnabled by viewModel.settings.openAiResponsesApiEnabled.collectAsState()
-    val anthropicCacheEnabled by viewModel.settings.anthropicCacheEnabled.collectAsState()
-    val anthropicCacheTtl by viewModel.settings.anthropicCacheTtl.collectAsState()
-    val showDocFab by viewModel.settings.showDocumentationFab.collectAsState()
+    val connections by providers.connections.collectAsState()
+    val credentials = connections.credentials
+    val apiKeys = credentials.keys
+    val activeApiKeyIds = credentials.activeIds
+    val providerBaseUrls = connections.urls
+    val customProviders = connections.custom
+    val openAiResponsesApiEnabled = connections.defaults.responsesApi
+    val anthropicCacheEnabled = connections.defaults.promptCache
+    val anthropicCacheTtl = connections.defaults.cacheTtl
+    val showDocFab by documentation.collectAsState()
 
     val customConfig = customProviders.firstOrNull { it.name == providerName }
     // Identity is fixed when the page opens. A successful rename removes the old name from the
@@ -109,13 +120,7 @@ internal fun ProviderRemoteEditor(
     val isCustomEditor = creating || remember(providerName) { customConfig != null }
     val isBuiltIn = !creating && providerName in BUILT_IN_REMOTE_PROVIDERS
     // Nullable: after deleting a custom Provider this page can recompose once before it pops.
-    val providerInstance = if (creating) null else viewModel.getProviderInstanceOrNull(providerName)
-    // Account Providers sign in through the browser: no URL, Responses switch or API keys.
-    val context = LocalContext.current
-    val container = remember { (context.applicationContext as AgoraApplication).requireContainer() }
-    val oauthAccount = remember(providerName) {
-        if (creating || !isBuiltIn) null else container.oauthAccount(providerName)
-    }
+    val providerInstance = if (creating) null else getProviderInstanceOrNull(providerName)
     val defaultUrl = providerInstance?.defaultBaseUrl.orEmpty()
     val storedUrl = providerBaseUrls[providerName].orEmpty()
 
@@ -136,13 +141,21 @@ internal fun ProviderRemoteEditor(
             ).takeIf { it in CACHE_TTLS } ?: "1h",
             apiKeys = apiKeys.filter { it.provider == providerName },
             activeKeyId = activeApiKeyIds[providerName],
+            providerId = customConfig?.providerId,
         )
     }
+    var originalUrl by remember(providerName) { mutableStateOf(storedUrl) }
     var start by remember(providerName) { mutableStateOf(stored) }
-    var draft by remember(providerName) { mutableStateOf(stored) }
-    // An untouched draft follows external writes (cold load, import); a dirty one is kept.
-    LaunchedEffect(stored) {
-        if (draft == start) {
+    val draftState = remember(providerName) { mutableStateOf(stored) }
+    var draft by draftState
+    var showKeyDialog by remember { mutableStateOf<ApiKeyEntry?>(null) }
+    var showDeleteKeyConfirm by remember { mutableStateOf<ApiKeyEntry?>(null) }
+    // Never rebase an in-flight key edit onto a different provider with the same name.
+    LaunchedEffect(stored, storedUrl) {
+        if (draft == start && showKeyDialog == null && showDeleteKeyConfirm == null &&
+            (start.providerId == null || start.providerId == stored.providerId)
+        ) {
+            originalUrl = storedUrl
             start = stored
             draft = stored
         }
@@ -151,8 +164,6 @@ internal fun ProviderRemoteEditor(
     var nameError by remember { mutableStateOf(false) }
     var urlError by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
-    var showKeyDialog by remember { mutableStateOf<ApiKeyEntry?>(null) }
-    var showDeleteKeyConfirm by remember { mutableStateOf<ApiKeyEntry?>(null) }
 
     val guardedBack = rememberUnsavedChangesBack(
         hasUnsavedChanges = draft != start,
@@ -164,19 +175,18 @@ internal fun ProviderRemoteEditor(
     val saveFailed = stringResource(R.string.provider_save_failed)
     fun save() {
         if (saving) return
+        val expected = start.copy(baseUrl = originalUrl)
         val url = draft.baseUrl.trim()
-            .takeUnless { !creating && isBuiltIn && storedUrl.isBlank() && it == defaultUrl }
+            .takeUnless { !creating && isBuiltIn && originalUrl.isBlank() && it == defaultUrl }
             .orEmpty()
+        val submitted = draft.copy(baseUrl = url)
         saving = true
         scope.launch {
             val result = try {
                 if (creating) {
-                    viewModel.customModelConfiguration.createProviderFromEditor(draft.copy(baseUrl = url))
+                    customModelConfiguration.createProviderFromEditor(submitted)
                 } else {
-                    viewModel.customModelConfiguration.commitProviderEditor(
-                        providerName,
-                        draft.copy(baseUrl = url),
-                    )
+                    customModelConfiguration.commitProviderEditor(expected, submitted)
                 }
             } finally {
                 saving = false
@@ -192,11 +202,6 @@ internal fun ProviderRemoteEditor(
         }
     }
 
-    // Cache and Responses rows follow the draft protocol, not the stored one.
-    val draftCustoms: List<CustomProviderConfig> = customProviders.map { config ->
-        if (config.name == providerName && draft.protocol != null) config.copy(protocol = draft.protocol!!)
-        else config
-    }
 
     CollapsingSettingsScaffold(
         title = when {
@@ -215,20 +220,10 @@ internal fun ProviderRemoteEditor(
     ) {
         SettingsGroupColumn {
             if (isCustomEditor) {
-                SettingsGroup(
-                    title = stringResource(R.string.embedding_general),
-                    items = listOf {
-                        SettingsIconContent(Icons.Rounded.Label) {
-                            McpLabeledField(
-                                label = stringResource(R.string.custom_provider_name_label),
-                                value = draft.name,
-                                onValueChange = { draft = draft.copy(name = it); nameError = false },
-                                isError = nameError,
-                                supportingText = if (nameError) stringResource(R.string.custom_provider_name_error) else null,
-                            )
-                        }
-                    },
-                )
+                ProviderNameGroup(draft.name, nameError) {
+                    draft = draft.copy(name = it)
+                    nameError = false
+                }
             }
             if (oauthAccount != null) {
                 ProviderAccountSettings(
@@ -236,67 +231,22 @@ internal fun ProviderRemoteEditor(
                     onSignIn = {
                         // Signing in is the explicit choice for an account Provider; it joins
                         // the list without waiting for Save, like a key Provider's Save does.
-                        viewModel.settings.addBuiltInProvider(providerName)
-                        container.launchAccountAction(providerName, signIn = true)
+                        providers.addBuiltIn(providerName)
+                        onSignInChange(true)
                     },
-                    onSignOut = { container.launchAccountAction(providerName, signIn = false) },
-                    onCancel = { container.cancelAccountAction(providerName) },
+                    onSignOut = { onSignInChange(false) },
+                    onCancel = onCancelAccount,
                 )
-            } else SettingsGroup(
-                title = stringResource(
-                    if (isCustomEditor) R.string.provider_connection else R.string.provider_base_url,
-                ),
-                items = buildList {
-                    add {
-                        SettingsIconContent(Icons.Rounded.Link) {
-                            McpLabeledField(
-                                label = stringResource(R.string.provider_base_url),
-                                value = draft.baseUrl,
-                                onValueChange = { draft = draft.copy(baseUrl = it); urlError = false },
-                                isError = urlError,
-                                supportingText = if (urlError) stringResource(R.string.custom_provider_url_error) else null,
-                                keyboardType = KeyboardType.Uri,
-                                placeholder = providerInstance?.baseUrlPlaceholder,
-                            )
-                        }
-                    }
-                    draft.protocol?.let { protocol ->
-                        add {
-                            SettingsIconContent(icon = Icons.Rounded.DataObject) {
-                                Text(
-                                    stringResource(R.string.custom_provider_protocol_label),
-                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                Spacer(Modifier.height(10.dp))
-                                CustomEndpointProtocolSelector(
-                                    selected = protocol,
-                                    onSelected = { draft = draft.copy(protocol = it) },
-                                )
-                            }
-                        }
-                    }
-                    val showResponses = draft.protocol == CustomEndpointProtocol.OPENAI ||
-                        (customConfig == null && providerName == Constants.PROVIDER_OPENAI)
-                    if (showResponses) {
-                        add {
-                            SettingsItem(
-                                modifier = Modifier.toggleable(
-                                    value = draft.responsesApiEnabled,
-                                    role = Role.Switch,
-                                    onValueChange = { draft = draft.copy(responsesApiEnabled = it) },
-                                ),
-                                headlineContent = { Text(stringResource(R.string.responses_api)) },
-                                supportingContent = { Text(stringResource(R.string.responses_api_desc)) },
-                                leadingContent = {
-                                    Icon(Icons.Rounded.DataObject, null, tint = MaterialTheme.colorScheme.primary)
-                                },
-                                trailingContent = { Switch(checked = draft.responsesApiEnabled, onCheckedChange = null) },
-                            )
-                        }
-                    }
-                },
-            )
+            } else {
+                ProviderConnectionGroup(
+                    draftState, isCustomEditor, urlError, providerInstance?.baseUrlPlaceholder,
+                    builtInOpenAi = customConfig == null && providerName == Constants.PROVIDER_OPENAI,
+                    onUrl = {
+                        draft = draft.copy(baseUrl = it)
+                        urlError = false
+                    },
+                )
+            }
 
             if (oauthAccount == null) ProviderApiKeysSettings(
                 apiKeys = draft.apiKeys,
@@ -309,86 +259,16 @@ internal fun ProviderRemoteEditor(
                 onDeleteKey = { showDeleteKeyConfirm = it },
             )
 
-            val supportsCache = if (creating) {
-                // The Provider being created has no stored config yet; its draft protocol decides.
-                draft.protocol == CustomEndpointProtocol.OPENAI ||
-                    draft.protocol == CustomEndpointProtocol.ANTHROPIC
-            } else {
-                supportsPromptCacheSetting(providerName, draftCustoms)
-            }
-            if (supportsCache) {
-                // OpenAI-protocol endpoints share the switch (prompt_cache_key) but have no TTL.
-                val ttlSupported = if (creating) {
-                    draft.protocol == CustomEndpointProtocol.ANTHROPIC
-                } else {
-                    isAnthropicProtocolProvider(providerName, draftCustoms)
-                }
-                SettingsGroup(
-                    title = stringResource(R.string.advanced_title),
-                    items = buildList {
-                        add {
-                            SettingsItem(
-                                headlineContent = { Text(stringResource(R.string.provider_cache)) },
-                                supportingContent = { Text(stringResource(R.string.provider_cache_desc)) },
-                                leadingContent = {
-                                    Icon(Icons.Rounded.Cached, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
-                                },
-                                trailingContent = { Switch(checked = draft.cacheEnabled, onCheckedChange = null) },
-                                modifier = Modifier.toggleable(
-                                    value = draft.cacheEnabled,
-                                    role = Role.Switch,
-                                    onValueChange = { draft = draft.copy(cacheEnabled = it) },
-                                ),
-                            )
-                        }
-                        if (draft.cacheEnabled && ttlSupported) {
-                            add { CacheTtlRow(selected = draft.cacheTtl, onSelected = { draft = draft.copy(cacheTtl = it) }) }
-                        }
-                    },
-                )
-            }
+            ProviderCacheGroup(draftState, creating, providerName, customProviders)
         }
         if (showDocFab) Spacer(Modifier.height(80.dp))
     }
 
-    showKeyDialog?.let { entry ->
-        ApiKeyDialog(
-            entry = entry,
-            providerName = (if (creating) draft.name.trim() else providerName)
-                .ifBlank { stringResource(R.string.provider_custom_entry) },
-            isEdit = draft.apiKeys.any { it.id == entry.id },
-            onDismiss = { showKeyDialog = null },
-            onConfirm = { updated ->
-                val exists = draft.apiKeys.any { it.id == updated.id }
-                val keys = if (exists) draft.apiKeys.map { if (it.id == updated.id) updated else it }
-                else draft.apiKeys + updated
-                draft = draft.copy(apiKeys = keys, activeKeyId = draft.activeKeyId ?: updated.id)
-                showKeyDialog = null
-            },
-        )
-    }
-
-    showDeleteKeyConfirm?.let { entry ->
-        AlertDialog(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            onDismissRequest = { showDeleteKeyConfirm = null },
-            title = { Text(stringResource(R.string.provider_delete_key_title), fontWeight = FontWeight.Bold) },
-            text = { Text(stringResource(R.string.provider_delete_key_text, entry.name)) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val keys = draft.apiKeys.filter { it.id != entry.id }
-                        val active = draft.activeKeyId?.takeIf { id -> keys.any { it.id == id } }
-                            ?: keys.firstOrNull()?.id
-                        draft = draft.copy(apiKeys = keys, activeKeyId = active)
-                        showDeleteKeyConfirm = null
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                ) { Text(stringResource(R.string.provider_delete)) }
-            },
-            dismissButton = { TextButton(onClick = { showDeleteKeyConfirm = null }) { Text(stringResource(R.string.cancel)) } },
-        )
-    }
+    ProviderKeyDialogs(
+        draftState, creating, providerName, showKeyDialog, showDeleteKeyConfirm,
+        dismissEdit = { showKeyDialog = null },
+        dismissDelete = { showDeleteKeyConfirm = null },
+    )
 }
 
 /** Built-in removal confirmation used by the Provider list long-press menu. */
@@ -505,4 +385,197 @@ private fun ApiKeyDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
+}
+
+@Composable
+private fun ProviderNameGroup(
+    name: String,
+    nameError: Boolean,
+    onName: (String) -> Unit,
+) {
+    SettingsGroup(
+        title = stringResource(R.string.embedding_general),
+        items = listOf {
+            SettingsIconContent(Icons.Rounded.Label) {
+                McpLabeledField(
+                    label = stringResource(R.string.custom_provider_name_label),
+                    value = name,
+                    onValueChange = onName,
+                    isError = nameError,
+                    supportingText = if (nameError) stringResource(R.string.custom_provider_name_error) else null,
+                )
+            }
+        },
+    )
+}
+
+@Composable
+private fun ProviderConnectionGroup(
+    draftState: MutableState<ProviderEditorDraft>,
+    isCustomEditor: Boolean,
+    urlError: Boolean,
+    urlPlaceholder: String?,
+    builtInOpenAi: Boolean,
+    onUrl: (String) -> Unit,
+) {
+    var draft by draftState
+    SettingsGroup(
+        title = stringResource(
+            if (isCustomEditor) R.string.provider_connection else R.string.provider_base_url,
+        ),
+        items = buildList {
+            add {
+                SettingsIconContent(Icons.Rounded.Link) {
+                    McpLabeledField(
+                        label = stringResource(R.string.provider_base_url),
+                        value = draft.baseUrl,
+                        onValueChange = onUrl,
+                        isError = urlError,
+                        supportingText = if (urlError) stringResource(R.string.custom_provider_url_error) else null,
+                        keyboardType = KeyboardType.Uri,
+                        placeholder = urlPlaceholder,
+                    )
+                }
+            }
+            draft.protocol?.let { protocol ->
+                add {
+                    SettingsIconContent(icon = Icons.Rounded.DataObject) {
+                        Text(
+                            stringResource(R.string.custom_provider_protocol_label),
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        CustomEndpointProtocolSelector(
+                            selected = protocol,
+                            onSelected = { draft = draft.copy(protocol = it) },
+                        )
+                    }
+                }
+            }
+            val showResponses = draft.protocol == CustomEndpointProtocol.OPENAI ||
+                builtInOpenAi
+            if (showResponses) {
+                add {
+                    SettingsItem(
+                        modifier = Modifier.toggleable(
+                            value = draft.responsesApiEnabled,
+                            role = Role.Switch,
+                            onValueChange = { draft = draft.copy(responsesApiEnabled = it) },
+                        ),
+                        headlineContent = { Text(stringResource(R.string.responses_api)) },
+                        supportingContent = { Text(stringResource(R.string.responses_api_desc)) },
+                        leadingContent = {
+                            Icon(Icons.Rounded.DataObject, null, tint = MaterialTheme.colorScheme.primary)
+                        },
+                        trailingContent = { Switch(checked = draft.responsesApiEnabled, onCheckedChange = null) },
+                    )
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun ProviderCacheGroup(
+    draftState: MutableState<ProviderEditorDraft>,
+    creating: Boolean,
+    providerName: String,
+    customProviders: List<CustomProviderConfig>,
+) {
+    var draft by draftState
+    // Cache and Responses rows follow the draft protocol, not the stored one.
+    val draftCustoms: List<CustomProviderConfig> = customProviders.map { config ->
+        if (config.name == providerName && draft.protocol != null) config.copy(protocol = draft.protocol!!)
+        else config
+    }
+    val supportsCache = if (creating) {
+        // The Provider being created has no stored config yet; its draft protocol decides.
+        draft.protocol == CustomEndpointProtocol.OPENAI ||
+            draft.protocol == CustomEndpointProtocol.ANTHROPIC
+    } else {
+        supportsPromptCacheSetting(providerName, draftCustoms)
+    }
+    if (supportsCache) {
+        // OpenAI-protocol endpoints share the switch (prompt_cache_key) but have no TTL.
+        val ttlSupported = if (creating) {
+            draft.protocol == CustomEndpointProtocol.ANTHROPIC
+        } else {
+            isAnthropicProtocolProvider(providerName, draftCustoms)
+        }
+        SettingsGroup(
+            title = stringResource(R.string.advanced_title),
+            items = buildList {
+                add {
+                    SettingsItem(
+                        headlineContent = { Text(stringResource(R.string.provider_cache)) },
+                        supportingContent = { Text(stringResource(R.string.provider_cache_desc)) },
+                        leadingContent = {
+                            Icon(Icons.Rounded.Cached, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
+                        },
+                        trailingContent = { Switch(checked = draft.cacheEnabled, onCheckedChange = null) },
+                        modifier = Modifier.toggleable(
+                            value = draft.cacheEnabled,
+                            role = Role.Switch,
+                            onValueChange = { draft = draft.copy(cacheEnabled = it) },
+                        ),
+                    )
+                }
+                if (draft.cacheEnabled && ttlSupported) {
+                    add { CacheTtlRow(selected = draft.cacheTtl, onSelected = { draft = draft.copy(cacheTtl = it) }) }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ProviderKeyDialogs(
+    draftState: MutableState<ProviderEditorDraft>,
+    creating: Boolean,
+    providerName: String,
+    showKeyDialog: ApiKeyEntry?,
+    showDeleteKeyConfirm: ApiKeyEntry?,
+    dismissEdit: () -> Unit,
+    dismissDelete: () -> Unit,
+) {
+    var draft by draftState
+    showKeyDialog?.let { entry ->
+        ApiKeyDialog(
+            entry = entry,
+            providerName = (if (creating) draft.name.trim() else providerName)
+                .ifBlank { stringResource(R.string.provider_custom_entry) },
+            isEdit = draft.apiKeys.any { it.id == entry.id },
+            onDismiss = { dismissEdit() },
+            onConfirm = { updated ->
+                val exists = draft.apiKeys.any { it.id == updated.id }
+                val keys = if (exists) draft.apiKeys.map { if (it.id == updated.id) updated else it }
+                else draft.apiKeys + updated
+                draft = draft.copy(apiKeys = keys, activeKeyId = draft.activeKeyId ?: updated.id)
+                dismissEdit()
+            },
+        )
+    }
+
+    showDeleteKeyConfirm?.let { entry ->
+        AlertDialog(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            onDismissRequest = { dismissDelete() },
+            title = { Text(stringResource(R.string.provider_delete_key_title), fontWeight = FontWeight.Bold) },
+            text = { Text(stringResource(R.string.provider_delete_key_text, entry.name)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val keys = draft.apiKeys.filter { it.id != entry.id }
+                        val active = draft.activeKeyId?.takeIf { id -> keys.any { it.id == id } }
+                            ?: keys.firstOrNull()?.id
+                        draft = draft.copy(apiKeys = keys, activeKeyId = active)
+                        dismissDelete()
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text(stringResource(R.string.provider_delete)) }
+            },
+            dismissButton = { TextButton(onClick = { dismissDelete() }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
 }

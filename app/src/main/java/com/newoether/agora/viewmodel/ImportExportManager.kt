@@ -31,6 +31,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
+public class RestoreAutomation(
+    val automationExecutionGate: AutomationExecutionGate,
+    val quiesceAutomation: suspend () -> Unit,
+    val resumeAutomationScheduling: () -> Unit,
+)
+
 private data class PlannedImportGraph(
     val runs: List<RunEntity>,
     val messages: List<MessageEntity>,
@@ -125,9 +131,7 @@ class ImportExportManager(
     private val scope: CoroutineScope,
     private val emitSnackbar: suspend (SnackbarEvent) -> Unit,
     private val onDataChanged: suspend () -> Unit,
-    private val automationExecutionGate: AutomationExecutionGate,
-    private val quiesceAutomation: suspend () -> Unit,
-    private val resumeAutomationScheduling: () -> Unit,
+    private val automation: RestoreAutomation,
 ) {
     private val _exportProgress = MutableStateFlow<Float?>(null)
     val exportProgress: StateFlow<Float?> = _exportProgress.asStateFlow()
@@ -344,7 +348,7 @@ class ImportExportManager(
                     _claudeImportProgress.value = 0.8f
                     _claudeImportResult.value = ClaudeChatImporter.ImportResult(chatEntities.size, graph.messages.size)
                 } else {
-                    val existingConvIds = conversations.getAllConversationsList().map { it.id }.toSet()
+                    val existingConvIds = conversations.visibleConversationIds().toSet()
                     val existingMsgIds = conversations.findExistingMessageIds(importData.messages.map { it.id }).toSet()
                     val newCh = chatEntities.filterNot { it.id in existingConvIds }
                     val newMessageDrafts = importData.messages.filterNot { it.id in existingMsgIds }
@@ -448,7 +452,7 @@ class ImportExportManager(
                     _gptImportProgress.value = 0.8f
                     _gptImportResult.value = GptChatImporter.ImportResult(chatEntities.size, graph.messages.size, thoughtsCount)
                 } else {
-                    val existingConvIds = conversations.getAllConversationsList().map { it.id }.toSet()
+                    val existingConvIds = conversations.visibleConversationIds().toSet()
                     val existingMsgIds = conversations.findExistingMessageIds(importData.messages.map { it.id }).toSet()
                     val newCh = chatEntities.filterNot { it.id in existingConvIds }
                     val newMessageDrafts = importData.messages.filterNot { it.id in existingMsgIds }
@@ -495,11 +499,11 @@ class ImportExportManager(
                     ?.let { it != DataImporter.ImportStrategy.SKIP } == true
                 val result = if (importsConversationGraph) {
                     try {
-                        automationExecutionGate.withExclusiveImport(
-                            onQuiescing = quiesceAutomation,
+                        automation.automationExecutionGate.withExclusiveImport(
+                            onQuiescing = automation.quiesceAutomation,
                         ) { performImport() }
                     } finally {
-                        resumeAutomationScheduling()
+                        automation.resumeAutomationScheduling()
                     }
                 } else {
                     performImport()
@@ -517,12 +521,14 @@ class ImportExportManager(
                 if (result.systemPromptsImported > 0) parts.add("${result.systemPromptsImported} prompts")
                 if (result.settingsImported) parts.add("settings")
                 if (result.apiKeysImported) parts.add("API keys")
+                result.restoredHome?.let { parts.add(it) }
 
                 val summary = if (result.errors.isEmpty()) {
                     app.getString(R.string.import_success, parts.joinToString(", "))
                 } else {
                     app.getString(R.string.import_failed,
-                        "${result.errors.size} error(s): ${result.errors.first()}")
+                        "${result.errors.size} error(s): ${result.errors.first()}" +
+                            result.restoredHome?.let { "\n$it" }.orEmpty())
                 }
                 emitSnackbar(SnackbarEvent(summary))
             } catch (e: Exception) {

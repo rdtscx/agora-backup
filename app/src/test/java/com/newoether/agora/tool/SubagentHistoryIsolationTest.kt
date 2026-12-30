@@ -9,11 +9,11 @@ import com.newoether.agora.data.local.EmbeddingEntity
 import com.newoether.agora.data.local.MessageEntity
 import com.newoether.agora.data.local.RunEntity
 import com.newoether.agora.data.repository.ConversationRepository
+import com.newoether.agora.data.repository.failOnMaintenance
 import com.newoether.agora.model.CitationPolicy
 import com.newoether.agora.model.Participant
 import com.newoether.agora.model.toMessageSegment
 import com.newoether.agora.model.RunStatus
-import com.newoether.agora.viewmodel.GenerationContext
 import java.nio.ByteBuffer
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
@@ -36,14 +36,14 @@ class SubagentHistoryIsolationTest {
     private lateinit var database: ChatDatabase
     private lateinit var repository: ConversationRepository
     private lateinit var provider: RagToolProvider
-    private val context = GenerationContext(conversationId = "parent", accessPastConversations = true)
+    private val context = HistorySearchAccess(conversationId = "parent", accessPastConversations = true)
 
     @Before
     fun setUp() = runTest {
         database = Room.inMemoryDatabaseBuilder(
             ApplicationProvider.getApplicationContext<Context>(), ChatDatabase::class.java,
         ).allowMainThreadQueries().build()
-        repository = ConversationRepository(database.chatDao(), database)
+        repository = ConversationRepository(database.chatDao(), database, scheduleMaintenance = failOnMaintenance)
         provider = RagToolProvider(repository)
         insert("parent", 1L)
         insert("other", 2L)
@@ -130,7 +130,7 @@ class SubagentHistoryIsolationTest {
         assertTrue(ordinary.containsKey("messages"))
     }
 
-    private suspend fun execute(name: String, args: String, caller: GenerationContext = context) =
+    private suspend fun execute(name: String, args: String, caller: HistorySearchAccess = context) =
         Json.parseToJsonElement(provider.execute(name, args, caller)).jsonObject
 
     private suspend fun insert(id: String, timestamp: Long, parentId: String? = null, taskId: String? = null) {
