@@ -362,6 +362,14 @@ Haptics follow interaction meaning:
 
 ### Main chat and Remote
 
+RemoteNotificationService owns interaction and completion alerts for paired devices
+from ordinary app resume. Remote screen visibility suppresses its own alerts.
+Explicit catalog refresh awaits device discovery in the same read generation.
+RemoteSubmission publishes a newly delivered user tail with RemoteReplyWait in
+the same frame while awaiting native activity. Only native runtime owns control.
+Remote topology keeps each source’s active empty assistant after its user input,
+including a regenerated turn, so the shared assistant activity slot has one stable owner.
+
 For Remote sibling selection and message deletion, RemoteBranchSwitch ties a
 single request to the mounted ChatSwitchingOverlay. RemoteControl revalidates
 the grant after opacity is acknowledged. The verified path supplies a display

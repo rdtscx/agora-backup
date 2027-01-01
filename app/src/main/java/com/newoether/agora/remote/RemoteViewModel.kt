@@ -19,7 +19,6 @@ internal class RemoteViewModel(
     projectionDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.Default,
     attachmentStore: RemoteAttachmentStore? = null,
     modelCatalogStore: RemoteModelCatalogStore? = null,
-    notifications: RemoteTurnNotifications? = null,
     formatRetry: (RemoteRetry) -> String? = { null },
     createClient: (String, String) -> FiloClient = { address, token -> FiloClient(address, token) },
 ) : ViewModel() {
@@ -256,19 +255,8 @@ internal class RemoteViewModel(
             draftSessionId = null, draftSettings = RemoteSettings())
         refresh()
     }
-    init {
-        notifications?.watch(viewModelScope, { state.value }, { lifetime.visible }, routes::clientFor) { statuses ->
-            val snapshot = state.value
-            val merged = snapshot.sessionStatuses.toMutableMap()
-            for (item in statuses) {
-                if (lifetime.visible && snapshot.session?.id == item.id) continue
-                val key = snapshot.sessionKey(item.id)
-                merged[key] = reconcileRemoteSessionStatus(merged[key], item)
-            }
-            mutableState.value = snapshot.copy(sessionStatuses = merged)
-        }
-    }
     private fun resetPresentation() {
+        submission.resetPresentation()
         scrollRequests.clear()
         regenerationTransitions.abortCurrent()
         branchSwitches.abortCurrent()
@@ -342,33 +330,41 @@ internal class RemoteViewModel(
             clients.keys.forEach(deviceDirectory::checkDevice)
             return
         }
-        val client = routes.clientFor(state.value) ?: return
         if (state.value.devices.firstOrNull { it.id == id }?.status != RemoteDeviceStatus.CONNECTED) {
             mutableState.value = state.value.copy(loading = true)
             deviceDirectory.checkDevice(id)
             return
         }
-        deviceDirectory.observeDesktop(id)
-        if (refreshInfo) deviceDirectory.refreshAdapters(id)
         val generation = lifetime.generation
+        if (refreshInfo) mutableState.value = state.value.copy(loading = true)
+        lifetime.poll {
+            if (refreshInfo) deviceDirectory.refreshAdapters(id)
+            if (isActive && generation == lifetime.generation) readSelection(id, generation, preserveRuntime)
+        }
+    }
+
+    private suspend fun readSelection(id: String, generation: Long, preserveRuntime: Boolean) {
+        deviceDirectory.observeDesktop(id)
         val session = state.value.session
         if (session == null && state.value.terminalSources.size > 1) {
             mutableState.value = state.value.copy(loading = !preserveRuntime)
             catalogObserver.start()
             return
         }
-        val capabilities = state.value.capabilities
-        if (capabilities.history && (!preserveRuntime || state.value.models.isEmpty())) catalogs.load(id, client)
-        val selectedSource = state.value.selectedAdapter
-        if (!capabilities.history || session == null && selectedSource.isCliCatalog && !selectedSource.canListTerminals) {
+        // A removed source no longer owns a route. A configured offline terminal
+        // may still offer its model catalog independently of the session roster.
+        val snapshot = state.value
+        val capabilities = snapshot.capabilities
+        val selectedSource = snapshot.selectedAdapter
+        val client = if (capabilities.history) routes.clientFor(snapshot) else null
+        if (client != null && (!preserveRuntime || snapshot.models.isEmpty())) catalogs.load(id, client)
+        if (client == null || session == null && selectedSource.isCliCatalog && !selectedSource.canListTerminals) {
             mutableState.value = state.value.copy(loading = false, sessions = emptyList(), sessionCursor = null, failure = null)
             return
         }
         mutableState.value = state.value.copy(loading = !preserveRuntime)
-        lifetime.poll {
-            reads.collect(id, session, client, capabilities.live, { generation == lifetime.generation }, { lifetime.visible }) { page, ready ->
-                applyPage(client, requireNotNull(session).id, generation, page, controlReady = ready)
-            }
+        reads.collect(id, session, client, capabilities.live, { generation == lifetime.generation }, { lifetime.visible }) { page, ready ->
+            applyPage(client, requireNotNull(session).id, generation, page, controlReady = ready)
         }
     }
     private suspend fun applyPage(
