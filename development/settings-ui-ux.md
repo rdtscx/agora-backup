@@ -38,6 +38,12 @@ layout, states, density, or interaction design has been approved.
   `SettingsItem` and contain a leading icon, a title, and a supporting
   description. Omitting any of those elements requires an explicit approved
   exception; a title-only destination card is not compliant.
+- Match the main Settings page when laying out consecutive category groups. Its
+  20 dp gap comes before the next label's own vertical padding. Keep the 2 dp
+  separation between rows within a group. Never stack two group spacers.
+- Keep explanatory copy inside its setting row or the relevant confirmation.
+  Do not append detached explanatory text below the final group. Every Settings
+  dialog title uses `FontWeight.Bold`, including permission confirmations.
 - Navigable Settings cards and rows do not render `>`, `KeyboardArrowRight`,
   `ChevronRight`, or an equivalent passive disclosure glyph. The whole row is
   the navigation target. Trailing content is reserved for an actual value,
@@ -75,6 +81,32 @@ layout, states, density, or interaction design has been approved.
   relay-owned caching, negotiate relay policy, add block-level breakpoints, or retry with altered
   cache parameters. Provider settings must reach every applicable request caller.
 
+## Remote tool settings
+
+The Remote page contains the global switch. While enabled, show Access scope
+and Action permissions in this order. Use the same 20 dp group spacing as
+`SettingsCategoryHome`. Do not show a footer, toolbar refresh or pull-to-refresh.
+Render Access scope directly from the local pairing snapshot. Opening, toggling,
+revisiting or scrolling the group into view must never display a loading bar,
+spinner, skeleton or transient empty row. Keep the previous list during a local
+pairing update. Show the empty row only for an actual empty selection. Pairing
+and network refresh stay in the manual Remote browser.
+
+Access scope follows the Subagents model list. Start empty with a 64 dp minimum
+placeholder row. Show one computer icon, device name, secondary line and overflow
+menu per selected device. A red Remove action immediately revokes that device's
+tool access and keeps its pairing. Offer the centered `SettingsAddItem` while
+there are unselected pairings. Open a bold-titled multi-select dialog with
+whole-row checkboxes, Add and Cancel. Add saves immediately. Adding a device
+includes every verified harness and all current and future conversations on it.
+Never show separate harness or conversation selectors. No page-level Save.
+
+Show Read messages with a rounded chat bubble, Send messages with the mirrored
+send icon and Stop generation with the stop icon. Read defaults to Allow. Send
+and Stop default to Ask every time. Keep each description and current value in
+its row. Confirm a change to Allow with a bold question title and the affected
+action. See [Remote tools](remote-tools.md) for upgrade and execution behavior.
+
 ## Notifications
 
 Notifications follows Title Generation in the Responses group. It uses the common collapsing scaffold and grouped switch rows on
@@ -97,6 +129,10 @@ See [Remote monitoring](remote-sessions.md#background-interactions).
 - Retry Conditions opens a scrollable multiple-choice dialog with persistent actions. Show HTTP codes with short localized meanings,
   and separate network/response conditions. Use a bold title and clip each full-row ripple to a pill.
   Stage selections locally. Put Select/Deselect All at the start and Cancel and OK at the end.
+  The eight transient HTTP codes and four transport or upstream conditions start checked.
+  After a divider, offer eight unchecked conditions for certificate errors, authentication,
+  quota, invalid prompts, invalid requests, other HTTP errors, other Provider errors and
+  other network errors. Preserve saved selections, including an empty set.
   Only OK applies the selected conditions. Cancel, Back and outside taps discard changes.
   The cooldown slider offers Automatic (5 seconds for attempts 1–3, then 30 seconds) and fixed
   second presets. Explain that server-requested longer waits still apply.
@@ -406,6 +442,10 @@ and WebUI share this contract.
   remains separate from the documentation destination and its visibility setting.
 
 - Reuse the shared `DocumentationFab` exactly; do not create page-specific styling, iconography, shape, animation, or spacing.
+- Use `rememberBrowserLink` for public documentation, About, rating and license links.
+  If Android cannot open the link or policy blocks it, show the exact URL and
+  offer Copy Link and Cancel. Copy only on request. Never use this fallback
+  for credentials or login redirects.
 - The FAB belongs on the actionable configuration surface that the manual explains. For list/detail flows, place it on the Add/Edit detail editor and not on a root list that cannot configure the documented fields.
 - Gate the FAB with the shared documentation-visibility setting and add the established 80 dp bottom spacer only to the same scrollable surface.
 - Every target path must be present in MkDocs navigation and resolve for every built locale through a maintained page or the configured English fallback.

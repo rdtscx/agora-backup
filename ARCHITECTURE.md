@@ -88,6 +88,10 @@ single global mutable slot:
   transitions.
 - `ConversationGenerationMirror` projects only the selected conversation's live state
   into UI flows.
+- The optional generation service owns its foreground notification and lease count.
+  A platform denial or dataSync timeout retires that service without restarting
+  on outstanding owners. Generation settlement still releases each owner once.
+  See [platform resources](development/platform-resources.md).
 - `ConversationExecutionCoordinator` serializes the main foreground/background generation lease
   per conversation while allowing different conversations to proceed independently.
 - UI/persistence tokens and Run/pass guards reject some stale callbacks.
@@ -145,6 +149,9 @@ provider projection for durable text, attachments, and synthetic tool rows; both
 Compact consume it. `ConversationContextProjector` uses that same projection plus fixed system/tool
 costs for the UI token estimate and roll-out boundary, so the indicator does not maintain a second
 message-count model. A Provider owns retry and semantic termination for one stream.
+GenerationRetryPlan applies the frozen condition set to connection, HTTP and stream
+failures. Explicit rejection classes require individual opt-in. A certificate retry
+repeats ordinary verification and cannot grant trust.
 `ProviderPassRunner` collects exactly one such stream and closes it as an identity-bearing
 `CompletedText`, `CompletedToolCalls`, `Truncated`, `Failed`, or `Cancelled` outcome. Before network
 execution, the mailbox must emit the exact `StartProviderPass` effect; the closed outcome returns as
@@ -338,7 +345,9 @@ animation work cannot replay after `STOPPED`.
 ## 5. Rendering and interaction
 
 Follow [long native traces](development/compose-long-traces.md) for append checkpoints,
-formula invalidation and source mapping. Compose receives immutable `ChatMessage` snapshots. Streaming markdown uses a
+formula invalidation, source mapping and the isolated memory benchmark. Native text
+keeps one selection owner. Only possible links allocate tap state and only parsed
+image occurrences trigger preloading. Compose receives immutable `ChatMessage` snapshots. Streaming markdown uses a
 latest-wins two-buffer renderer:
 
 - the current snapshot stays fully visible;
@@ -425,6 +434,10 @@ Only an outstanding question can submit an answer. An earlier structured reply
 becomes a read-only `MessageSource.askUser` after its fragments are joined.
 
 `RemoteReadLoop` owns a single subscription and its disconnect grace.
+`RemoteReadLifetime` distinguishes a paused open conversation from page exit.
+During resubscription, the last verified Stop target and Send eligibility survive
+in memory until the next page or failure. RemoteSubmission holds a draft tap until
+a fresh page confirms the same access owner, native turn and Send permission.
 `RemoteHistoryPager` shares the head mutation lock and hydration cache with the
 selected conversation. Read before acquiring that lock, then revalidate
 generation and cursor. `RemoteInputBar` owns the field and animations.
@@ -453,6 +466,11 @@ revalidates the offer under the grant lock. Re-read the committed state for
 the reply. A delivery status or drawer preview cannot authorize a mutation.
 New Chat keeps its own draft policy.
 
+[Peer history](development/cross-device-sync.md#unchanged-conversations-after-process-restart)
+uses Room 60 transaction triggers to invalidate per-family inventory proofs.
+`PeerProtocol` checks live authorization before reuse. Only identical,
+acknowledged file-free manifests can take the short path across restarts.
+
 ### Voice calls
 
 For streaming capture, `StreamingVadStateMachine` buffers audio before speech
@@ -473,6 +491,22 @@ a cloud engine explicitly reports that a fragment cannot be synthesized.
 
 GenerationRequestBuilder assembles input from the captured admission snapshot.
 ToolAdmission scopes capabilities for a conversation, child or tool-free pass.
+[Remote tools](development/remote-tools.md) use a device allowlist for manual
+Android chats. Settings stores the switch, selected pairing identities and action
+policies. RemoteToolStore keeps a display snapshot of names and pairing keys
+across page visits, updated on pairing revisions. The tool directory independently
+resolves selected pairings and verified native scopes
+at dispatch. Verified child names flow through list, search, status, history,
+approval and in-memory receipt presentation without becoming routing keys.
+Filo owns the remote turn. Tool access never drives the browser.
+MCP and Remote share a bounded router argument reader for streaming card titles.
+RemoteToolSession pages visible text through negotiated Filo body reads or bounded legacy history scans. Display paging stays separate.
+RemoteToolProvider validates the closed catalog on every call. Search is optional.
+RemoteToolStore separates scope and action epochs from settings edit revisions.
+RemoteToolSession binds opaque references and receipts to the calling conversation
+and scope, with separate send and stop epochs for mutation checks.
+RemoteToolProvider supplies the catalog operation as display metadata, independent
+of dispatch. Android and WebUI share [title rendering](development/tool-presentation.md).
 Keep configuration, tool access and live execution resources separate. A new
 tool receives only its named inputs. See [tool inputs](development/generation-tool-inputs.md).
 
@@ -538,7 +572,10 @@ The local persistence declarations are split by responsibility without creating 
   common graph/Run/embedding/export declarations plus cross-domain transactions;
 - `ChatContextCompactDao.kt` owns only atomic same-row fresh-Run Recompact substitution, target-only
   Compact deletion, necessary graph rewiring, and their narrow declarations;
-- `ChatAutomationDao.kt` owns the inherited Task and Loop row declarations;
+- `ChatAutomationDao.kt` owns the inherited Task and Loop row declarations.
+  Loop queries keep prompts up to 256 KiB inline. Larger values are read as bounded
+  byte slices in one transaction and decoded together to preserve split UTF-8 sequences.
+  Export reuses its existing deferred read snapshot for all slices.
 - `ChatDatabase.kt` owns Room composition, migrations and transaction dispatch.
 
 The [semantic index](development/semantic-search.md) tracks pending work and
@@ -561,6 +598,14 @@ Automatic title generation uses compare-and-set against the title observed when 
 started. A manual rename or a newer generator always wins.
 
 ## 8. Automation
+
+Long-lived Task, Loop and alarm read observers retry database or table locks after
+50, 100 and 200 ms. A second of healthy observation after the first successful read
+restores the budget. Immediate snapshot replay cannot reset it.
+After the retry budget is spent, or on another SQLite error, they
+log only the owner and exception class and resume on the next foreground transition.
+A failed read hides the selected timer and leaves existing schedules intact. Alarm
+operations and writes stay outside the retry boundary. Awaited refreshes propagate failures.
 
 WorkManager and alarms are scheduling entry points. Both Task and Loop acquire resources in the
 same order: `AutomationExecutionGate` first, then the automation-priority

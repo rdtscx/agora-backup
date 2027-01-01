@@ -1,0 +1,24 @@
+<resources>
+    <string name="remote_tools_desc">Choisir les conversations et actions à distance accessibles au modèle</string>
+    <string name="remote_tools_access">Périmètre d’accès</string>
+    <string name="remote_tools_none">Aucun accès</string>
+    <string name="remote_tools_device_all">Tous les environnements et toutes les conversations de cet appareil</string>
+    <string name="remote_tools_enable">Activer les outils à distance</string>
+    <string name="remote_tools_permissions">Autorisations des actions</string>
+    <string name="remote_tools_read">Lire les messages</string>
+    <string name="remote_tools_read_desc">Partager le texte visible de l’utilisateur et de l’assistant avec le modèle actuel</string>
+    <string name="remote_tools_send">Envoyer des messages</string>
+    <string name="remote_tools_send_desc">Envoyer du texte dans une conversation existante. Des actions à distance peuvent se déclencher.</string>
+    <string name="remote_tools_stop">Arrêter la génération</string>
+    <string name="remote_tools_stop_desc">Arrêter un tour précis, même s’il a été lancé depuis l’ordinateur</string>
+    <string name="remote_tools_deny">Désactivé</string>
+    <string name="remote_tools_ask">Toujours demander</string>
+    <string name="remote_tools_allow">Autoriser</string>
+    <string name="remote_tools_grant">Autoriser l’accès ?</string>
+    <string name="remote_tools_read_prompt">Autoriser le modèle actuel à lire jusqu’à %1$s messages ?</string>
+    <string name="remote_tools_stop_prompt">Arrêter le tour distant %1$s ?</string>
+    <string name="remote_tools_send_prompt">Envoyer ce message ? Il peut déclencher des actions sur l’appareil distant.</string>
+    <string name="remote_tools_save_failed">Impossible d’enregistrer les autorisations d’accès à distance. Réessayez.</string>
+    <string name="remote_tools_search">Rechercher des outils à distance</string>
+    <string name="remote_tools_call">Utiliser les outils à distance</string>
+</resources>

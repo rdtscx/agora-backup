@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.newoether.agora.R
 import com.newoether.agora.model.SelectedAttachment
@@ -39,7 +40,39 @@ class ChatComposerLayoutTest {
     @get:Rule val compose = createComposeRule()
     @get:Rule val files = TemporaryFolder()
 
+    @Test fun viewportReservesTheDraftWithoutPackingInfinityOrInvertingTheRange() {
+        val unbounded = Constraints(maxWidth = 900)
+        assertTrue(runCatching { unbounded.copy(maxHeight = unbounded.maxHeight - 60) }.isFailure)
+        assertEquals(1140, composerViewportConstraints(unbounded, 60, 1200).maxHeight)
+        assertEquals(0, composerViewportConstraints(unbounded, 60, 0).maxHeight)
+        assertEquals(Constraints.fixed(360, 0), composerViewportConstraints(Constraints.fixed(360, 30), 60, 800))
+        val normal = Constraints(maxWidth = 360, maxHeight = 800)
+        assertEquals(normal.copy(maxHeight = 740), composerViewportConstraints(normal, 60, 900))
+        val wide = composerViewportConstraints(Constraints(maxWidth = 50_000), 60, 100_000)
+        assertEquals(50_000, wide.maxWidth)
+        assertTrue(wide.hasBoundedHeight && wide.maxHeight > 0)
+    }
+
     @Test fun sixLinesScrollWithoutShrinkingSend() = assertConstrainedDraftCanScrollAndSend()
+
+    @Test fun resizingWhileExpandedKeepsTheDraftAndSendAfterTheWindowReturns() {
+        val bounds = mutableStateOf(400.dp to 234.dp)
+        val draft = "draft line\n".repeat(12)
+        var sent: String? = null
+        showComposer(
+            draft,
+            frame = { Modifier.size(bounds.value.first, bounds.value.second) },
+            statusContent = { ComposerStatusColumn(listOf("Queued"), { it }) { QueuedMessageRow(text = it) } },
+        ) { sent = it }
+        compose.onNodeWithContentDescription(text(R.string.expand)).performTouchInput { click() }
+        for (size in listOf(220.dp to 75.dp, 1.dp to 1.dp, 0.dp to 0.dp, 300.dp to 420.dp, 400.dp to 234.dp)) {
+            compose.runOnIdle { bounds.value = size }
+            compose.waitForIdle()
+        }
+        compose.onNode(hasSetTextAction()).assertIsDisplayed().assertTextContains(draft)
+        sendButton().assertIsDisplayed().performTouchInput { click() }
+        compose.runOnIdle { assertEquals(draft, sent) }
+    }
 
     @Test fun attachmentAndSixLinesLeaveSendFullSizeAndClickable() {
         assertConstrainedDraftCanScrollAndSend(
@@ -142,13 +175,14 @@ class ChatComposerLayoutTest {
     private fun showComposer(
         draft: String,
         attachment: SelectedAttachment? = null,
+        frame: @Composable () -> Modifier = { Modifier.size(400.dp, 234.dp) },
         statusContent: @Composable () -> Unit = {},
         onSend: (String) -> Unit = {},
     ): ScrollState {
         val scrollState = ScrollState(0)
         compose.setContent {
             AgoraTheme(chatFontScalePercent = 150) {
-                Box(Modifier.size(400.dp, 234.dp), contentAlignment = Alignment.BottomCenter) {
+                Box(frame(), contentAlignment = Alignment.BottomCenter) {
                     var expanded by remember { mutableStateOf(false) }
                     val state = remember { TextFieldState(draft, TextRange.Zero) }
                     ChatComposerLayout(

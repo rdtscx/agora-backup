@@ -1,5 +1,7 @@
 # Remote Sessions
 
+[Remote tools](remote-tools.md) define optional Android model access to these sessions.
+
 A running flag can precede the first user record. Only append synthetic progress after
 the projected user bubble. On every source, publish a just-delivered user tail and its
 empty assistant in the same state update, even if the runtime snapshot still trails
@@ -293,6 +295,18 @@ loaded content. An empty conversation additionally shows neutral localized conne
 guidance with a safe read/reconnect action; error details remain in Snackbar, without a
 permanent timeline error row. Read retry is bound to the current selection and cannot replay
 sends, settings or other writes.
+
+Backgrounding Android suspends reads and hydration. While the same conversation stays
+open, keep its last native turn, Send eligibility and access owner in memory through
+repeated pauses. With a draft, keep the Send arrow actionable. A tap during resubscription
+waits for the first fresh page before uploading or sending. Require the same owner,
+turn, text, attachments and live permission. If they change or the page closes, discard
+the pending tap and preserve the draft. With an empty composer, show Stop immediately
+on return while resubscribing. Require the current Stop
+capability and match the displayed turn and binding again on tap. Never infer a turn
+from queued messages or use it to send, steer or answer a prompt. A fresh page
+(including idle), failed read, explicit refresh, navigation or dismissal drops the
+retained target. An in-flight Stop still needs its original receipt and turn evidence.
 
 Storage and protocol errors stay distinct from connection errors.
 Device health is independent of a native session read: an HTTP/service/protocol error must

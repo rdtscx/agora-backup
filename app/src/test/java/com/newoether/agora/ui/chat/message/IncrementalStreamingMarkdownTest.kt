@@ -24,6 +24,31 @@ class IncrementalStreamingMarkdownTest {
     private val flavour = GFMFlavourDescriptor()
 
     @Test
+    fun parserNeverRetriesVmErrorsAsMalformedMarkdown() {
+        for (source in listOf("tail", "closed\n\nnext")) {
+            val failure = OutOfMemoryError("synthetic")
+            val parser = object : GFMFlavourDescriptor() {
+                override fun createInlinesLexer(): Nothing = throw failure
+            }
+            val thrown = org.junit.Assert.assertThrows(OutOfMemoryError::class.java) {
+                IncrementalMarkdownDocument(parser).update(source, source, isStreaming = true)
+            }
+            assertSame(failure, thrown)
+        }
+    }
+
+    @Test
+    fun selectionWaitsForTheMatchingTerminalParseEvenWhenTextDidNotChange() {
+        val document = IncrementalMarkdownDocument(flavour)
+        val answer = "one\n\ntwo"
+        val live = document.update(answer, answer, isStreaming = true)
+        assertFalse(live.readyForSelection(answer))
+        val terminal = document.update(answer, answer, isStreaming = false)
+        assertTrue(terminal.readyForSelection(answer))
+        assertFalse(terminal.readyForSelection("$answer!"))
+    }
+
+    @Test
     fun tableAfterABlankLineParsesAsATable() {
         val root = MarkdownParser(flavour).buildMarkdownTreeFromString(
             "**Title**\n\n| commit | note |\n|---|---|\n| a19e5e64 | ok |\n",

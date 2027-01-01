@@ -26,6 +26,16 @@ class WebUiMcpPresentationTest {
     fun `router cards share native labels lifecycle and persisted target in all locales`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val segments = listOf(
+            MessageSegment(type = "tool", toolName = "remote_call_tool", toolArgs = """{"name":"read_messages""" + '"',
+                toolState = ToolExecutionStates.CALLING),
+            MessageSegment(type = "tool", toolName = "remote_call_tool", toolDisplayName = "get_conversation",
+                toolResult = """{"ok":false,"error":{"code":"not_authorized","message":"Remote: not authorized.","next":"none"}}""",
+                toolState = ToolExecutionStates.FAILED),
+            MessageSegment(type = "tool", toolName = "remote_call_tool",
+                toolArgs = """{"name":"list_devices","arguments":{""", toolState = ToolExecutionStates.CALLING),
+            MessageSegment(type = "tool", toolName = "remote_call_tool", toolDisplayName = "stop_turn",
+                toolArgs = """{"name":"stop_turn","arguments":{}}""", toolResult = "done",
+                toolState = ToolExecutionStates.SUCCEEDED),
             MessageSegment(type = "tool", toolName = "mcp_list_servers",
                 toolArgs = """{"limit":20,"offset":""", toolState = ToolExecutionStates.CALLING),
             MessageSegment(type = "tool", toolName = "mcp_list_servers",
@@ -79,6 +89,10 @@ class WebUiMcpPresentationTest {
                     val detail = requireNotNull(item.toolDetail)
                     assertEquals(resources.toolDetailPresentation(segment).kind.name, detail.kind)
                     assertEquals(segment.toolTarget, detail.device)
+                    if (segment.toolDisplayName == "get_conversation") {
+                        if (language == "zh") assertEquals("未获远程访问授权", item.summary)
+                        assertEquals(language, item.summary, (detail.body as WebToolBody.Failed).text)
+                    }
                     assertEquals(projected, WebUiSync.json.decodeFromString(WebPresentation.serializer(),
                         WebUiSync.json.encodeToString(WebPresentation.serializer(), projected)))
                 }

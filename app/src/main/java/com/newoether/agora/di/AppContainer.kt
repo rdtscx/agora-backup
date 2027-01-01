@@ -47,6 +47,7 @@ import com.newoether.agora.data.dataStore
 import com.newoether.agora.webui.WebUiController
 import com.newoether.agora.webui.WebUiSettingsStore
 import com.newoether.agora.util.appLanguageResources
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -101,6 +102,19 @@ class AppContainer(
     internal val remoteConnections by lazy {
         com.newoether.agora.remote.RemoteConnectionStore(
             java.io.File(appContext.noBackupFilesDir, "remote-connections.json")
+        )
+    }
+
+    internal val remoteToolStore by lazy {
+        com.newoether.agora.remote.tools.RemoteToolStore(
+            java.io.File(appContext.noBackupFilesDir, "remote-tools.json"), remoteConnections, appScope,
+        )
+    }
+    private val remoteToolDirectory by lazy { com.newoether.agora.remote.tools.RemoteToolDirectory(remoteConnections) }
+
+    private val remoteToolProvider by lazy {
+        com.newoether.agora.remote.tools.remoteProvider(
+            appContext, remoteToolStore, remoteToolDirectory, settingsRepository, shellConfirmationController,
         )
     }
 
@@ -227,16 +241,18 @@ class AppContainer(
 
     val localProvider: LocalProvider by lazy { LocalProvider(appContext, settingsRepository.localModels) }
 
+    private fun accountResources() = appContext.appLanguageResources(settingsRepository.application.appLanguage.value)
+
     /** Account sign-ins backing account-based providers. */
     val chatGptAccount: com.newoether.agora.auth.ChatGptAccount by lazy {
-        com.newoether.agora.auth.ChatGptAccount(appContext)
+        com.newoether.agora.auth.ChatGptAccount(appContext, displayResources = ::accountResources)
     }
     val deepSeekAccount: com.newoether.agora.auth.DeepSeekAccount by lazy {
-        com.newoether.agora.auth.DeepSeekAccount(appContext, currentAppVersion())
+        com.newoether.agora.auth.DeepSeekAccount(appContext, currentAppVersion(), displayResources = ::accountResources)
     }
 
     val openCodeAccount: com.newoether.agora.auth.OpenCodeAccount by lazy {
-        com.newoether.agora.auth.OpenCodeAccount(appContext, currentAppVersion())
+        com.newoether.agora.auth.OpenCodeAccount(appContext, currentAppVersion(), displayResources = ::accountResources)
     }
 
     fun oauthAccount(providerName: String): com.newoether.agora.auth.OAuthAccount? = when (providerName) {
@@ -471,6 +487,7 @@ class AppContainer(
                     val automation = automationToolProvider
                     val subagent = subagentToolProvider
                     val mcp = mcpToolProvider
+                    val remote = remoteToolProvider
                     val askUser = askUserController
                     return@run {
                         listOfNotNull(
@@ -478,10 +495,12 @@ class AppContainer(
                             automation,
                             subagent,
                             mcp,
+                            remote,
                             com.newoether.agora.tool.AskUserToolProvider(askUser),
                         )
                     }
                 },
+                remoteRevision = remoteToolStore::revision,
                 phoneReady = { PHONE_USE_SUPPORTED && phoneUse.readiness(it) },
                 onConfirmShellCommand = { server, summary, conversationId, detail, description ->
                     shellConfirmationController.confirm(server, summary, conversationId, detail, description)
@@ -595,7 +614,12 @@ class AppContainer(
                     attachmentProcessor = com.newoether.agora.viewmodel.AttachmentImportProcessor(application),
                     scope = scope,
                     uploadDirectory = appContext.filesDir,
-                    compactFailureMessage = { com.newoether.agora.viewmodel.compactFailureMessage(appContext, it) },
+                    text = com.newoether.agora.webui.WebUiSessionText(
+                        accountTemplate = settingsRepository.application.appLanguage.map {
+                            appContext.appLanguageResources(it).getString(com.newoether.agora.R.string.provider_account_name)
+                        },
+                        compactFailureMessage = { com.newoether.agora.viewmodel.compactFailureMessage(appContext, it) },
+                    ),
                     onConversationOpened = chatRuntime.onConversationOpened,
                     attachmentPolicy = {
                         val enabled = settingsRepository.tools.sandboxEnabled.state.value

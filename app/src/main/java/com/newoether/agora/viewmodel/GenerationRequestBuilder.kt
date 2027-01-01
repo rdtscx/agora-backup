@@ -38,6 +38,8 @@ import com.newoether.agora.model.ContextBudget
 import com.newoether.agora.model.OpenAiServiceTiers
 import com.newoether.agora.model.apiModelName
 import com.newoether.agora.util.Constants
+import com.newoether.agora.util.appLanguageResources
+import com.newoether.agora.data.accountLabel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -56,6 +58,7 @@ class GenerationRequestBuilder(
     private val ragManager: RagManager,
     private val appContext: Context,
     private val phoneReady: suspend (String) -> Boolean = { false },
+    private val remoteRevision: () -> String? = { null },
 ) {
     private val voicePrompt = java.util.concurrent.atomic.AtomicReference<((String) -> String?)?>()
 
@@ -77,10 +80,11 @@ class GenerationRequestBuilder(
         val directory = providerRegistry.capture()
         val name = directory.providerForModel(modelId)
         if (directory.isConfigured(name)) return name
-        report(appContext.getString(
-            R.string.no_api_key_for_provider,
-            providerDisplayName(name, directory.customProviders),
-        ))
+        val resources = appContext.appLanguageResources(settings.application.appLanguage.value)
+        val display = providerDisplayName(name, directory.customProviders)
+        val label = if (directory.customProviders.any { it.name == display }) display
+            else accountLabel(display, resources.getString(R.string.provider_account_name))
+        report(resources.getString(R.string.no_api_key_for_provider, label))
         return null
     }
 
@@ -89,6 +93,7 @@ class GenerationRequestBuilder(
         composer: ConversationComposerSnapshot,
         validationContext: Context,
         report: (String) -> Unit,
+        fromPhone: Boolean = false,
     ): ForegroundSendAdmission? {
         val startedNs = System.nanoTime()
         fun markStage(name: String) {
@@ -143,6 +148,7 @@ class GenerationRequestBuilder(
             runId = target.runId,
             modelId = target.modelId,
             conversationOverride = conversationSnapshot,
+            fromPhone = fromPhone,
             conversationSettingsOverride = settingsOverride,
         )
         markStage("serialize-admission")
@@ -217,6 +223,7 @@ class GenerationRequestBuilder(
         conversationSettingsOverride: ConversationSettings? = null,
         automationCaller: Boolean = false,
         taskProviders: ProviderDirectory? = null,
+        fromPhone: Boolean = false,
     ): GenerationAdmissionSnapshot {
         settings.awaitInitialLoad()
         val directory = taskProviders ?: providerRegistry.capture()
@@ -239,12 +246,11 @@ class GenerationRequestBuilder(
             modelId = selectedModelId,
             directory = directory,
             resolvedSystemPrompt = null,
-            resolvedUserPrepend = null,
-            resolvedUserPostpend = null,
             effectiveSettings = effectiveSettings,
             currentId = conversationId,
             applyLowContextMode = true,
             automationCaller = automationCaller,
+            fromPhone = fromPhone,
             includeSkillCatalog =
                 settings.tools.accessSkills.state.value &&
                     !(
@@ -317,8 +323,6 @@ class GenerationRequestBuilder(
                 modelId = compactModel,
                 directory = directory,
                 resolvedSystemPrompt = settings.compaction.contextCompactPrompt.state.value,
-                resolvedUserPrepend = null,
-                resolvedUserPostpend = null,
                 effectiveSettings = effectiveSettings,
                 currentId = conversationId,
                 applyLowContextMode = false,
@@ -390,8 +394,6 @@ class GenerationRequestBuilder(
             providerName = providerName,
             modelId = selectedModelId,
             resolvedSystemPrompt = null,
-            resolvedUserPrepend = null,
-            resolvedUserPostpend = null,
             effectiveSettings = effectiveSettings,
             currentId = conversationId,
             applyLowContextMode = true,
@@ -444,14 +446,13 @@ class GenerationRequestBuilder(
         modelId: String,
         directory: ProviderDirectory?,
         resolvedSystemPrompt: String?,
-        resolvedUserPrepend: String?,
-        resolvedUserPostpend: String?,
         effectiveSettings: ConversationSettings,
         currentId: String,
         applyLowContextMode: Boolean,
         includeSkillCatalog: Boolean,
         automationCaller: Boolean = false,
         phoneToolsEnabled: Boolean = true,
+        fromPhone: Boolean = false,
     ): PreparedGeneration {
         val preview = directory == null
         fun providerOf(id: String) = directory?.providerForModel(id) ?: providerRegistry.providerForModel(id)
@@ -512,8 +513,8 @@ class GenerationRequestBuilder(
             ),
             prompt = GenerationPrompt(
                 effectiveSystemPrompt = resolvedSystemPrompt,
-                userPrepend = resolvedUserPrepend,
-                userPostpend = resolvedUserPostpend,
+                userPrepend = null,
+                userPostpend = null,
             ),
             maxContextWindow = ContextBudget.forConversation(
                 effectiveSettings.contextWindow, settings.defaultContextFor(modelId),
@@ -562,6 +563,8 @@ class GenerationRequestBuilder(
                 ask = AskUserGrant(settings.tools.askUserEnabled.state.value, settings.tools.askUserTimeoutMinutes.state.value),
                 automationToolsEnabled = settings.automation.automationToolsEnabled.state.value,
                 mcpToolsEnabled = settings.mcp.enabled.state.value,
+                remoteRevision = if ((fromPhone || preview) && !automationCaller && !lowContextModeEnabled)
+                    remoteRevision() else null,
             ),
             plans = PlanAccess(
                 todoEnabled = settings.tools.todoEnabled.state.value,

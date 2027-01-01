@@ -27,6 +27,10 @@ internal data class RemoteAttempt(
 ) {
     val releasesComposer: Boolean get() = delivery == RemoteDelivery.QUEUED || delivery == RemoteDelivery.DELIVERED
 }
+internal data class RemoteRunningTurn(val accessOwner: String, val id: String)
+
+internal data class RemoteResume(val accessOwner: String, val turn: RemoteRunningTurn?, val send: Boolean)
+
 internal data class RemoteState(
     val devices: List<RemoteDevice> = emptyList(), val deviceId: String? = null,
     val adapterSelections: Map<String, String> = emptyMap(),
@@ -42,6 +46,7 @@ internal data class RemoteState(
     val restoring: Boolean = true, val storageError: Boolean = false, val addingDevice: Boolean = false,
     val editedDeviceId: String? = null,
     val runtime: RemoteRuntime? = null, val presentation: RemotePresentation = RemotePresentation(),
+    val resuming: RemoteResume? = null,
     val models: List<RemoteModel> = emptyList(),
     val cachedModelsOnly: Boolean = false,
     val controlling: Boolean = false, val composerFocusOwner: String? = null,
@@ -53,7 +58,7 @@ internal data class RemoteState(
     val viewedTurns: Map<String, String> = emptyMap(),
     val settingsRevision: Long = 0,
     val optimisticSettings: Map<String, RemoteSettings> = emptyMap(),
-    val stoppingOwner: String? = null, val stoppingTurnId: String? = null, val stoppingTurnEnded: Boolean = false,
+    val stoppingOwner: String? = null, val stoppingTurnId: String? = null,
     val stoppingAccessKey: String? = null,
     val pendingControls: Map<String, String?> = emptyMap(),
     val otherTerminals: TerminalSection? = null,
@@ -207,13 +212,31 @@ internal data class RemoteState(
     val canCompact: Boolean get() = controls.compact && verifiedSessionAccess && !isDraft && runtime?.isRunning != true && capabilities.idleSend && canSend
     val canSend: Boolean get() = when {
         isDraft -> canCreate && settingsModel != null && (chosenDraftPermission?.let(::permits) != false)
+        resuming != null -> false
         // A compact turn can advertise native-steer right up to the next binding.
         // Keep the editable draft local until Desktop publishes the next usable grant.
         controls.compact && (runtime?.compacting == true || loading && runtime == null) -> false
         runtime?.isRunning == true -> canAnswer
         else -> capabilities.idleSend
     }
-    val canStop: Boolean get() = capabilities.stop && runtime?.activeTurnId != null
+    fun pauseControls(): RemoteResume? {
+        val target = accessOwner ?: return null
+        if (!verifiedSessionAccess || isDraft || error) return null
+        if (runtime == null) return resuming?.takeIf { it.accessOwner == target }
+        if (runtime.isRunning && runningTurn == null) return null
+        if (!runtime.isRunning && runtime.status !in setOf("idle", "ready", "notLoaded")) return null
+        return RemoteResume(target, runningTurn, canSend).takeIf { canStop || canSend }
+    }
+    val canSubmit: Boolean get() = resuming?.let {
+        it.send && it.accessOwner == accessOwner && verifiedSessionAccess && !error &&
+            (if (it.turn != null) capabilities.activeSend == "native-steer" else capabilities.idleSend)
+    } ?: canSend
+    val runningTurn: RemoteRunningTurn? get() {
+        val target = accessOwner ?: return null
+        if (runtime == null) return resuming?.turn?.takeIf { it.accessOwner == target && verifiedSessionAccess }
+        return runtime.activeTurnId?.takeIf { runtime.isRunning }?.let { RemoteRunningTurn(target, it) }
+    }
+    val canStop: Boolean get() = capabilities.stop && runningTurn != null
     fun settingsForModel(model: RemoteModel) = RemoteSettings(model.id,
         selectedEffort?.takeIf { it in model.reasoningEfforts.orEmpty() } ?: model.defaultReasoningEffort,
         selectedServiceTier?.takeIf { tier -> model.serviceTiers.orEmpty().any { it.id == tier } }, true)
@@ -244,6 +267,6 @@ internal fun RemoteState.withHistoryPage(
     sessions = sessions.map { current ->
         if (current.id == session?.id && nativeRuntime?.title != null) current.copy(title = nativeRuntime.title) else current
     },
-    runtime = nativeRuntime.takeIf { controlReady },
+    runtime = nativeRuntime.takeIf { controlReady }, resuming = null,
     presentation = presentation.observe(this, nativeRuntime, page.agents),
 )

@@ -21,6 +21,51 @@ class McpToolPresentationTest {
     private val app: Application get() = ApplicationProvider.getApplicationContext()
 
     @Test
+    fun `Remote router switches to the MCP style title as soon as name closes and restores it offline`() {
+        val resources = app.appLanguageResources("en")
+        val partial = MessageSegment(type = "tool", toolName = "remote_call_tool",
+            toolArgs = """{"name":"read_messages""", toolState = ToolExecutionStates.CALLING)
+        assertEquals("Use Remote Tools", resources.toolDisplayName(partial))
+        val named = partial.copy(toolArgs = partial.toolArgs + '"')
+        assertEquals("Read Remote Messages", resources.toolDisplayName(named))
+        val completed = named.copy(toolDisplayName = "read_messages", toolArgs = null,
+            toolState = ToolExecutionStates.SUCCEEDED, toolResult = "done")
+        val restored = Json.decodeFromString(MessageSegment.serializer(),
+            Json.encodeToString(MessageSegment.serializer(), completed))
+        assertEquals("Read Remote Messages", resources.toolDisplayName(restored))
+        assertEquals("remote_call_tool", restored.toolName)
+        val lateName = partial.copy(toolArgs = """{"arguments":{"text":"${"x".repeat(5000)}"},"name":"send_message"}""")
+        assertEquals("Use Remote Tools", resources.toolDisplayName(lateName))
+        assertEquals("Send Remote Message", resources.toolDisplayName(lateName.copy(
+            toolState = ToolExecutionStates.SUCCEEDED, toolResult = "done")))
+        assertEquals("Use Remote Tools", resources.toolDisplayName(partial.copy(
+            toolArgs = """{"arguments":{"name":"send_message"}}""")))
+    }
+
+    @Test
+    fun `revoked Remote calls show one localized reason and keep the structured diagnostic`() {
+        val resources = app.appLanguageResources("en")
+        val denied = """{"ok":false,"error":{"code":"not_authorized","message":"Remote: not authorized.","next":"none"}}"""
+        for (name in listOf("read_messages", "get_conversation")) {
+            val segment = MessageSegment(type = "tool", toolName = "remote_call_tool",
+                toolArgs = """{"name":"$name","arguments":{}}""", toolResult = denied,
+                toolStructuredResult = denied, toolState = ToolExecutionStates.FAILED)
+            assertEquals("Remote access not authorized", resources.toolSummary(segment))
+            val detail = resources.toolDetailPresentation(segment).body as ToolDetailBody.Failed
+            assertEquals("Remote access not authorized", detail.text)
+            assertEquals(denied, ToolPresentationResolver.resolve(segment).result.toString())
+            val raw = segment.copy(toolStructuredResult = null)
+            assertEquals(detail, resources.toolDetailPresentation(raw).body)
+            assertEquals("Old error", resources.toolSummary(raw.copy(toolResult = """{"error":"old_error"}""")))
+            assertTrue(resources.toolSummary(raw.copy(toolResult = """{"ok":false,"error":{}}""")).startsWith("Failed to "))
+            assertEquals("Remote access not authorized", resources.toolSummary(raw.copy(
+                toolResult = """{"ok":false,"error":{"code":"not_authorized"}}""")))
+            val success = raw.copy(toolResult = """{"ok":true,"data":$denied}""", toolState = ToolExecutionStates.SUCCEEDED)
+            assertNull(ToolPresentationResolver.resolve(success).errorMessage)
+        }
+    }
+
+    @Test
     fun `successful null error MCP result survives serialization and displays its JSON`() {
         val payload = """{"ok":true,"error":null,"data":{"fields":3,"methods":9}}"""
         val result = ToolExecutionResult(payload, structuredContent = payload)

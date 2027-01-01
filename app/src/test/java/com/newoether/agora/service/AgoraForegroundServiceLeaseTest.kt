@@ -7,6 +7,45 @@ import org.junit.Test
 
 class AgoraForegroundServiceLeaseTest {
     @Test
+    fun unknownAndBackgroundImportanceDoNotCreatePromotionObligations() {
+        assertFalse(foregroundStartEligible(null))
+        assertFalse(foregroundStartEligible(android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED))
+        assertTrue(foregroundStartEligible(android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND))
+        assertTrue(foregroundStartEligible(android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE))
+    }
+
+    @Test
+    fun deniedPromotion_stopsExactCommandAndSkipsRestartUntilAnotherRequest() {
+        val leases = ForegroundOwnerLeases()
+        leases.acquire("first")
+        leases.stopByPlatform()
+        assertEquals(ForegroundServiceLeaseAction.Stop(19), leases.serviceCommandReceived(19))
+        assertEquals(ForegroundServiceLeaseAction.Stop(20), leases.serviceCommandReceived(20))
+        leases.serviceDestroyed()
+        assertEquals(ForegroundServiceLeaseAction.None, leases.completeServiceDestroyed())
+        assertEquals(ForegroundServiceLeaseAction.Start, leases.acquire("second").action)
+        assertTrue(leases.release("first").accepted)
+        assertFalse(leases.release("first").accepted)
+        assertEquals(ForegroundServiceLeaseAction.None, leases.serviceCommandReceived(21))
+        assertEquals(ForegroundServiceLeaseAction.Stop(21), leases.release("second").action)
+    }
+
+    @Test
+    fun timeout_noRestartForExistingOwnersEvenIfAnotherArrivesDuringDestruction() {
+        val leases = ForegroundOwnerLeases()
+        leases.acquire("first")
+        leases.serviceCommandReceived(42)
+        leases.stopByPlatform()
+        leases.serviceDestroyed()
+        assertEquals(ForegroundServiceLeaseAction.None, leases.acquire("second").action)
+        assertEquals(ForegroundServiceLeaseAction.None, leases.completeServiceDestroyed())
+        assertEquals(ForegroundServiceLifecycleState.STOPPED, leases.lifecycleState())
+        assertTrue(leases.release("second").accepted)
+        assertTrue(leases.release("first").accepted)
+        assertEquals(0, leases.size())
+    }
+
+    @Test
     fun distinctOwners_startOnceAndOnlyLastReleaseStopsRunningService() {
         val leases = ForegroundOwnerLeases()
 

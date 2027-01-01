@@ -14,11 +14,11 @@ An existing approved screen is the reference for density, placement and transiti
 | First run | `onboarding/WelcomeScreen.kt`, `OnboardingProviderPages.kt` | Use the existing step host, `ProviderPage`, `OnboardingAccountPage`, `ApiKeyPage` and `WelcomeRecommendations`. Keep selection and import progress in the onboarding flow. |
 | Conversation drawer | `chat/ChatDrawerHost.kt`, `ChatDrawerContent.kt` | The host owns modal and side-by-side layout, width and gestures. Use the drawer's existing search, status, pinning and loading presentations. |
 | Conversation chrome | `chat/ChatApp.kt`, `ChatTopBar.kt`, `ChatBottomScrollButton.kt` | Share the title capsule, overflow menu and bottom-scroll affordance. The scroll coordinator and visibility rules own when a scroll is allowed. |
-| Chat and Remote timeline | `chat/MessageList.kt`, `chat/message/MessageItem.kt` | Use `UserMessageBubble`, `AssistantMessageContent` and `ContextCompactPill`. Preserve action targets, hydration and copy through [message presentation](chat-presentation-boundary.md). Use [shared Markdown](streaming-markdown.md) for code, citations, selection and streaming. |
+| Chat and Remote timeline | `chat/MessageList.kt`, `chat/message/MessageItem.kt` | Use `UserMessageBubble`, `AssistantMessageContent` and `ContextCompactPill`. Use the [shared tool title](tool-presentation.md) when a streamed router call resolves its operation. Preserve action targets, hydration and copy through [message presentation](chat-presentation-boundary.md). Use [shared Markdown](streaming-markdown.md) for code, citations, selection and streaming. |
 | Composer and attachments | `chat/bottombar/ChatComposerLayout.kt`, `ComposerSendButton.kt`, `AttachmentPreviewRow.kt` | Pass field state, focus, expansion callbacks and content slots to the layout. The existing send button draws Send, Stop and busy states. Keep input admission with the selected owner. |
 | Questions, progress and child runs | `chat/interaction/InteractionCapsule.kt`, `QuestionCard.kt`, `ConversationTodoBar.kt`, `ConversationSubagentsBar.kt` | Retain the shared capsule and card presentation. Keep expanded state local and identify actions by the actual request or child. |
 | Images, video, files and PDFs | `chat/FullScreenMediaViewer.kt`, `TextFileViewer.kt`, `PdfPageSelectDialog.kt` | Preserve gallery order, selected occurrence, window layering and Back behavior. Keep preview and attachment editing separate. |
-| Remote devices, sessions and detail | `remote/RemoteScreen.kt`, `RemoteConversation.kt`, `RemoteActionBar.kt` | Use `RemoteOverlay` and the existing list. Detail reuses ordinary chat. Pass the pending action's opaque acknowledgement to `ChatSwitchingOverlay` and let `ChatScrollCoordinator` settle its target. The [Remote contract](remote-sessions.md) decides native grants, read-only behavior and delivery. |
+| Remote devices, sessions and detail | `remote/RemoteScreen.kt`, `RemoteConversation.kt`, `RemoteActionBar.kt` | Use `RemoteOverlay` and the existing list. Detail reuses ordinary chat. During foreground resubscription, `RemoteInputBar` keeps the same Stop button for the last verified active turn and passes that displayed target on tap. With a draft, preserve Send eligibility while waiting for live confirmation. Pass the pending action's opaque acknowledgement to `ChatSwitchingOverlay` and let `ChatScrollCoordinator` settle its target. The [Remote contract](remote-sessions.md) decides native grants, read-only behavior and delivery. |
 | Tasks and history | `tasks/TasksScreen.kt`, `TaskEditorPage.kt`, `TaskEditorSupportingComponents.kt` | Reuse `TaskCard` within the list, `TaskDetailPage`, `TaskLabeledField`, date and time pickers, and `TaskHistorySkeleton`. Keep editor drafts separate from history navigation. |
 | Settings home and detail | `settings/SettingsScreen.kt`, `SettingsTwoPane.kt`, `SettingsScaffold.kt` | Route through `SettingsDestination`, `SettingsSecondaryPane` and `GuardedAnimatedContent` in `SettingsAnimations.kt`. Use a collapsing scaffold and retained scroll state keyed to the destination. |
 | Appearance, generation, Phone Use, search and subagents | `settings/SettingsChoiceItem.kt`, `SettingsImageQualityGroup.kt`, `SidebarWidthSetting.kt` | Use the choice row below for one selection. Reuse `SettingsIconContent` and `common/PersistedSliderFeedbackGate.kt` for a slider that commits once on release. |
@@ -54,6 +54,7 @@ Private examples illustrate a reference layout and stay in their original page.
 | `interaction` | `SettingsInteractionPage` | Ask User switch and independent `InteractionTimeoutSlider` |
 | `proxy` | `SettingsProxyPage` | `PillTabSwitcher`, `ProxyLabeledField`, masked credentials |
 | `webui` | `SettingsWebUiPage` | Native server settings, port field, HTTPS group and password dialog |
+| `remote` | `SettingsRemotePage` | [Remote tools](remote-tools.md) use a master switch, the Subagents-style device list with multi-select Add and per-row Remove, then action permissions with a chat bubble for reading. Use bold dialog titles and the main Settings group gap. Omit detached footers and refresh controls. |
 | `sync` | `PeerSyncPage` | `PairedDesktopRow`, pairing scanner and `LibrarySettings` |
 | `memory` | `SettingsMemoryPage` | Collection rows with add, overflow and progress states |
 | `skills` | `SettingsSkillsPage` | Document picker, add sheet and item menus |
@@ -189,3 +190,8 @@ disappears so the user can turn reuse off. These decisions belong at the call si
   applicable `AgoraDropdownMenuFontSizeTest`, `SecretFieldVisibilityTest`,
   `AgoraMotionPolicyTest` and feature suites. Keep visual acceptance separate
   from automated test results.
+
+## Localization acceptance
+
+Follow [localization before commit](operations.md#localization-before-commit)
+for every new or revised component, its consumers and shared WebUI.

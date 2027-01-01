@@ -59,6 +59,14 @@ internal class ForegroundOwnerLeases {
     private val owners = linkedSetOf<String>()
     private var lifecycleState = ForegroundServiceLifecycleState.STOPPED
     private var latestStartId: Int? = null
+    private var platformStopped = false
+
+    // A denied promotion or an exhausted dataSync budget must not trigger a
+    // restart loop. Keep the owners so each generation can still release once.
+    fun stopByPlatform() = synchronized(lock) {
+        platformStopped = true
+        lifecycleState = ForegroundServiceLifecycleState.STOPPING
+    }
 
     fun acquire(owner: String): ForegroundServiceLeaseTransition = synchronized(lock) {
         if (!owners.add(owner)) {
@@ -99,7 +107,7 @@ internal class ForegroundOwnerLeases {
     }
 
     /**
-     * Called only after onCreate() has promoted the Service. A zero-owner STARTING service must
+     * Called only after onCreate() has attempted promotion. A zero-owner STARTING service must
      * still reach this point before it can be stopped, satisfying the platform FGS obligation.
      */
     fun serviceCommandReceived(startId: Int): ForegroundServiceLeaseAction = synchronized(lock) {
@@ -137,7 +145,8 @@ internal class ForegroundOwnerLeases {
         if (lifecycleState != ForegroundServiceLifecycleState.DESTROYING) {
             return@synchronized ForegroundServiceLeaseAction.None
         }
-        if (owners.isEmpty()) {
+        if (platformStopped || owners.isEmpty()) {
+            platformStopped = false
             lifecycleState = ForegroundServiceLifecycleState.STOPPED
             ForegroundServiceLeaseAction.None
         } else {
@@ -154,6 +163,9 @@ internal class ForegroundOwnerLeases {
 /** Uses all non-sign bits, including the Int.MIN_VALUE edge that Math.abs cannot normalize. */
 internal fun stableCompletionNotificationId(conversationId: String): Int =
     conversationId.hashCode() and Int.MAX_VALUE
+
+internal fun foregroundStartEligible(importance: Int?): Boolean =
+    importance != null && importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
 
 class AgoraForegroundService : Service() {
 
@@ -199,16 +211,15 @@ class AgoraForegroundService : Service() {
                 info.importance
             } catch (e: Exception) {
                 CrashReporter.note("FGS.start getMyMemoryState threw ${e.javaClass.simpleName}")
-                // If we can't read state, assume foreground so we don't silently disable FGS.
-                ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+                null
             }
             CrashReporter.note("FGS.start api=${Build.VERSION.SDK_INT} importance=$importance trim=${info.lastTrimLevel}")
             // Fail closed: starting a foreground service after the process is backgrounded risks
             // ForegroundServiceDidNotStartInTimeException because the system may defer Service
             // instantiation beyond the five-second promotion deadline (#60, 140 crashes). Returning
-            // false requires the generation caller to terminalize before provider or tool work begins.
+            // false lets a local generation continue without foreground protection.
             // Foreground owners (importance <= FOREGROUND_SERVICE) always proceed.
-            if (importance > ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE) {
+            if (!foregroundStartEligible(importance)) {
                 CrashReporter.note("FGS.start skipped importance=$importance not-foreground")
                 DebugLog.w(TAG, "Skipping FGS start: process not foreground (importance=$importance)")
                 return false
@@ -384,24 +395,26 @@ class AgoraForegroundService : Service() {
         CrashReporter.note("FGS.onCreate")
         createGenerationChannel(this)
         val notification = buildGenerationNotification(currentText ?: getString(R.string.generating_response))
-        // Must NOT catch exceptions here: if startForeground() fails, the real
-        // exception (SecurityException, ForegroundServiceStartNotAllowed, etc.)
-        // must propagate so Crashlytics/logs capture it. Catching + stopSelf()
-        // leaves the system's 5-second timeout to fire, which only surfaces the
-        // useless ForegroundServiceDidNotStartInTimeException instead.
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            notification,
-            foregroundServiceType()
-        )
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, foregroundServiceType())
+        } catch (failure: RuntimeException) {
+            // The app may have lost eligibility after startForegroundService returned.
+            // Only handle that explicit platform denial. A bad notification or a
+            // manifest error must keep its original diagnostic.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                failure !is android.app.ForegroundServiceStartNotAllowedException
+            ) throw failure
+            ownerLeases.stopByPlatform()
+            CrashReporter.note("FGS.denied")
+            // onStartCommand owns the exact startId and will stop this instance.
+            return
+        }
         foregroundStarted = true
         CrashReporter.note("FGS.startForeground ok")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // startForeground() already ran in onCreate(). Only now do we have the platform startId
-        // required to stop without racing the ServiceRecord's foreground-start obligation.
+        // Promotion was attempted in onCreate. A denial has already moved to STOPPING.
         val action = ownerLeases.serviceCommandReceived(startId)
         CrashReporter.note(
             "FGS.onStartCommand startId=$startId owners=${ownerLeases.size()} " +
@@ -483,10 +496,11 @@ class AgoraForegroundService : Service() {
         }
     }
 
-    override fun onTimeout(type: Int, reason: Int) {
-        CrashReporter.note("FGS.onTimeout type=$type reason=$reason")
-        DebugLog.w(TAG, "Foreground service timed out: type=$type reason=$reason")
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        foregroundStarted = false
+        ownerLeases.stopByPlatform()
         stopSelf()
+        CrashReporter.note("FGS.onTimeout")
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

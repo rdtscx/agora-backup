@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.newoether.agora.R
 import com.newoether.agora.model.MessageSegment
 import com.newoether.agora.phone.PhoneUseIcon
+import com.newoether.agora.remote.tools.RemoteToolCatalog
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -55,6 +56,7 @@ internal fun Resources.toolDisplayName(segment: MessageSegment): String {
         com.newoether.agora.tool.BuiltInToolNames.canonical(segment.toolName.orEmpty())
     } else if (segment.isImageGenerationSegment()) "image_generate" else segment.toolName.orEmpty()
     val kind = ToolPresentationResolver.kindForToolName(toolName)
+    remoteCardTitle(segment)?.let { return it }
     if (kind == ToolKind.MCP) {
         return mcpToolDisplayName(
             publicName = toolName,
@@ -74,38 +76,6 @@ internal fun Resources.toolDisplayName(segment: MessageSegment): String {
     )
 }
 
-private val MCP_PUBLIC_TOOL_NAME =
-    Regex("""^mcp_[A-Za-z0-9]+_(.+)_[0-9a-fA-F]{6}$""")
-private val TOOL_NAME_SEPARATOR = Regex("""[\s._-]+""")
-private val TOOL_PATH_INITIAL = Regex("""(?<=/)\p{Ll}""")
-
-/**
- * New calls use [resolvedName]. The public-name decoder is intentionally fallback-only for
- * history written before provider presentation metadata was persisted.
- */
-internal fun mcpToolDisplayName(
-    publicName: String?,
-    resolvedName: String?,
-): String? {
-    val remoteName = resolvedName
-        ?.takeIf { it.isNotBlank() }
-        ?: publicName
-            ?.let(MCP_PUBLIC_TOOL_NAME::matchEntire)
-            ?.groupValues
-            ?.getOrNull(1)
-    return remoteName
-        ?.trim()
-        ?.split(TOOL_NAME_SEPARATOR)
-        ?.filter(String::isNotBlank)
-        ?.joinToString(" ") { word ->
-            word.replaceFirstChar { char ->
-                if (char.isLowerCase()) char.uppercaseChar() else char
-            }
-        }
-        ?.replace(TOOL_PATH_INITIAL) { it.value.uppercase() }
-        ?.takeIf(String::isNotBlank)
-}
-
 internal fun toolHeaderIcon(kind: ToolKind): ImageVector = when (kind) {
     ToolKind.PHONE -> PhoneUseIcon
     ToolKind.TODO_READ, ToolKind.TODO_UPDATE -> Icons.Rounded.Checklist
@@ -113,11 +83,6 @@ internal fun toolHeaderIcon(kind: ToolKind): ImageVector = when (kind) {
     ToolKind.SUBAGENT_LIST, ToolKind.SUBAGENT_STOP, ToolKind.SUBAGENT_DELETE -> Icons.Rounded.AccountTree
     else -> Icons.Rounded.Build
 }
-
-internal fun fallbackToolDisplayName(toolName: String): String =
-    toolName.split("_").joinToString(" ") { word ->
-        word.replaceFirstChar { it.uppercaseChar() }
-    }.replace(TOOL_PATH_INITIAL) { it.value.uppercase() }
 
 private fun Resources.toolBaseDisplayName(
     kind: ToolKind,
@@ -180,10 +145,11 @@ private fun Resources.toolBaseDisplayName(
     ToolKind.MCP_LIST -> getString(R.string.tool_list_mcp_servers)
     ToolKind.MCP_SEARCH -> getString(R.string.tool_search_mcp_tools)
     ToolKind.MCP -> "MCP"
-    ToolKind.UNKNOWN -> if (toolName == "code_execution") {
-        getString(R.string.code_execution)
-    } else {
-        fallbackToolDisplayName(toolName.ifBlank { getString(R.string.tool_context) })
+    ToolKind.UNKNOWN -> when (toolName) {
+        "code_execution" -> getString(R.string.code_execution)
+        RemoteToolCatalog.SEARCH -> getString(R.string.remote_tools_search)
+        RemoteToolCatalog.CALL -> getString(R.string.remote_tools_call)
+        else -> fallbackToolDisplayName(toolName.ifBlank { getString(R.string.tool_context) })
     }
 }
 
@@ -197,6 +163,7 @@ internal fun Resources.toolSummary(segment: MessageSegment): String {
 }
 
 internal fun Resources.toolSummary(presentation: ToolPresentation): String {
+    remoteCardSummary(presentation)?.let { return it }
     if (presentation.state == ToolPresentationState.FAILED) {
         phoneClaimFailureSummary(presentation)?.let { return it }
         toolFailureReasonSummary(presentation.errorMessage)?.let { return it }

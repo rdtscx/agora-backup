@@ -111,6 +111,30 @@ internal class RemoteConversationMotionTest : RemoteConversationFixture() {
         compose.onNodeWithText("Message prompt-12", useUnmergedTree = true).assertIsDisplayed()
     }
 
+    @Test fun nonemptyDraftKeepsSendEnabledWhileResubscribing() {
+        state = state.copy(draftSessionId = null, hydrationEnabled = true, messageGroups = history("earlier"),
+            runtime = RemoteRuntime("active", activeTurnId = "working"))
+        show()
+        compose.mainClock.advanceTimeBy(1000)
+        compose.mainClock.autoAdvance = false
+        change(state.copy(runtime = null, hydrationEnabled = false, resuming = state.pauseControls()), 32)
+        compose.onNodeWithContentDescription(text(R.string.action)).assertIsEnabled().performClick()
+        io.mockk.verify(exactly = 1) { vm.send(state.owner, null) }
+    }
+
+    @Test fun stopRemainsActionableWhileWaitingForTheResumedSubscription() {
+        state = state.copy(draftSessionId = null, hydrationEnabled = true, messageGroups = history("earlier"),
+            runtime = RemoteRuntime("active", activeTurnId = "working"), drafts = emptyMap())
+        val turn = requireNotNull(state.runningTurn)
+        show()
+        compose.mainClock.advanceTimeBy(1000)
+        compose.mainClock.autoAdvance = false
+        change(state.copy(runtime = null, hydrationEnabled = false, resuming = state.pauseControls()), 500)
+        compose.onNodeWithContentDescription(text(R.string.action)).assertIsEnabled().performClick()
+        io.mockk.verify(exactly = 1) { vm.stop(turn) }
+        io.mockk.verify(exactly = 0) { vm.send(any(), any()) }
+    }
+
     @Test fun queueReleasesBusyAndRestoresStopBeforeAnyNativeUserMessage() {
         val owner = requireNotNull(state.owner)
         val pending = RemoteAttempt("client", "First input", RemoteDelivery.ACCEPTED)
@@ -130,8 +154,8 @@ internal class RemoteConversationMotionTest : RemoteConversationFixture() {
         change(state, 600)
         compose.onNodeWithText(pending.text).assertIsDisplayed()
         compose.onNodeWithContentDescription(text(R.string.action)).assertIsEnabled().performClick()
-        io.mockk.verify(exactly = 1) { vm.stop() }
-        io.mockk.verify(exactly = 0) { vm.send() }
+        io.mockk.verify(exactly = 1) { vm.stop(state.runningTurn) }
+        io.mockk.verify(exactly = 0) { vm.send(any(), any()) }
         // Later projection of the queued input is allowed to scroll, but never to clear again.
         compose.onNode(hasSetTextAction()).performTextInput(pending.text)
         change(state.copy(queued = emptyList(),
@@ -155,7 +179,7 @@ internal class RemoteConversationMotionTest : RemoteConversationFixture() {
         compose.mainClock.advanceTimeBy(1000)
         compose.onNodeWithContentDescription(text(R.string.remove)).assertIsEnabled().performClick()
         io.mockk.verify(exactly = 1) { vm.removeQueued(owner, "one") }
-        io.mockk.verify(exactly = 0) { vm.stop() }
+        io.mockk.verify(exactly = 0) { vm.stop(any()) }
         change(state.copy(queued = listOf(legacy)), 400)
         compose.onNodeWithContentDescription(text(R.string.remove)).assertDoesNotExist()
     }

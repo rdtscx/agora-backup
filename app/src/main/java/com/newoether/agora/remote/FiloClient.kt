@@ -218,6 +218,20 @@ internal class FiloClient(
         )
     }
 
+    /** Tool reads never opt in to timeline activity, payloads or metadata. */
+    suspend fun historyBodies(id: String, cursor: String?, roles: String?, limit: Int) = withContext(Dispatchers.Default) {
+        val query = if (roles == null) emptyMap() else mapOf("bodyRoles" to roles, "bodyLimit" to limit.toString())
+        val response = request("v1/sessions/${sessionId(id)}", cursor, query = query)
+        json.bodyPage(response, roles, limit, search = false).also { validateAccess(it.page.access) }
+    }
+
+    suspend fun searchBodies(id: String, cursor: String?, roles: String, limit: Int, query: String) =
+        withContext(Dispatchers.Default) {
+            val fields = mapOf("bodyRoles" to roles, "bodyLimit" to limit.toString(), "bodyQuery" to query)
+            val response = request("v1/sessions/${sessionId(id)}", cursor, query = fields)
+            json.bodyPage(response, roles, limit, search = true).also { validateAccess(it.page.access) }
+        }
+
     suspend fun toolPayload(session: String, id: String, revision: String): RemoteActivity = withContext(Dispatchers.Default) {
         val data = request("v1/sessions/${sessionId(session)}/payloads",
             payloadQuery = json.encodeToString(listOf(RemotePayloadRequest(id, revision))))

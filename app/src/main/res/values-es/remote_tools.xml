@@ -1,0 +1,24 @@
+<resources>
+    <string name="remote_tools_desc">Elige las conversaciones y acciones remotas disponibles para el modelo</string>
+    <string name="remote_tools_access">Alcance del acceso</string>
+    <string name="remote_tools_none">Sin acceso</string>
+    <string name="remote_tools_device_all">Todos los entornos y conversaciones de este dispositivo</string>
+    <string name="remote_tools_enable">Activar herramientas remotas</string>
+    <string name="remote_tools_permissions">Permisos de acciones</string>
+    <string name="remote_tools_read">Leer mensajes</string>
+    <string name="remote_tools_read_desc">Compartir el texto visible del usuario y del asistente con el modelo actual</string>
+    <string name="remote_tools_send">Enviar mensajes</string>
+    <string name="remote_tools_send_desc">Enviar texto a conversaciones existentes. Puede activar acciones remotas.</string>
+    <string name="remote_tools_stop">Detener generación</string>
+    <string name="remote_tools_stop_desc">Detener un turno concreto, incluso si se inició en el ordenador</string>
+    <string name="remote_tools_deny">Desactivado</string>
+    <string name="remote_tools_ask">Preguntar siempre</string>
+    <string name="remote_tools_allow">Permitir</string>
+    <string name="remote_tools_grant">¿Permitir el acceso?</string>
+    <string name="remote_tools_read_prompt">¿Permitir que el modelo actual lea hasta %1$s mensajes?</string>
+    <string name="remote_tools_stop_prompt">¿Detener el turno remoto %1$s?</string>
+    <string name="remote_tools_send_prompt">¿Enviar este mensaje? Puede activar acciones en el dispositivo remoto.</string>
+    <string name="remote_tools_save_failed">No se pudo guardar el acceso remoto. Inténtalo de nuevo.</string>
+    <string name="remote_tools_search">Buscar herramientas remotas</string>
+    <string name="remote_tools_call">Usar herramientas remotas</string>
+</resources>
